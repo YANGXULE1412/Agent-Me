@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-run-builtin-browser-chat"
+description = "Enables the run_builtin_browser_chat command without any pre-configured scope."
+commands.allow = ["run_builtin_browser_chat"]
+
+[[permission]]
+identifier = "deny-run-builtin-browser-chat"
+description = "Denies the run_builtin_browser_chat command without any pre-configured scope."
+commands.deny = ["run_builtin_browser_chat"]

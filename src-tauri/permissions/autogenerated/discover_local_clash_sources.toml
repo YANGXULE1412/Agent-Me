@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-discover-local-clash-sources"
+description = "Enables the discover_local_clash_sources command without any pre-configured scope."
+commands.allow = ["discover_local_clash_sources"]
+
+[[permission]]
+identifier = "deny-discover-local-clash-sources"
+description = "Denies the discover_local_clash_sources command without any pre-configured scope."
+commands.deny = ["discover_local_clash_sources"]

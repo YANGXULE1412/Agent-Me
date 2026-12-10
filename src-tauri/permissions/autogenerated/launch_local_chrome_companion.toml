@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-launch-local-chrome-companion"
+description = "Enables the launch_local_chrome_companion command without any pre-configured scope."
+commands.allow = ["launch_local_chrome_companion"]
+
+[[permission]]
+identifier = "deny-launch-local-chrome-companion"
+description = "Denies the launch_local_chrome_companion command without any pre-configured scope."
+commands.deny = ["launch_local_chrome_companion"]

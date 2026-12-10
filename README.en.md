@@ -1,0 +1,54 @@
+# Agent Me
+
+[简体中文](README.md) | **English**
+
+Cross-platform (macOS / Windows / Android / iOS) multi-account AI isolation cockpit, always-live session workbench, and multi-agent collaboration suite built with Tauri 2. Installed app name: **AgentMe** ([YANGXULE1412/Agent-Me](https://github.com/YANGXULE1412/Agent-Me)).
+
+---
+
+## Key Features
+
+- **Modern Cockpit UI & Left-Rail Collector**: Light/Dark themes inspired by `cockpit-tools`, collapsible sidebar & list columns, SVG circular remaining-quota orbs, and a compact **Platform Collector** popover letting you check/uncheck which AI platforms stay pinned on the left rail.
+- **Native Account Isolation & Multi-Provider Support**: Dedicated `WKWebsiteDataStore` / WebView2 `UserDataFolder` / Android `MULTI_PROFILE` isolation for **Muse**, **Hark**, **Cue**, **Xiaodou**, **ChatGPT Dot**, plus OpenAI-compatible APIs, local CLI agents, and custom websites.
+- **Zero-Wait Live Deck Keep-Alive**:
+  - Background warm WebViews stay rendered at real viewport dimensions behind the active layer (`Live Deck`) instead of calling `.hide()` or tearing down GPU frames.
+  - Injects an always-visible `document.visibilityState` hook so background AI chats stay WebSocket-connected and keep working, then brings your target account to front in `<5ms` with automatic composer focus.
+  - Backed by an AES-256-GCM **Encrypted Cookie Vault** for persistent keep-alive across sleep/wake and restarts.
+- **Clash Discovery, Proxy Pools & Per-Account Nodes**: Auto-detect local Clash Verge / Mihomo / ClashX setups or import subscription URLs, test node latency, and bind independent proxy nodes and timezones per account via bundled `sing-box`.
+- **Multi-AI Group Chat, Notebook & IM Channels**: Parallel, Review, A2A Relay, and Commander orchestration modes; shared Global Markdown Notebook; WeChat iLink (QR) & QQ Bot bridges.
+- **Chrome Browser Companion**: One-click launch local Chrome with auto-paired extension (`browser-extension/`) and **One-Click Chrome Cookie Import** right inside AgentMe.
+- **Automation, Failover & In-App 7-Day Metrics**: Customizable low-quota alerts (`10%` default) with automatic standby failover, per-account **Scheduled Tasks** (daily or interval), and an in-app **7-Day Call & Latency Ranking** tab.
+- **Multi-Source In-App Updater**: Checks `GitHub Releases`, `GitHub Raw` (`updates/latest.json`), `jsDelivr CDN`, and `GitHub Latest API` with HTTPS host validation and SHA-256 verification.
+
+---
+
+## Downloads & Installation
+
+Grab builds from **[GitHub Releases](https://github.com/YANGXULE1412/Agent-Me/releases)**:
+
+- **macOS**: Drag `AgentMe.app` into `/Applications`. Because builds are not Apple-notarized, if Gatekeeper warns the app cannot be opened, run:
+  ```bash
+  xattr -rd com.apple.quarantine /Applications/AgentMe.app
+  ```
+- **Windows**: Run the `-setup.exe` installer (bundles `sing-box` and isolated WebView2 profiles).
+- **Android / iOS**: Universal `.apk` and unsigned `.ipa` builds.
+- **Self-Hosted Sync**: Docker image `ghcr.io/yangxule1412/agent-me-sync-server:latest` ([`sync-server/`](sync-server)) or Cloudflare Workers ([`sync-server-cf/`](sync-server-cf)).
+
+---
+
+## Development
+
+Requires Node.js 22+ and Rust 1.85+.
+
+```bash
+npm ci
+npm run tauri -- dev
+npm run tauri -- build --config src-tauri/tauri.desktop.conf.json
+```
+
+---
+
+## Acknowledgements & License
+
+- UI inspirations from [jlcodes99/cockpit-tools](https://github.com/jlcodes99/cockpit-tools); protocol & proxy pool references from [qybaihe/botark](https://github.com/qybaihe/botark) and [Resinat/Resin](https://github.com/Resinat/Resin).
+- Licensed under [Apache-2.0](LICENSE).

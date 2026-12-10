@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-select-clash-controller-proxy"
+description = "Enables the select_clash_controller_proxy command without any pre-configured scope."
+commands.allow = ["select_clash_controller_proxy"]
+
+[[permission]]
+identifier = "deny-select-clash-controller-proxy"
+description = "Denies the select_clash_controller_proxy command without any pre-configured scope."
+commands.deny = ["select_clash_controller_proxy"]

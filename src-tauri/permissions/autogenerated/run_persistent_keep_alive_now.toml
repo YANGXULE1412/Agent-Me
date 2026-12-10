@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-run-persistent-keep-alive-now"
+description = "Enables the run_persistent_keep_alive_now command without any pre-configured scope."
+commands.allow = ["run_persistent_keep_alive_now"]
+
+[[permission]]
+identifier = "deny-run-persistent-keep-alive-now"
+description = "Denies the run_persistent_keep_alive_now command without any pre-configured scope."
+commands.deny = ["run_persistent_keep_alive_now"]

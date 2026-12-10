@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-sync-account-cookies-from-chrome"
+description = "Enables the sync_account_cookies_from_chrome command without any pre-configured scope."
+commands.allow = ["sync_account_cookies_from_chrome"]
+
+[[permission]]
+identifier = "deny-sync-account-cookies-from-chrome"
+description = "Denies the sync_account_cookies_from_chrome command without any pre-configured scope."
+commands.deny = ["sync_account_cookies_from_chrome"]

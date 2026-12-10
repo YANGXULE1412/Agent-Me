@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-builtin-browser-add-monitor"
+description = "Enables the builtin_browser_add_monitor command without any pre-configured scope."
+commands.allow = ["builtin_browser_add_monitor"]
+
+[[permission]]
+identifier = "deny-builtin-browser-add-monitor"
+description = "Denies the builtin_browser_add_monitor command without any pre-configured scope."
+commands.deny = ["builtin_browser_add_monitor"]

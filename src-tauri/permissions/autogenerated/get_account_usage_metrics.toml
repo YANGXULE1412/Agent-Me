@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-get-account-usage-metrics"
+description = "Enables the get_account_usage_metrics command without any pre-configured scope."
+commands.allow = ["get_account_usage_metrics"]
+
+[[permission]]
+identifier = "deny-get-account-usage-metrics"
+description = "Denies the get_account_usage_metrics command without any pre-configured scope."
+commands.deny = ["get_account_usage_metrics"]

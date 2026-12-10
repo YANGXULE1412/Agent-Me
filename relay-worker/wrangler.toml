@@ -1,0 +1,16 @@
+name = "maam-sync-relay"
+main = "src/index.js"
+compatibility_date = "2026-01-01"
+
+# 可按需绑定自定义域名：
+# routes = [
+#   { pattern = "sync.example.com", custom_domain = true }
+# ]
+
+[[durable_objects.bindings]]
+name = "RELAY_DROPS"
+class_name = "RelayDropDO"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["RelayDropDO"]

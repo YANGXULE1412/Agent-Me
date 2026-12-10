@@ -1,0 +1,32 @@
+{
+  "version": "0.8.0",
+  "notes": "- feat(release): v0.8.0 — fix Muse naming, upgrade Built-in Browser deep research, modularize & smart workflows\n- chore(release): sync updates/latest.json for v0.7.2\n- fix(ci): resolve Windows receiver type and mobile cfg gate for v0.7.2\n- feat(release): v0.7.2 — built-in browser multi-tab, split resizer, monitor diff, fast search, Windows & mobile parity\n- chore(release): sync updates/latest.json for v0.7.1\n- chore(release): add Windows, macOS Universal, and iOS assets to v0.7.1 manifest\n- ci: enable Agent Me multi-platform release workflow & auto-sync latest.json\n- release: Agent Me v0.7.1 — 命令面板、动态托盘、深色模式全适配、分级防抖落盘与性能优化\n- release: Agent Me v0.7.0 — 独立品牌重构、Live Deck 实时保活、左侧平台收纳、Chrome Cookie 导入与多源更新\n- fix: upgrade sync-server Docker rust base image and complete self-hosted sync EN translations",
+  "pub_date": "2026-12-10T07:55:25Z",
+  "release_page_url": "https://github.com/YANGXULE1412/Agent-Me/releases/tag/v0.8.0",
+  "platforms": {
+    "macos": {
+      "url": "https://github.com/YANGXULE1412/Agent-Me/releases/download/v0.8.0/agent-me-macos-universal.app.tar.gz",
+      "sha256": "6745fae83528c60916d3b07ec4ad09ac342f30748928e3f8e920101afbaa0fe5",
+      "filename": "agent-me-macos-universal.app.tar.gz",
+      "size": 42694237
+    },
+    "windows": {
+      "url": "https://github.com/YANGXULE1412/Agent-Me/releases/download/v0.8.0/agent-me-windows-x64-setup.exe",
+      "sha256": "695d655bdff9d7b9dae1378a5faba4a6023f89f701889f1df5ecfc5805cddd85",
+      "filename": "agent-me-windows-x64-setup.exe",
+      "size": 17114222
+    },
+    "android": {
+      "url": "https://github.com/YANGXULE1412/Agent-Me/releases/download/v0.8.0/agent-me-android-universal-release.apk",
+      "sha256": "9613d058b770f831a383ac85098dd9acbb0324208df6fc55933bbb44b43e9f20",
+      "filename": "agent-me-android-universal-release.apk",
+      "size": 78568687
+    },
+    "ios": {
+      "url": "https://github.com/YANGXULE1412/Agent-Me/releases/download/v0.8.0/agent-me-ios-unsigned.ipa",
+      "sha256": "17856b6e7dfda07d29cc0602a1d96ff10ea200f3698df35886b08b333b93436d",
+      "filename": "agent-me-ios-unsigned.ipa",
+      "size": 9126101
+    }
+  }
+}
