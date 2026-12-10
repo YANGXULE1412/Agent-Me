@@ -776,7 +776,13 @@ fi"#;
 
   let app_clone = app.clone();
   tauri::async_runtime::spawn(async move {
+    use tauri::Manager as _;
     tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+    if let Some(mgr) = app_clone.try_state::<std::sync::Arc<crate::session_manager::SessionManager>>() {
+      mgr.flush_pending_store_save_blocking();
+    }
+    crate::mark_quit_requested();
+    crate::cleanup_tray_before_exit(&app_clone);
     app_clone.exit(0);
   });
 
@@ -820,7 +826,13 @@ async fn install_windows_update(
 
   let app_clone = app.clone();
   tauri::async_runtime::spawn(async move {
+    use tauri::Manager as _;
     tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+    if let Some(mgr) = app_clone.try_state::<std::sync::Arc<crate::session_manager::SessionManager>>() {
+      mgr.flush_pending_store_save_blocking();
+    }
+    crate::mark_quit_requested();
+    crate::cleanup_tray_before_exit(&app_clone);
     app_clone.exit(0);
   });
 

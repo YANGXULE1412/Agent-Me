@@ -121,6 +121,7 @@ jobs:
         with:
           distribution: temurin
           java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
       - name: Install Android SDK and NDK
         run: |
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "platforms;android-37.0" "build-tools;$BUILD_TOOLS" "ndk;$NDK_VERSION"
@@ -133,6 +134,11 @@ jobs:
           workspaces: ./src-tauri -> target
       - run: npm ci
       - run: npm run tauri -- android init --ci --skip-targets-install
+      - name: Harden Android Gradle repositories
+        run: |
+          if [ -f src-tauri/gen/android/buildSrc/build.gradle.kts ] && ! grep -q "mavenCentral" src-tauri/gen/android/buildSrc/build.gradle.kts; then
+            printf '\nrepositories {\n  google()\n  mavenCentral()\n  gradlePluginPortal()\n}\n' >> src-tauri/gen/android/buildSrc/build.gradle.kts
+          fi
       - name: Build test APK
         if: env.APK_VARIANT == 'debug'
         run: |
@@ -143,6 +149,7 @@ jobs:
               break
             fi
             echo "Android debug APK build failed on attempt $attempt, retrying..." >&2
+            [ -x src-tauri/gen/android/gradlew ] && (cd src-tauri/gen/android && ./gradlew --stop || true)
             sleep 20
           done
           if [ "$ok" -ne 1 ]; then
@@ -159,6 +166,7 @@ jobs:
               break
             fi
             echo "Android release APK build failed on attempt $attempt, retrying..." >&2
+            [ -x src-tauri/gen/android/gradlew ] && (cd src-tauri/gen/android && ./gradlew --stop || true)
             sleep 20
           done
           if [ "$ok" -ne 1 ]; then

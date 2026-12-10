@@ -1657,7 +1657,10 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
       .or_else(|| settings_obj.get("reply_sound_custom_data_url"))
       .and_then(|v| v.as_str())
       .map(str::trim)
-      .filter(|s| s.starts_with("data:audio/") && s.len() <= 2_900_000)
+      .filter(|s| {
+        (s.starts_with("data:audio/") && s.len() <= 2_900_000)
+          || *s == CUSTOM_REPLY_SOUND_FILE_SENTINEL
+      })
     {
       settings.reply_sound_custom_data_url = Some(data_url.to_string());
     }
@@ -2746,6 +2749,44 @@ pub fn remove_offloaded_avatars_for_uuid(store_path: &Path, uuid: &str) {
       }
     }
   }
+}
+
+pub const CUSTOM_REPLY_SOUND_FILE_SENTINEL: &str = "file:custom_reply_sound";
+
+pub fn write_offloaded_custom_reply_sound(
+  app_data_dir: &Path,
+  data_url: &str,
+) -> Result<(), String> {
+  fs::create_dir_all(app_data_dir).map_err(|e| format!("创建配置目录失败: {e}"))?;
+  let target = app_data_dir.join("custom_reply_sound.dataurl");
+  let tmp = app_data_dir.join(format!(".custom_reply_sound.tmp.{}", Uuid::new_v4().simple()));
+  {
+    let mut file = File::create(&tmp).map_err(|e| format!("创建音效缓存失败: {e}"))?;
+    file
+      .write_all(data_url.as_bytes())
+      .map_err(|e| format!("写入音效缓存失败: {e}"))?;
+    file
+      .sync_all()
+      .map_err(|e| format!("同步音效缓存失败: {e}"))?;
+  }
+  fs::rename(&tmp, &target).map_err(|e| {
+    let _ = fs::remove_file(&tmp);
+    format!("保存音效缓存失败: {e}")
+  })
+}
+
+pub fn load_offloaded_custom_reply_sound(app_data_dir: &Path) -> Option<String> {
+  let target = app_data_dir.join("custom_reply_sound.dataurl");
+  let content = fs::read_to_string(target).ok()?;
+  if content.starts_with("data:audio/") && content.len() <= 2_900_000 {
+    Some(content)
+  } else {
+    None
+  }
+}
+
+pub fn remove_offloaded_custom_reply_sound(app_data_dir: &Path) {
+  let _ = fs::remove_file(app_data_dir.join("custom_reply_sound.dataurl"));
 }
 
 static LAST_SAVED_STORE_HASHES: OnceLock<Mutex<HashMap<PathBuf, (u64, u64)>>> = OnceLock::new();

@@ -157,3 +157,54 @@
   content-visibility: auto;
   contain-intrinsic-size: auto 76px;
 }
+
+.chat-search-mark {
+  background: rgba(250, 204, 21, 0.38);
+  color: inherit;
+  border-radius: 3px;
+  padding: 0 2px;
+}
+
+.bb-progress-track {
+  position: relative;
+  width: 68px;
+  height: 5px;
+  border-radius: 999px;
+  background: rgba(148, 163, 184, 0.28);
+  overflow: hidden;
+  flex-shrink: 0;
+}
+
+.bb-progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #2563eb, #38bdf8);
+  transition: width 0.22s ease;
+}
+
+.bb-pause-btn.is-paused {
+  border-color: rgba(245, 158, 11, 0.55);
+  color: #d97706;
+}
+
+.wx-drawer-diag-ops {
+  display: flex;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.wx-drawer-diag-ops .mini-btn {
+  flex: 1 1 0;
+}
+
+.wx-drawer-badge-ok {
+  color: #16a34a;
+}
+
+.wx-drawer-badge-warn {
+  color: #d97706;
+}
+
+.wx-drawer-badge-err {
+  color: #dc2626;
+}

@@ -2038,7 +2038,7 @@ body,
   inset: 0;
   border-radius: 999px;
   background: #ef4444;
-  animation: maam-update-pulse 2.2s ease-out infinite;
+  animation: maam-update-pulse 2.2s ease-out 3;
 }
 
 .warn-dot {

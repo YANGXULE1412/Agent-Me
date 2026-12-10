@@ -400,3 +400,17 @@ export function stripNoteActionBlocksForDisplay(text: string): string {
     .replace(/\n{3,}/g, "\n\n")
     .trim();
 }
+
+export function highlightSearchMatchesInHtml(html: string, query: string): string {
+  const clean = query.trim();
+  if (!clean || !html) return html;
+  const escapedQuery = clean.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const re = new RegExp(`(${escapedQuery})`, "gi");
+  const segments = html.split(/(<[^>]+>)/g);
+  return segments
+    .map((seg) => {
+      if (!seg || seg.startsWith("<")) return seg;
+      return seg.replace(re, '<mark class="chat-search-mark">$1</mark>');
+    })
+    .join("");
+}

@@ -1,10 +1,48 @@
+import { invoke } from "@tauri-apps/api/core";
 import { REPLY_SOUND_PRESETS } from "../constants/ui";
 
 export type ReplySoundSettingsSlice = {
   replySoundVolume?: number;
   replySoundPreset?: string | null;
+  replySoundCustomName?: string | null;
   replySoundCustomDataUrl?: string | null;
 };
+
+let cachedCustomAudioDataUrl: string | null | undefined = undefined;
+let inflightCustomAudioFetch: Promise<string | null> | null = null;
+
+export function invalidateCachedCustomReplySound(): void {
+  cachedCustomAudioDataUrl = undefined;
+  inflightCustomAudioFetch = null;
+}
+
+export async function resolveCustomReplySoundDataUrl(
+  settings?: ReplySoundSettingsSlice | null
+): Promise<string | null> {
+  const inline = settings?.replySoundCustomDataUrl;
+  if (inline && inline.startsWith("data:audio/")) {
+    return inline;
+  }
+  if (!settings?.replySoundCustomName) {
+    return null;
+  }
+  if (cachedCustomAudioDataUrl !== undefined) {
+    return cachedCustomAudioDataUrl;
+  }
+  if (!inflightCustomAudioFetch) {
+    inflightCustomAudioFetch = invoke<string | null>("get_custom_reply_sound_data_url")
+      .then((res) => {
+        cachedCustomAudioDataUrl =
+          typeof res === "string" && res.startsWith("data:audio/") ? res : null;
+        return cachedCustomAudioDataUrl;
+      })
+      .catch(() => null)
+      .finally(() => {
+        inflightCustomAudioFetch = null;
+      });
+  }
+  return inflightCustomAudioFetch;
+}
 
 let soundSettingsProvider: () => ReplySoundSettingsSlice | null | undefined = () => null;
 
@@ -101,7 +139,13 @@ export async function playBuiltInChime(vol: number): Promise<void> {
 
 export function playReplyNotificationSound(
   force = false,
-  override?: { volume?: number; preset?: string | null; customDataUrl?: string | null }
+  override?: {
+    volume?: number;
+    preset?: string | null;
+    customName?: string | null;
+    customDataUrl?: string | null;
+    clearCustom?: boolean;
+  }
 ): void {
   const now = Date.now();
   if (!force && now - lastReplySoundAt < 1200) return;
@@ -112,18 +156,30 @@ export function playReplyNotificationSound(
   const vol = Math.max(0, Math.min(100, rawVol)) / 100;
   if (vol <= 0) return;
 
-  const customDataUrl =
-    override && "customDataUrl" in override
-      ? override.customDataUrl ?? null
-      : currentSettings?.replySoundCustomDataUrl ?? null;
-
   const preset = resolveReplySoundPreset(
     override && "preset" in override ? override.preset : currentSettings?.replySoundPreset
   );
-  const audioSrc =
-    customDataUrl && customDataUrl.startsWith("data:audio/") ? customDataUrl : preset.src;
 
   void (async () => {
+    let customDataUrl: string | null = null;
+    if (override && override.clearCustom) {
+      customDataUrl = null;
+    } else if (override?.customDataUrl && override.customDataUrl.startsWith("data:audio/")) {
+      customDataUrl = override.customDataUrl;
+    } else if (override && "customName" in override) {
+      if (override.customName) {
+        customDataUrl = await resolveCustomReplySoundDataUrl({
+          replySoundCustomName: override.customName,
+          replySoundCustomDataUrl: override.customDataUrl ?? null,
+        });
+      }
+    } else if (!override || !("customDataUrl" in override)) {
+      customDataUrl = await resolveCustomReplySoundDataUrl(currentSettings);
+    }
+
+    const audioSrc =
+      customDataUrl && customDataUrl.startsWith("data:audio/") ? customDataUrl : preset.src;
+
     try {
       if (sharedNotifyAudioStopTimer !== null) {
         clearTimeout(sharedNotifyAudioStopTimer);

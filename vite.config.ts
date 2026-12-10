@@ -29,7 +29,7 @@ export default defineConfig({
           if (id.includes("/src/locales/")) {
             return "locales";
           }
-          if (id.includes("/src/views/") && !id.endsWith("Modal.ts")) {
+          if (id.includes("/src/views/") && !id.endsWith("Modal.ts") && !id.endsWith("Modals.ts")) {
             return "views";
           }
           if (id.includes("/src/utils/") || id.includes("/src/constants/")) {

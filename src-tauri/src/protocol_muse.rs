@@ -637,7 +637,12 @@ pub async fn fetch_gateway_creds(
     }
 
     if round < 7 {
-      tokio::time::sleep(Duration::from_millis(1800)).await;
+      let wait_ms = match round {
+        0 | 1 => 650,
+        2 | 3 => 1000,
+        _ => 1500,
+      };
+      tokio::time::sleep(Duration::from_millis(wait_ms)).await;
     }
   }
 

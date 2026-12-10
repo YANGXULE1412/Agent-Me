@@ -120,14 +120,16 @@ pub fn build_protocol_http_client(
   proxy_url: Option<&url::Url>,
   timeout_secs: u64,
 ) -> Result<reqwest::Client, String> {
-  let Some(upstream) = proxy_url else {
-    return build_fresh_protocol_http_client(None, timeout_secs);
-  };
-  if crate::proxy_bridge::is_dynamic_rotating_proxy(upstream) {
-    return build_fresh_protocol_http_client(Some(upstream), timeout_secs);
+  if let Some(upstream) = proxy_url {
+    if crate::proxy_bridge::is_dynamic_rotating_proxy(upstream) {
+      return build_fresh_protocol_http_client(Some(upstream), timeout_secs);
+    }
   }
-  let effective = crate::proxy_bridge::resolve_local_http_proxy(upstream)?;
-  let cache_key = (effective.as_str().to_string(), timeout_secs);
+  let cache_key_str = match proxy_url {
+    Some(upstream) => crate::proxy_bridge::resolve_local_http_proxy(upstream)?.to_string(),
+    None => "__direct__".to_string(),
+  };
+  let cache_key = (cache_key_str, timeout_secs);
   let cache = PROTOCOL_CLIENT_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
   if let Ok(guard) = cache.lock() {
     if let Some(existing) = guard.get(&cache_key) {
@@ -135,7 +137,7 @@ pub fn build_protocol_http_client(
     }
   }
 
-  let built = build_fresh_protocol_http_client(Some(upstream), timeout_secs)?;
+  let built = build_fresh_protocol_http_client(proxy_url, timeout_secs)?;
   if let Ok(mut guard) = cache.lock() {
     if guard.len() > 96 {
       guard.clear();

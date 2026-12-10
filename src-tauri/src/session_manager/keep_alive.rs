@@ -232,14 +232,18 @@ impl SessionManager {
         .collect()
     };
 
-    for (key, allowed_hosts, entry_url, app_data_dir) in targets {
-      if let Some(specs) = self
-        .read_cookie_specs_for_vault(app, &key, &allowed_hosts, &entry_url)
-        .await
-      {
-        let _ = cookie_vault::upsert_account_cookies(&app_data_dir, &key, specs);
-      }
-    }
+    use futures_util::stream::{self, StreamExt};
+
+    stream::iter(targets)
+      .for_each_concurrent(4, |(key, allowed_hosts, entry_url, app_data_dir)| async move {
+        if let Some(specs) = self
+          .read_cookie_specs_for_vault(app, &key, &allowed_hosts, &entry_url)
+          .await
+        {
+          let _ = cookie_vault::upsert_account_cookies(&app_data_dir, &key, specs);
+        }
+      })
+      .await;
   }
 
   pub(super) async fn run_background_keep_alive_tick_with_mode(
@@ -247,6 +251,8 @@ impl SessionManager {
     app: &AppHandle,
     force_all: bool,
   ) -> KeepAliveReport {
+    use futures_util::stream::{self, StreamExt};
+
     let now = now_ms();
     let (total_auth, selected): (usize, Vec<(AccountKey, Option<Url>, PathBuf, ProviderSpec, Url)>) = {
       let mut locked = self.inner.lock().await;
@@ -294,92 +300,104 @@ impl SessionManager {
       (total_auth, candidates)
     };
 
+    let per_account_counts: Vec<(usize, usize)> = stream::iter(selected)
+      .map(|(key, proxy_url, app_data_dir, spec, entry_url)| async move {
+        let mut acct_vaulted = 0usize;
+        let mut acct_refreshed = 0usize;
+        let Some((probe_url, referer)) = keep_alive_probe_target(&key.provider_id) else {
+          return (0, 0);
+        };
+        let Ok(parsed_probe) = Url::parse(probe_url) else {
+          return (0, 0);
+        };
+        let target_host = parsed_probe.host_str().unwrap_or_default().to_ascii_lowercase();
+
+        let live_specs = self
+          .read_cookie_specs_for_vault(app, &key, &spec.allowed_hosts, &entry_url)
+          .await;
+        let vault_entry = cookie_vault::load_account_cookies(&app_data_dir, &key);
+        let Some(base_specs) = live_specs.clone().or_else(|| vault_entry.as_ref().map(|v| v.cookies.clone())) else {
+          return (0, 0);
+        };
+
+        // Ensure vault always has an encrypted snapshot of currently active cookies.
+        if let Some(ref fresh_live) = live_specs {
+          if force_all || vault_entry.is_none() {
+            if cookie_vault::upsert_account_cookies(&app_data_dir, &key, fresh_live.clone()).is_ok() {
+              acct_vaulted = 1;
+            }
+          } else {
+            acct_vaulted = 1;
+          }
+        } else if vault_entry.is_some() {
+          acct_vaulted = 1;
+        }
+
+        let cookie_header = cookie_vault::cookie_specs_to_header(&base_specs, &target_host);
+        if cookie_header.is_empty() {
+          return (acct_vaulted, 0);
+        }
+
+        let bucket = format!("{}:{}", key.provider_id.as_str(), key.uuid);
+        let Ok(client) =
+          crate::protocol_client::build_account_protocol_http_client(&bucket, proxy_url.as_ref(), 15)
+        else {
+          return (acct_vaulted, 0);
+        };
+
+        let resp = match client
+          .get(probe_url)
+          .header(reqwest::header::COOKIE, &cookie_header)
+          .header(reqwest::header::ORIGIN, referer.trim_end_matches('/'))
+          .header(reqwest::header::REFERER, referer)
+          .send()
+          .await
+        {
+          Ok(r) => r,
+          Err(_) => {
+            crate::protocol_client::evict_account_protocol_http_client(&bucket);
+            return (acct_vaulted, 0);
+          }
+        };
+
+        let status = resp.status();
+        if status.is_success() || status.is_redirection() {
+          acct_refreshed = 1;
+          let mut set_cookies = Vec::new();
+          for val in resp.headers().get_all(reqwest::header::SET_COOKIE) {
+            if let Ok(raw) = val.to_str() {
+              set_cookies.push(raw.to_string());
+            }
+          }
+          if !set_cookies.is_empty() {
+            let (merged, changed) = cookie_vault::merge_set_cookie_headers(
+              &base_specs,
+              &set_cookies,
+              &target_host,
+              &spec.allowed_hosts,
+            );
+            if changed {
+              let _ = cookie_vault::upsert_account_cookies(&app_data_dir, &key, merged.clone());
+              #[cfg(target_os = "macos")]
+              if let Ok(parsed_uuid) = Uuid::parse_str(&key.uuid) {
+                let _ = platform::write_macos_cookies_to_store(app, parsed_uuid, &merged).await;
+              }
+              #[cfg(desktop)]
+              self.refresh_account_cookie_expiry(app, key.clone(), true).await;
+            }
+          }
+        }
+        (acct_vaulted, acct_refreshed)
+      })
+      .buffer_unordered(4)
+      .collect()
+      .await;
+
     let mut vaulted_count = 0usize;
     let mut refreshed_count = 0usize;
-    for (key, proxy_url, app_data_dir, spec, entry_url) in selected {
-      let Some((probe_url, referer)) = keep_alive_probe_target(&key.provider_id) else {
-        continue;
-      };
-      let Ok(parsed_probe) = Url::parse(probe_url) else {
-        continue;
-      };
-      let target_host = parsed_probe.host_str().unwrap_or_default().to_ascii_lowercase();
-
-      let live_specs = self
-        .read_cookie_specs_for_vault(app, &key, &spec.allowed_hosts, &entry_url)
-        .await;
-      let vault_entry = cookie_vault::load_account_cookies(&app_data_dir, &key);
-      let Some(base_specs) = live_specs.clone().or_else(|| vault_entry.as_ref().map(|v| v.cookies.clone())) else {
-        continue;
-      };
-
-      // Ensure vault always has an encrypted snapshot of currently active cookies.
-      if let Some(ref fresh_live) = live_specs {
-        if force_all || vault_entry.is_none() {
-          if cookie_vault::upsert_account_cookies(&app_data_dir, &key, fresh_live.clone()).is_ok() {
-            vaulted_count += 1;
-          }
-        } else {
-          vaulted_count += 1;
-        }
-      } else if vault_entry.is_some() {
-        vaulted_count += 1;
-      }
-
-      let cookie_header = cookie_vault::cookie_specs_to_header(&base_specs, &target_host);
-      if cookie_header.is_empty() {
-        continue;
-      }
-
-      let bucket = format!("{}:{}", key.provider_id.as_str(), key.uuid);
-      let Ok(client) =
-        crate::protocol_client::build_account_protocol_http_client(&bucket, proxy_url.as_ref(), 15)
-      else {
-        continue;
-      };
-
-      let resp = match client
-        .get(probe_url)
-        .header(reqwest::header::COOKIE, &cookie_header)
-        .header(reqwest::header::ORIGIN, referer.trim_end_matches('/'))
-        .header(reqwest::header::REFERER, referer)
-        .send()
-        .await
-      {
-        Ok(r) => r,
-        Err(_) => {
-          crate::protocol_client::evict_account_protocol_http_client(&bucket);
-          continue;
-        }
-      };
-
-      let status = resp.status();
-      if status.is_success() || status.is_redirection() {
-        refreshed_count += 1;
-        let mut set_cookies = Vec::new();
-        for val in resp.headers().get_all(reqwest::header::SET_COOKIE) {
-          if let Ok(raw) = val.to_str() {
-            set_cookies.push(raw.to_string());
-          }
-        }
-        if !set_cookies.is_empty() {
-          let (merged, changed) = cookie_vault::merge_set_cookie_headers(
-            &base_specs,
-            &set_cookies,
-            &target_host,
-            &spec.allowed_hosts,
-          );
-          if changed {
-            let _ = cookie_vault::upsert_account_cookies(&app_data_dir, &key, merged.clone());
-            #[cfg(target_os = "macos")]
-            if let Ok(parsed_uuid) = Uuid::parse_str(&key.uuid) {
-              let _ = platform::write_macos_cookies_to_store(app, parsed_uuid, &merged).await;
-            }
-            #[cfg(desktop)]
-            self.refresh_account_cookie_expiry(app, key.clone(), true).await;
-          }
-        }
-      }
+    for (v, r) in per_account_counts {
+      vaulted_count += v;
+      refreshed_count += r;
     }
 
     KeepAliveReport {

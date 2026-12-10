@@ -971,23 +971,12 @@ fn attach_builtin_browser_tab_sync(
     if scheme != "http" && scheme != "https" && url.as_str() != "about:blank" {
       return false;
     }
-    if url.as_str() != "about:blank" {
-      if let Some(mgr) = app_nav.try_state::<Arc<crate::session_manager::SessionManager>>() {
-        mgr.update_builtin_browser_tab_meta(&app_nav, &tab_id_nav, url.as_str(), "");
-      } else {
-        let _ = app_nav.emit_to(
-          "manager",
-          "builtin-browser-nav",
-          BuiltinBrowserNavEvent {
-            url: url.to_string(),
-            title: String::new(),
-          },
-        );
-      }
-    }
     true
   })
   .on_new_window(move |url, _features| {
+    if crate::providers::is_silent_background_iframe_url(&url) {
+      return tauri::webview::NewWindowResponse::Deny;
+    }
     let scheme = url.scheme().to_ascii_lowercase();
     if scheme == "http" || scheme == "https" {
       let app_t = app_win.clone();
@@ -1232,11 +1221,30 @@ pub async fn capture_builtin_browser_snapshot(wv: &tauri::Webview) -> Result<Pag
         cleanBody = ((mainEl && mainEl.innerText && mainEl.innerText.trim().length > 120 ? mainEl.innerText : (document.body && document.body.innerText)) || '').replace(/\n{3,}/g, '\n\n').trim();
       }
       const bodyText = (searchDigest + headingsDigest + cleanBody).slice(0, 5600);
+      let mut enrichedText = bodyText;
+      if enrichedText.trim().length < 260 {
+        try {
+          const extras = [];
+          const seenEx = new Set();
+          for (const el of document.querySelectorAll('[aria-label], img[alt], figure figcaption, [role="article"], article, section')) {
+            if (extras.length >= 20) break;
+            if (el.closest && el.closest('header, nav, footer, [aria-hidden="true"]')) continue;
+            const t = (el.getAttribute('aria-label') || el.getAttribute('alt') || el.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 120);
+            if (t.length >= 4 && !seenEx.has(t) && !enrichedText.includes(t)) {
+              seenEx.add(t);
+              extras.push(t);
+            }
+          }
+          if (extras.length > 0) {
+            enrichedText = (enrichedText + (enrichedText ? '\n\n' : '') + '【图文/卡片补充】\n' + extras.join(' · ')).slice(0, 5600);
+          }
+        } catch (_) {}
+      }
       return JSON.stringify({
         url: String(location.href || ''),
         title: String(document.title || ''),
         selection: sel,
-        text: bodyText,
+        text: enrichedText,
         scrollY: Math.round(window.scrollY || 0),
         scrollHeight: Math.round((document.documentElement && document.documentElement.scrollHeight) || 0),
         viewportHeight: vh,

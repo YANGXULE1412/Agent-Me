@@ -303,7 +303,10 @@ export function renderSettingsModalHtml(
           <div class="notify-sound-presets">
             ${(() => {
               const currentPreset = modal.replySoundPreset;
-              const hasCustomSound = Boolean(modal.replySoundCustomDataUrl);
+              const hasCustomSound = Boolean(
+                modal.replySoundCustomDataUrl ||
+                  (!modal.clearReplySoundCustom && modal.replySoundCustomName)
+              );
               return REPLY_SOUND_PRESETS.map((preset) => {
                 const active = !hasCustomSound && currentPreset === preset.id;
                 return `<button class="notify-preset-btn${active ? " active" : ""}" type="button" data-reply-sound-preset="${preset.id}" ${saving ? "disabled" : ""}>${tHtml(preset.label)}</button>`;
@@ -314,7 +317,11 @@ export function renderSettingsModalHtml(
         <div class="notify-sound-row">
           <span class="notify-sound-label">${tHtml("通知音效")}</span>
           ${(() => {
-            const soundTitle = modal.replySoundCustomDataUrl
+            const hasCustomSound = Boolean(
+              modal.replySoundCustomDataUrl ||
+                (!modal.clearReplySoundCustom && modal.replySoundCustomName)
+            );
+            const soundTitle = hasCustomSound
               ? modal.replySoundCustomName || t("自定义通知音")
               : `${t("内置")} · ${t(resolveReplySoundPreset(modal.replySoundPreset).label)}`;
             return `<span class="notify-sound-name" title="${escapeHtml(soundTitle)}">${escapeHtml(soundTitle)}</span>`;
@@ -322,7 +329,12 @@ export function renderSettingsModalHtml(
           <div class="notify-sound-actions">
             <input id="modal-reply-sound-file" type="file" accept="audio/*,.mp3,.wav,.ogg,.m4a,.aac,.flac,.webm" hidden />
             <button id="modal-pick-sound-btn" class="btn mini-test-btn" type="button" ${saving ? "disabled" : ""}>${tHtml("上传音频")}</button>
-            ${modal.replySoundCustomDataUrl ? `<button id="modal-clear-sound-btn" class="btn mini-test-btn" type="button" ${saving ? "disabled" : ""}>${tHtml("恢复默认")}</button>` : ""}
+            ${
+              modal.replySoundCustomDataUrl ||
+              (!modal.clearReplySoundCustom && modal.replySoundCustomName)
+                ? `<button id="modal-clear-sound-btn" class="btn mini-test-btn" type="button" ${saving ? "disabled" : ""}>${tHtml("恢复默认")}</button>`
+                : ""
+            }
           </div>
         </div>
       </div>

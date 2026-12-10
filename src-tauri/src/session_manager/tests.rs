@@ -2107,6 +2107,16 @@
         "免费版",
         "详细信息",
         "搜到了，今天最主要的 GPT 消息有两条：",
+        "正在预热",
+        "预热中",
+        "正在连接",
+        "正在思考",
+        "努力工作中",
+        "Warming up",
+        "Connecting",
+        "Thinking",
+        "Working",
+        "Initializing",
       ] {
         let (snap, fg) =
           SessionManager::apply_detected_agent_name_locked(&mut locked, &key, 0, noise);
@@ -2118,7 +2128,29 @@
       assert!(!SessionManager::is_task_like_agent_name("claude"));
       assert!(webview_scripts::WEBVIEW_BROWSER_DIRECT_CONTROL_JS.trim_end().ends_with("})();"));
     }
-    let _ = std::fs::remove_dir_all(&temp_dir);
+
+    // Persist a polluted status-like name and verify SessionManager::new self-heals it.
+    {
+      let mut locked = mgr.inner.lock().await;
+      locked.store.accounts[0].alias = "正在预热".to_string();
+      locked.store.accounts[0].agent_name = Some("正在预热".to_string());
+      locked.store.accounts[0].auto_alias = false;
+      crate::storage::save_store_atomic(&locked.store_path, &locked.store).unwrap();
+    }
+    let healed_mgr = SessionManager::new(temp_dir.clone());
+    {
+      let locked = healed_mgr.inner.lock().await;
+      assert_eq!(locked.store.accounts[0].alias, "已登录账号");
+      assert_eq!(locked.store.accounts[0].agent_name, None);
+      assert!(locked.store.accounts[0].auto_alias);
+    }
+
+    let stripe_inner = url::Url::parse("https://m.stripe.network/inner.html#url=https%3A%2F%2Fmuse.ai&title=%E8%81%8A%E5%A4%A9%20%E2%80%94%20GPT").unwrap();
+    assert!(crate::providers::is_silent_background_iframe_url(&stripe_inner));
+    let muse_home = url::Url::parse("https://muse.ai/").unwrap();
+    assert!(!crate::providers::is_silent_background_iframe_url(&muse_home));
+    let stripe_pay = url::Url::parse("https://checkout.stripe.com/pay/cs_live_123").unwrap();
+    assert!(!crate::providers::is_silent_background_iframe_url(&stripe_pay));
 
     let _ = std::fs::remove_dir_all(&temp_dir);
   }

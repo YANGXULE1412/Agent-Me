@@ -8,6 +8,7 @@ use reqwest::header::{HeaderMap, HeaderName, HeaderValue, ACCEPT, CONTENT_TYPE, 
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
@@ -1410,19 +1411,45 @@ fn normalize_qr_data_url(raw: &str) -> String {
 }
 
 fn build_qr_http_client(proxy_url: Option<&url::Url>) -> Result<reqwest::Client, String> {
+  static XIAODOU_QR_CLIENT_CACHE: OnceLock<Mutex<HashMap<String, reqwest::Client>>> = OnceLock::new();
+  let effective_opt = match proxy_url {
+    Some(upstream) => Some(crate::proxy_bridge::resolve_local_http_proxy(upstream)?),
+    None => None,
+  };
+  let cache_key = effective_opt
+    .as_ref()
+    .map(|u| u.to_string())
+    .unwrap_or_else(|| "__direct__".to_string());
+  let cache = XIAODOU_QR_CLIENT_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+  if let Ok(guard) = cache.lock() {
+    if let Some(existing) = guard.get(&cache_key) {
+      return Ok(existing.clone());
+    }
+  }
+
   let mut builder = new_reqwest_client_builder()
     .connect_timeout(Duration::from_secs(10))
     .timeout(Duration::from_secs(15))
+    .pool_idle_timeout(Duration::from_secs(90))
+    .pool_max_idle_per_host(4)
+    .http2_keep_alive_interval(Duration::from_secs(30))
+    .tcp_keepalive(Duration::from_secs(30))
     .redirect(reqwest::redirect::Policy::none());
-  if let Some(upstream) = proxy_url {
-    let effective = crate::proxy_bridge::resolve_local_http_proxy(upstream)?;
+  if let Some(ref effective) = effective_opt {
     let proxy = reqwest::Proxy::all(effective.as_str())
       .map_err(|e| format!("构造扫码代理失败: {e}"))?;
     builder = builder.proxy(proxy);
   }
-  builder
+  let client = builder
     .build()
-    .map_err(|e| format!("初始化扫码客户端失败: {e}"))
+    .map_err(|e| format!("初始化扫码客户端失败: {e}"))?;
+  if let Ok(mut guard) = cache.lock() {
+    if guard.len() > 24 {
+      guard.clear();
+    }
+    guard.insert(cache_key, client.clone());
+  }
+  Ok(client)
 }
 
 fn is_allowed_passport_host(host: &str) -> bool {

@@ -52,6 +52,184 @@ use updater::{InstallUpdateOutcome, InstallUpdateRequest, UpdateCheckResult};
 static QUIT_REQUESTED: AtomicBool = AtomicBool::new(false);
 
 #[cfg(desktop)]
+pub(crate) fn mark_quit_requested() {
+  QUIT_REQUESTED.store(true, Ordering::SeqCst);
+}
+
+#[cfg(desktop)]
+pub(crate) fn cleanup_tray_before_exit(app: &AppHandle) {
+  if let Some(tray) = app.tray_by_id("main-tray") {
+    let _ = tray.set_visible(false);
+  }
+  let _ = app.remove_tray_by_id("main-tray");
+  if let Some(guard) = app.try_state::<SingleInstanceGuard>() {
+    guard.release();
+  }
+}
+
+#[cfg(desktop)]
+pub(crate) struct SingleInstanceGuard {
+  port: u16,
+  wake_path: std::path::PathBuf,
+  stop_flag: Arc<AtomicBool>,
+  #[cfg(windows)]
+  lock_file: std::sync::Mutex<Option<std::fs::File>>,
+}
+
+#[cfg(desktop)]
+impl SingleInstanceGuard {
+  pub(crate) fn release(&self) {
+    self.stop_flag.store(true, Ordering::Release);
+    let _ = std::fs::remove_file(&self.wake_path);
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], self.port));
+    let _ = std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(80));
+    #[cfg(windows)]
+    if let Ok(mut guard) = self.lock_file.lock() {
+      drop(guard.take());
+    }
+  }
+}
+
+#[cfg(desktop)]
+impl Drop for SingleInstanceGuard {
+  fn drop(&mut self) {
+    self.release();
+  }
+}
+
+#[cfg(desktop)]
+fn try_wake_existing_instance(wake_path: &std::path::Path) -> bool {
+  use std::io::{BufRead, BufReader, Write};
+  let Ok(raw) = std::fs::read_to_string(wake_path) else {
+    return false;
+  };
+  let Some((port_str, token)) = raw.trim().split_once(':') else {
+    return false;
+  };
+  let Ok(port) = port_str.parse::<u16>() else {
+    return false;
+  };
+  let clean_token = token.trim();
+  if clean_token.is_empty() {
+    return false;
+  }
+  let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+  let Ok(mut stream) =
+    std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(500))
+  else {
+    return false;
+  };
+  let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(500)));
+  let _ = stream.set_write_timeout(Some(std::time::Duration::from_millis(500)));
+  if writeln!(stream, "SHOW {clean_token}").is_err() {
+    return false;
+  }
+  let _ = stream.flush();
+  let mut line = String::new();
+  let mut reader = BufReader::new(stream);
+  matches!(reader.read_line(&mut line), Ok(n) if n > 0 && line.trim() == "OK")
+}
+
+#[cfg(desktop)]
+pub(crate) fn try_acquire_single_instance(
+  app_data_dir: &std::path::Path,
+  on_wake: impl Fn() + Send + 'static,
+) -> Option<SingleInstanceGuard> {
+  use std::io::{BufRead, BufReader, Write};
+
+  let _ = std::fs::create_dir_all(app_data_dir);
+  let wake_path = app_data_dir.join("single_instance.wake");
+  #[cfg(windows)]
+  let lock_path = app_data_dir.join("single_instance.lock");
+  #[cfg(windows)]
+  let mut acquired_lock: Option<std::fs::File> = None;
+
+  for attempt in 0..6 {
+    if try_wake_existing_instance(&wake_path) {
+      return None;
+    }
+
+    #[cfg(windows)]
+    {
+      use std::os::windows::fs::OpenOptionsExt;
+      match std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .share_mode(0)
+        .open(&lock_path)
+      {
+        Ok(file) => {
+          acquired_lock = Some(file);
+        }
+        Err(_) => {
+          if attempt < 5 {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            continue;
+          }
+          let _ = try_wake_existing_instance(&wake_path);
+          return None;
+        }
+      }
+    }
+
+    #[cfg(not(windows))]
+    {
+      let _ = attempt;
+    }
+    break;
+  }
+
+  let Ok(listener) = std::net::TcpListener::bind("127.0.0.1:0") else {
+    return None;
+  };
+  let Ok(addr) = listener.local_addr() else {
+    return None;
+  };
+  let port = addr.port();
+  let token = uuid::Uuid::new_v4().simple().to_string();
+  let payload = format!("{port}:{token}");
+  if std::fs::write(&wake_path, payload.as_bytes()).is_err() {
+    return None;
+  }
+
+  let stop_flag = Arc::new(AtomicBool::new(false));
+  let stop_thread = Arc::clone(&stop_flag);
+  std::thread::spawn(move || {
+    for stream in listener.incoming().flatten() {
+      if stop_thread.load(Ordering::Acquire) || QUIT_REQUESTED.load(Ordering::Acquire) {
+        break;
+      }
+      let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(500)));
+      let _ = stream.set_write_timeout(Some(std::time::Duration::from_millis(500)));
+      let mut reader = BufReader::new(stream);
+      let mut line = String::new();
+      if reader.read_line(&mut line).is_ok() {
+        if stop_thread.load(Ordering::Acquire) || QUIT_REQUESTED.load(Ordering::Acquire) {
+          break;
+        }
+        if let Some(recv_tok) = line.trim().strip_prefix("SHOW ") {
+          if recv_tok.trim() == token {
+            let mut stream = reader.into_inner();
+            let _ = writeln!(stream, "OK");
+            let _ = stream.flush();
+            on_wake();
+          }
+        }
+      }
+    }
+  });
+
+  Some(SingleInstanceGuard {
+    port,
+    wake_path,
+    stop_flag,
+    #[cfg(windows)]
+    lock_file: std::sync::Mutex::new(acquired_lock),
+  })
+}
+
+#[cfg(desktop)]
 pub(crate) struct TrayMenuState {
   pub english: AtomicBool,
   pub last_signature: std::sync::Mutex<u64>,
@@ -297,7 +475,8 @@ fn handle_menu_action(app_handle: &AppHandle, raw_id: &str) {
       if let Some(mgr) = app_handle.try_state::<Arc<SessionManager>>() {
         mgr.flush_pending_store_save_blocking();
       }
-      QUIT_REQUESTED.store(true, Ordering::SeqCst);
+      mark_quit_requested();
+      cleanup_tray_before_exit(app_handle);
       app_handle.exit(0);
     }
     other => {
@@ -1332,6 +1511,13 @@ async fn clear_account_data(
 }
 
 #[tauri::command]
+async fn get_custom_reply_sound_data_url(
+  mgr: State<'_, Arc<SessionManager>>,
+) -> Result<Option<String>, String> {
+  Ok(mgr.get_custom_reply_sound_data_url().await)
+}
+
+#[tauri::command]
 async fn update_app_settings(
   app: AppHandle,
   mgr: State<'_, Arc<SessionManager>>,
@@ -1850,6 +2036,26 @@ async fn stop_builtin_browser_task(
   #[cfg(not(desktop))]
   {
     let _ = mgr;
+    Err("内置分屏浏览器仅支持桌面端".to_string())
+  }
+}
+
+#[tauri::command]
+async fn builtin_browser_set_paused(
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  paused: bool,
+) -> Result<bool, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以控制内置浏览器暂停状态".to_string());
+  }
+  #[cfg(desktop)]
+  {
+    mgr.set_builtin_browser_paused(paused).await
+  }
+  #[cfg(not(desktop))]
+  {
+    let _ = (mgr, paused);
     Err("内置分屏浏览器仅支持桌面端".to_string())
   }
 }
@@ -3093,6 +3299,20 @@ pub fn run() {
   builder
     .setup(|app| {
       let app_data_dir = app.path().app_data_dir()?;
+      #[cfg(desktop)]
+      {
+        let wake_handle = app.handle().clone();
+        match try_acquire_single_instance(&app_data_dir, move || {
+          show_and_focus_main_window(&wake_handle);
+        }) {
+          Some(guard) => {
+            app.manage(guard);
+          }
+          None => {
+            std::process::exit(0);
+          }
+        }
+      }
       let session_mgr = Arc::new(SessionManager::new(app_data_dir));
       app.manage(Arc::clone(&session_mgr));
 
@@ -3246,6 +3466,9 @@ pub fn run() {
               if let Some(win) = app_for_resize.get_window("main") {
                 let _ = win.hide();
               }
+            } else {
+              mark_quit_requested();
+              cleanup_tray_before_exit(&app_for_resize);
             }
           }
           _ => {}
@@ -3391,6 +3614,7 @@ pub fn run() {
       dismiss_notice,
       trigger_quota_sync,
       update_app_settings,
+      get_custom_reply_sound_data_url,
       test_reply_notification,
       switch_direct_chat_topic,
       delete_direct_chat_topic,
@@ -3461,6 +3685,7 @@ pub fn run() {
       builtin_browser_get_state,
       run_builtin_browser_chat,
       stop_builtin_browser_task,
+      builtin_browser_set_paused,
       builtin_browser_tabs_action,
       builtin_browser_set_proxy,
       builtin_browser_toggle_bookmark,
@@ -3486,6 +3711,8 @@ pub fn run() {
         if let Some(mgr) = app_handle.try_state::<Arc<SessionManager>>() {
           mgr.flush_pending_store_save_blocking();
         }
+        #[cfg(desktop)]
+        cleanup_tray_before_exit(app_handle);
         singbox_sidecar::shutdown_all();
       }
       #[cfg(target_os = "macos")]
@@ -3509,4 +3736,38 @@ pub fn run() {
       #[cfg(all(not(target_os = "macos"), not(mobile)))]
       let _ = app_handle;
     });
+}
+
+#[cfg(all(test, desktop))]
+mod single_instance_tests {
+  use super::*;
+  use std::sync::atomic::AtomicUsize;
+
+  #[test]
+  fn single_instance_wakes_first_and_releases_on_drop() {
+    let dir = std::env::temp_dir().join(format!(
+      "maam-single-inst-{}",
+      uuid::Uuid::new_v4().simple()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let wakes_cb = Arc::clone(&wakes);
+
+    let first = try_acquire_single_instance(&dir, move || {
+      wakes_cb.fetch_add(1, Ordering::SeqCst);
+    })
+    .expect("first instance should acquire lock");
+
+    let second = try_acquire_single_instance(&dir, || {});
+    assert!(second.is_none(), "second instance must defer to first");
+    assert_eq!(wakes.load(Ordering::SeqCst), 1, "first instance should receive wake");
+
+    first.release();
+
+    let third = try_acquire_single_instance(&dir, || {});
+    assert!(third.is_some(), "new instance should acquire immediately after release");
+    drop(first);
+    drop(third);
+    let _ = std::fs::remove_dir_all(&dir);
+  }
 }

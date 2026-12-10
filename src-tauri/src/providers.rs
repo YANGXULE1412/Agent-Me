@@ -410,8 +410,20 @@ const EMBEDDED_WIDGET_HOSTS: &[&str] = &[
   "captcha-delivery.com",
   "firebaseapp.com",
   "stripe.com",
+  "stripe.network",
   "stripecdn.com",
 ];
+
+pub fn is_silent_background_iframe_url(url: &Url) -> bool {
+  let Some(host) = url.host_str() else {
+    return false;
+  };
+  let path = url.path().to_ascii_lowercase();
+  host_matches(host, "stripe.network")
+    || host_matches(host, "m.stripe.com")
+    || ((host_matches(host, "stripe.com") || host_matches(host, "stripecdn.com"))
+      && (path.ends_with("/inner.html") || path.ends_with("/outer.html")))
+}
 
 fn is_embedded_widget_url(url: &Url, host: &str) -> bool {
   if EMBEDDED_WIDGET_HOSTS.iter().any(|allowed| host_matches(host, allowed)) {

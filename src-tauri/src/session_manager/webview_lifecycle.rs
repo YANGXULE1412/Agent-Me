@@ -1232,7 +1232,7 @@ impl SessionManager {
         let filename = Self::extract_download_filename(Some(resolved_dest.as_path()), &url);
         pending
           .lock()
-          .unwrap()
+          .unwrap_or_else(|e| e.into_inner())
           .entry(url.as_str().to_string())
           .or_default()
           .push_back((download_id, resolved_dest));
@@ -1328,6 +1328,7 @@ impl SessionManager {
     let load_gen_for_load = Arc::clone(&load_gen);
     let mgr_for_load = Arc::clone(self);
     let app_for_load = app.clone();
+    let spec_for_load = provider_spec.clone();
     let key_for_load = key;
     let handle_page_load = !cfg!(windows) || proxy_url.is_none();
 
@@ -1469,6 +1470,9 @@ impl SessionManager {
           false
         }
         NavigationDecision::Deny => {
+          if crate::providers::is_silent_background_iframe_url(url) {
+            return false;
+          }
           if Self::is_probable_download_url(url) {
             let _ = open::that_detached(url.as_str());
           }
@@ -1480,6 +1484,9 @@ impl SessionManager {
       if !alive_popup.load(Ordering::SeqCst)
         || active_vid_popup.load(Ordering::SeqCst) != view_instance_id
       {
+        return tauri::webview::NewWindowResponse::Deny;
+      }
+      if crate::providers::is_silent_background_iframe_url(&url) {
         return tauri::webview::NewWindowResponse::Deny;
       }
       if key_for_popup.provider_id.is_cue() && matches!(url.scheme(), "cuedev" | "cue") {
@@ -1626,6 +1633,9 @@ impl SessionManager {
           }
           NavigationDecision::Deny => {
             let target = Self::unwrap_link_shim_url(nav_url).unwrap_or_else(|| nav_url.clone());
+            if crate::providers::is_silent_background_iframe_url(&target) {
+              return false;
+            }
             if Self::is_probable_download_url(&target) {
               return true;
             }
@@ -1662,6 +1672,14 @@ impl SessionManager {
     })
     .on_page_load(move |_wv, payload| {
       if payload.url().as_str() == "about:blank" {
+        return;
+      }
+      if crate::providers::is_silent_background_iframe_url(payload.url()) {
+        if matches!(payload.event(), tauri::webview::PageLoadEvent::Finished) {
+          if let Ok(home) = Url::parse(&spec_for_load.info.entry_url) {
+            let _ = _wv.navigate(home);
+          }
+        }
         return;
       }
       if !alive_load.load(Ordering::SeqCst) {
@@ -1965,14 +1983,24 @@ impl SessionManager {
       let app = app.clone();
       let key = key.clone();
       let load_gen_win = Arc::clone(load_gen);
+      let entry_url_win = entry_url_str.clone();
+      let wv_win = webview.clone();
       platform::on_windows_navigation_completed(webview, move |result| {
         let mgr = Arc::clone(&mgr);
         let app = app.clone();
         let key = key.clone();
         let load_gen_cb = Arc::clone(&load_gen_win);
+        let entry_url_nav = entry_url_win.clone();
+        let wv_nav = wv_win.clone();
         tauri::async_runtime::spawn(async move {
           match result {
             Ok(url) => {
+              if crate::providers::is_silent_background_iframe_url(&url) {
+                if let Ok(home) = url::Url::parse(&entry_url_nav) {
+                  let _ = wv_nav.navigate(home);
+                }
+                return;
+              }
               let expected_gen = load_gen_cb.fetch_add(1, Ordering::SeqCst) + 1;
               mgr
                 .wait_paint_and_finalize_desktop(
@@ -4938,8 +4966,132 @@ impl SessionManager {
         | "free"
         | "pro"
         | "plus"
+        | "connected"
+        | "online"
+        | "offline"
+        | "active"
+        | "default"
+        | "general"
+        | "loading"
+        | "unknown"
+        | "warming"
+        | "warming up"
+        | "waking"
+        | "waking up"
+        | "awakening"
+        | "starting"
+        | "starting up"
+        | "initializing"
+        | "booting"
+        | "connecting"
+        | "reconnecting"
+        | "disconnecting"
+        | "disconnected"
+        | "thinking"
+        | "working"
+        | "searching"
+        | "researching"
+        | "typing"
+        | "replying"
+        | "responding"
+        | "generating"
+        | "processing"
+        | "preparing"
+        | "sending"
+        | "syncing"
+        | "refreshing"
+        | "waiting"
+        | "running"
+        | "executing"
+        | "analyzing"
+        | "reading"
+        | "idle"
+        | "busy"
+        | "sleeping"
+        | "asleep"
+        | "ready"
+        | "unavailable"
+        | "error"
+        | "failed"
+        | "retry"
+        | "retrying"
+        | "已断开"
+        | "断开连接"
+        | "在线"
+        | "离线"
+        | "已离线"
+        | "连接中"
+        | "已休眠"
+        | "休眠"
+        | "空闲"
+        | "待命"
+        | "忙碌"
+        | "未就绪"
+        | "已就绪"
+        | "已阅读"
+        | "发送失败"
+        | "连接失败"
+        | "连接超时"
+        | "网络异常"
+        | "预热"
+        | "预热中"
+        | "启动"
+        | "启动中"
+        | "重连"
+        | "重连中"
+        | "思考中"
+        | "工作中"
+        | "加载中"
+        | "初始化中"
+        | "唤醒中"
     ) {
       return true;
+    }
+    if clean.starts_with("正在")
+      || clean.starts_with("努力")
+      || clean.starts_with("仍在")
+      || clean.starts_with("即将")
+      || clean.starts_with("准备")
+      || clean.starts_with("开始")
+      || clean.starts_with("重新")
+    {
+      return true;
+    }
+    if let Some(stem) = clean.strip_suffix('中') {
+      if matches!(
+        stem,
+        "预热"
+          | "连接"
+          | "重连"
+          | "启动"
+          | "初始化"
+          | "唤醒"
+          | "加载"
+          | "思考"
+          | "工作"
+          | "搜索"
+          | "检索"
+          | "回复"
+          | "输入"
+          | "生成"
+          | "处理"
+          | "准备"
+          | "发送"
+          | "待命"
+          | "空闲"
+          | "休眠"
+          | "同步"
+          | "刷新"
+          | "等待"
+          | "执行"
+          | "运行"
+          | "分析"
+          | "读取"
+          | "解析"
+          | "查询"
+      ) {
+        return true;
+      }
     }
     clean.starts_with("每天")
       || clean.starts_with("每周")
@@ -5057,7 +5209,11 @@ impl SessionManager {
 #[cfg(desktop)]
 fn is_usable_display_name(raw: &str) -> bool {
   let trimmed = raw.trim();
-  if trimmed.is_empty() || trimmed.chars().count() > 40 || trimmed.contains('@') {
+  if trimmed.is_empty()
+    || trimmed.chars().count() > 40
+    || trimmed.contains('@')
+    || SessionManager::is_task_like_agent_name(trimmed)
+  {
     return false;
   }
   let low = trimmed.to_ascii_lowercase();

@@ -1208,7 +1208,18 @@ impl SessionManager {
   }
 
   #[cfg(desktop)]
+  pub async fn set_builtin_browser_paused(&self, paused: bool) -> Result<bool, String> {
+    self.builtin_browser_paused.store(paused, Ordering::Release);
+    if !paused {
+      self.builtin_browser_pause_notify.notify_waiters();
+    }
+    Ok(paused)
+  }
+
+  #[cfg(desktop)]
   pub async fn stop_builtin_browser_task(&self) -> Result<(), String> {
+    self.builtin_browser_paused.store(false, Ordering::Release);
+    self.builtin_browser_pause_notify.notify_waiters();
     if let Ok(mut guard) = self.builtin_browser_cancel.lock() {
       if let Some(tx) = guard.take() {
         let _ = tx.send(());
@@ -1253,6 +1264,8 @@ impl SessionManager {
       )
     };
 
+    self.builtin_browser_paused.store(false, Ordering::Release);
+    self.builtin_browser_pause_notify.notify_waiters();
     let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel::<()>();
     if let Ok(mut guard) = self.builtin_browser_cancel.lock() {
       if let Some(prev) = guard.replace(cancel_tx) {
@@ -1331,6 +1344,57 @@ impl SessionManager {
       }
 
       for step in 1..=max_steps {
+        let mut emitted_paused = false;
+        loop {
+          let notified = mgr.builtin_browser_pause_notify.notified();
+          tokio::pin!(notified);
+          notified.as_mut().enable();
+          if !mgr.builtin_browser_paused.load(Ordering::Acquire) {
+            break;
+          }
+          if !emitted_paused {
+            emit_evt(
+              "paused",
+              step,
+              String::new(),
+              "已暂停 · 等待人工接管（完成后点继续）".to_string(),
+              String::new(),
+              String::new(),
+              "等待人工接管，请在右侧浏览器操作完成后点击「继续」".to_string(),
+            );
+            emitted_paused = true;
+          }
+          tokio::select! {
+            _ = &mut notified => {
+              if !mgr.builtin_browser_paused.load(Ordering::Acquire) {
+                emit_evt(
+                  "resumed",
+                  step,
+                  String::new(),
+                  "继续接力执行".to_string(),
+                  String::new(),
+                  String::new(),
+                  "已恢复执行，重新读取当前页面…".to_string(),
+                );
+                break;
+              }
+            }
+            _ = &mut cancel_rx => {
+              mgr.builtin_browser_paused.store(false, Ordering::Release);
+              emit_evt(
+                "error",
+                step,
+                String::new(),
+                "已停止".to_string(),
+                String::new(),
+                String::new(),
+                "已停止本次控制".to_string(),
+              );
+              return;
+            }
+          }
+        }
+
         if !matches!(
           cancel_rx.try_recv(),
           Err(tokio::sync::oneshot::error::TryRecvError::Empty)

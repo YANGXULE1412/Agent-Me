@@ -890,17 +890,14 @@ impl SessionManager {
       #[cfg(not(desktop))]
       let proxy_opt: Option<Url> = None;
 
-      let mut builder = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(20))
-        .user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36");
-      if let Some(p_url) = proxy_opt {
-        if let Ok(px) = reqwest::Proxy::all(p_url.as_str()) {
-          builder = builder.proxy(px);
-        }
-      }
-      match builder.build() {
+      match crate::protocol_client::build_protocol_http_client(proxy_opt.as_ref(), 20) {
         Err(err) => Err(format!("构建请求失败：{err}")),
-        Ok(client) => match client.get(&normalized).send().await {
+        Ok(client) => match client
+          .get(&normalized)
+          .timeout(std::time::Duration::from_secs(20))
+          .send()
+          .await
+        {
           Err(err) => Err(format!("抓取网页失败：{err}")),
           Ok(resp) => {
             let status = resp.status();

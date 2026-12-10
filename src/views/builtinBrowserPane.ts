@@ -58,6 +58,9 @@ export interface BuiltinBrowserPaneRenderOpts {
   activeTabId: string;
   directControl: boolean;
   running: boolean;
+  paused?: boolean;
+  step?: number;
+  maxSteps?: number;
   statusText: string;
   statusError: boolean;
 }
@@ -72,9 +75,14 @@ export function renderBuiltinBrowserSidePane(opts: BuiltinBrowserPaneRenderOpts)
     activeTabId: rawActiveTabId,
     directControl,
     running,
+    paused = false,
+    step = 0,
+    maxSteps = 0,
     statusText,
     statusError,
   } = opts;
+  const progressPct =
+    running && maxSteps > 0 ? Math.max(4, Math.min(100, Math.round((step / maxSteps) * 100))) : 0;
   const showStatus = running || statusText.trim().length > 0;
   const statusDisplay = statusText.trim() || t("正在读取右侧网页…");
   const bookmarks = state.settings.builtinBrowserBookmarks ?? [];
@@ -116,6 +124,7 @@ export function renderBuiltinBrowserSidePane(opts: BuiltinBrowserPaneRenderOpts)
         </div>
         <div class="bb-tab-bar-actions">
           <button id="bb-direct-ctrl-btn" class="wx-hdr-btn bb-direct-toggle ${directControl ? "active" : ""}" type="button" title="${tHtml("自动识别模式：日常闲聊正常对话，提到打开/搜索/点击/总结右侧网页等指令时自动操控右侧浏览器；点此可随时暂停")}">${directControl ? tHtml("智能控网页") : tHtml("控网页已关")}</button>
+          ${running ? `<button id="bb-pause-btn" class="mini-btn bb-pause-btn ${paused ? "is-paused" : ""}" type="button">${paused ? tHtml("继续") : tHtml("暂停")}</button>` : ""}
           ${running ? `<button id="bb-stop-btn" class="btn danger mini-test-btn" type="button">${tHtml("停止")}</button>` : ""}
           <button id="bb-close-btn" class="wx-hdr-btn icon-only" type="button" title="${tHtml("收起内置浏览器")}">×</button>
         </div>
@@ -155,6 +164,11 @@ export function renderBuiltinBrowserSidePane(opts: BuiltinBrowserPaneRenderOpts)
           ? `<div class="bb-status-bar${statusError ? " is-error" : ""}">
                <span class="bb-status-text" title="${escapeHtml(statusDisplay)}">${escapeHtml(statusDisplay)}</span>
                ${
+                 running && progressPct > 0
+                   ? `<div class="bb-progress-track" title="${progressPct}%"><div class="bb-progress-fill" style="width:${progressPct}%"></div></div>`
+                   : ""
+               }
+               ${
                  running
                    ? ""
                    : `<button id="bb-status-dismiss-btn" class="bb-status-dismiss" type="button" title="${tHtml("清除提示")}">×</button>`
@@ -172,7 +186,10 @@ export function patchBuiltinBrowserStatusDom(
   statusError: boolean,
   onDismiss: () => void,
   onStop: () => void,
-  onLayoutSync: () => void
+  onLayoutSync: () => void,
+  paused = false,
+  onTogglePause?: () => void,
+  progressPct = 0
 ): boolean {
   const pane = document.querySelector<HTMLElement>(".bb-browser-pane");
   if (!pane) return false;
@@ -184,6 +201,25 @@ export function patchBuiltinBrowserStatusDom(
 
   const actions = pane.querySelector<HTMLElement>(".bb-tab-bar-actions");
   if (actions) {
+    const existingPause = actions.querySelector<HTMLButtonElement>("#bb-pause-btn");
+    if (running && onTogglePause) {
+      if (!existingPause) {
+        const pauseBtn = document.createElement("button");
+        pauseBtn.id = "bb-pause-btn";
+        pauseBtn.className = `mini-btn bb-pause-btn${paused ? " is-paused" : ""}`;
+        pauseBtn.type = "button";
+        pauseBtn.textContent = paused ? t("继续") : t("暂停");
+        pauseBtn.addEventListener("click", onTogglePause);
+        const stopAnchor = actions.querySelector("#bb-stop-btn") ?? actions.querySelector("#bb-close-btn");
+        actions.insertBefore(pauseBtn, stopAnchor);
+      } else {
+        existingPause.classList.toggle("is-paused", paused);
+        existingPause.textContent = paused ? t("继续") : t("暂停");
+      }
+    } else if (!running && existingPause) {
+      existingPause.remove();
+    }
+
     const existingStop = actions.querySelector<HTMLButtonElement>("#bb-stop-btn");
     if (running && !existingStop) {
       const stopBtn = document.createElement("button");
@@ -209,6 +245,26 @@ export function patchBuiltinBrowserStatusDom(
   if (textEl) {
     textEl.textContent = statusDisplay;
     textEl.title = statusDisplay;
+  }
+  const existingTrack = bar.querySelector<HTMLElement>(".bb-progress-track");
+  if (running && progressPct > 0) {
+    const pct = Math.max(4, Math.min(100, Math.round(progressPct)));
+    if (!existingTrack) {
+      const track = document.createElement("div");
+      track.className = "bb-progress-track";
+      track.title = `${pct}%`;
+      const fill = document.createElement("div");
+      fill.className = "bb-progress-fill";
+      fill.style.width = `${pct}%`;
+      track.appendChild(fill);
+      bar.appendChild(track);
+    } else {
+      existingTrack.title = `${pct}%`;
+      const fill = existingTrack.querySelector<HTMLElement>(".bb-progress-fill");
+      if (fill) fill.style.width = `${pct}%`;
+    }
+  } else if (existingTrack) {
+    existingTrack.remove();
   }
   const dismissBtn = bar.querySelector<HTMLButtonElement>("#bb-status-dismiss-btn");
   if (running && dismissBtn) {

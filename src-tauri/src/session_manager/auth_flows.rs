@@ -833,7 +833,7 @@ impl SessionManager {
           self
             .cue_login_state
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .last_oauth_urls
             .get(&uuid)
             .cloned()

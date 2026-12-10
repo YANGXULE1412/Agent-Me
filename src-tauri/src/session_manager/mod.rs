@@ -17,14 +17,16 @@ use crate::storage::GroupThreadBinding;
 use crate::storage::DirectApprovalOption;
 use crate::storage::{
   base_account_key, cue_role_uid_from_key, detect_conflicts, format_cue_role_uuid,
-  load_or_migrate_store, normalize_idle_reclaim_mins, normalize_max_warm_desktop_views,
-  normalize_reply_sound_preset, normalize_ui_zoom_percent, normalize_uuid, now_ms,
-  parse_cue_role_uuid, save_store_atomic, AccountKey, AccountRecord, AccountsStoreFile,
-  AiNoteActionKind, AiNoteActionRecord, AiNoteActionStatus, AppSettings, AuthState,
-  CloudSyncProvider, ConflictItem, CueDirectChatRecord, CustomProviderRecord,
+  load_offloaded_custom_reply_sound, load_or_migrate_store, normalize_idle_reclaim_mins,
+  normalize_max_warm_desktop_views, normalize_reply_sound_preset, normalize_ui_zoom_percent,
+  normalize_uuid, now_ms, parse_cue_role_uuid, remove_offloaded_custom_reply_sound,
+  save_store_atomic, write_offloaded_custom_reply_sound, AccountKey, AccountRecord,
+  AccountsStoreFile, AiNoteActionKind, AiNoteActionRecord, AiNoteActionStatus, AppSettings,
+  AuthState, CloudSyncProvider, ConflictItem, CueDirectChatRecord, CustomProviderRecord,
   DirectApprovalRequest, DirectChatTopic, ExternalAgentKind, ExternalAgentRecord, GroupChatRecord,
   GroupMediaAttachment, GroupMemberRole, GroupReplyStatus, GroupSharedSkill, GroupWorkflowMode,
   NoteRecord, PromptTemplate, ProxyPool, QuotaDetail, SubscriptionNode,
+  CUSTOM_REPLY_SOUND_FILE_SENTINEL,
 };
 use serde::Serialize;
 #[cfg(desktop)]
@@ -956,6 +958,10 @@ pub struct SessionManager {
   #[cfg(desktop)]
   builtin_browser_cancel: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
   #[cfg(desktop)]
+  builtin_browser_paused: Arc<AtomicBool>,
+  #[cfg(desktop)]
+  builtin_browser_pause_notify: Arc<tokio::sync::Notify>,
+  #[cfg(desktop)]
   im_channels: Arc<crate::im_channel::ImChannelRuntime>,
   self_hosted_rt: Arc<crate::self_hosted_sync::SelfHostedRealtimeRuntime>,
   inner: Mutex<InnerState>,
@@ -978,6 +984,15 @@ impl SessionManager {
           "待登录账号".to_string()
         };
         acc.auto_alias = true;
+        healed_task_names = true;
+      }
+    }
+    if let Some(ref inline_sound) = loaded.store.settings.reply_sound_custom_data_url {
+      if inline_sound.starts_with("data:audio/")
+        && write_offloaded_custom_reply_sound(&app_data_dir, inline_sound).is_ok()
+      {
+        loaded.store.settings.reply_sound_custom_data_url =
+          Some(CUSTOM_REPLY_SOUND_FILE_SENTINEL.to_string());
         healed_task_names = true;
       }
     }
@@ -1050,6 +1065,10 @@ impl SessionManager {
       browser_bridge,
       #[cfg(desktop)]
       builtin_browser_cancel: std::sync::Mutex::new(None),
+      #[cfg(desktop)]
+      builtin_browser_paused: Arc::new(AtomicBool::new(false)),
+      #[cfg(desktop)]
+      builtin_browser_pause_notify: Arc::new(tokio::sync::Notify::new()),
       #[cfg(desktop)]
       im_channels,
       self_hosted_rt,
@@ -1798,6 +1817,15 @@ impl SessionManager {
       })
       .collect::<Vec<_>>();
 
+    let mut settings_snap = locked.store.settings.clone();
+    if settings_snap
+      .reply_sound_custom_data_url
+      .as_deref()
+      .is_some_and(|s| s.starts_with("data:audio/"))
+    {
+      settings_snap.reply_sound_custom_data_url = Some(CUSTOM_REPLY_SOUND_FILE_SENTINEL.to_string());
+    }
+
     ManagerSnapshot {
       platform: current_platform_name(),
       providers,
@@ -1811,7 +1839,7 @@ impl SessionManager {
       conflicts: locked.conflicts.clone(),
       notice: locked.notice.clone(),
       modal_active: locked.modal_active,
-      settings: locked.store.settings.clone(),
+      settings: settings_snap,
       global_shortcut_active: locked.global_shortcut_active,
       global_shortcut_error: locked.global_shortcut_error.clone(),
       group_chats: locked.store.group_chats.clone(),
@@ -1831,6 +1859,21 @@ impl SessionManager {
       notes: locked.store.notes.clone(),
       scheduled_tasks: locked.store.scheduled_tasks.clone(),
       self_hosted_sync_status: locked.self_hosted_sync_status.clone(),
+    }
+  }
+
+  pub async fn get_custom_reply_sound_data_url(&self) -> Option<String> {
+    let (dir, current) = {
+      let locked = self.inner.lock().await;
+      (
+        locked.app_data_dir.clone(),
+        locked.store.settings.reply_sound_custom_data_url.clone(),
+      )
+    };
+    match current.as_deref() {
+      Some(s) if s == CUSTOM_REPLY_SOUND_FILE_SENTINEL => load_offloaded_custom_reply_sound(&dir),
+      Some(s) if s.starts_with("data:audio/") => Some(s.to_string()),
+      _ => load_offloaded_custom_reply_sound(&dir),
     }
   }
 
@@ -2457,13 +2500,22 @@ impl SessionManager {
     let mgr_prewarm = Arc::clone(self);
     let app_prewarm = app.clone();
     tauri::async_runtime::spawn(async move {
-      tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+      let initial_delay_ms = if had_startup_candidate { 900 } else { 350 };
+      tokio::time::sleep(std::time::Duration::from_millis(initial_delay_ms)).await;
       mgr_prewarm.prewarm_next_cold_account(&app_prewarm).await;
       let extra_rounds = if had_startup_candidate { 3 } else { 4 };
       for _ in 0..extra_rounds {
-        tokio::time::sleep(std::time::Duration::from_millis(180)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(550)).await;
         mgr_prewarm.prewarm_next_cold_account(&app_prewarm).await;
       }
+      let media_dir = {
+        let locked = mgr_prewarm.inner.lock().await;
+        locked.app_data_dir.join("media_cache")
+      };
+      let _ = tokio::task::spawn_blocking(move || {
+        SessionManager::prune_media_cache_dir(&media_dir);
+      })
+      .await;
     });
   }
 
@@ -6368,12 +6420,14 @@ impl SessionManager {
         .map(|v| v.min(100))
         .unwrap_or(previous.reply_sound_volume);
       let (next_custom_name, next_custom_data) = if clear_reply_sound_custom.unwrap_or(false) {
+        remove_offloaded_custom_reply_sound(&locked.app_data_dir);
         (None, None)
       } else if let Some(data_url) = validated_custom_data {
         let cname = validated_custom_name
           .or_else(|| previous.reply_sound_custom_name.clone())
           .or_else(|| Some("自定义通知音".to_string()));
-        (cname, Some(data_url))
+        write_offloaded_custom_reply_sound(&locked.app_data_dir, &data_url)?;
+        (cname, Some(CUSTOM_REPLY_SOUND_FILE_SENTINEL.to_string()))
       } else {
         (
           previous.reply_sound_custom_name.clone(),
@@ -6509,7 +6563,7 @@ impl SessionManager {
       let path = self
         .recent_downloads
         .lock()
-        .unwrap()
+        .unwrap_or_else(|e| e.into_inner())
         .get(&download_id)
         .cloned()
         .ok_or_else(|| "未找到对应的下载文件记录".to_string())?;

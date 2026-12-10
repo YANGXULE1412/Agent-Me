@@ -582,7 +582,7 @@ pub(super) const LOGIN_CAPTURE_INIT_JS: &str = r#"(() => {
         window.__maamApiEmail = clean;
       }
     };
-    const TASK_PHRASE_RE = /(?:预定任务|智能体功能导览|查看所有|任务导览|^每天|^每周|^每月|^定时|^提醒|^任务\s*\d)/i;
+    const TASK_PHRASE_RE = /(?:预定任务|智能体功能导览|查看所有|任务导览|^每天|^每周|^每月|^定时|^提醒|^任务\s*\d|^(?:正在|努力|仍在|即将|准备|开始|重新)|^(?:预热|连接|重连|启动|初始化|唤醒|加载|思考|工作|搜索|检索|回复|输入|生成|处理|准备|发送|待命|空闲|休眠|同步|刷新|等待|执行|运行|分析|读取|解析|查询)中$)/i;
     const recordApiName = (raw) => {
       if (typeof raw !== 'string') return;
       const clean = raw.replace(/\s+/g, ' ').trim();
@@ -594,7 +594,7 @@ pub(super) const LOGIN_CAPTURE_INIT_JS: &str = r#"(() => {
     };
     window.__maamRecordApiEmail = recordApiEmail;
     window.__maamRecordApiName = recordApiName;
-    const BAD_AGENT_NAME_RE = /^(?:Meta|Muse|Hatch|Hark|Cue|Dot|Button|Settings|Profile|Account|Account Details|Details|User|Avatar|Loading|Unknown|Home|Chat|New Chat|Log in|Sign up|Logout|Sign out|Connected|Online|Offline|Active|Default|General|Today|Tasks|Billing|Usage|Subscription|Plan|Plans|Free|Pro|Plus|Integrations|Connections|Extensions|Browser|Sidebar|Menu|Notifications|Security|Privacy|Language|Theme|Google|Chrome|Gmail|Calendar|GitHub|Notion|Slack|Muse for Chrome|Download Muse for Chrome|待登录账号|已登录账号|通用|设置|已连接|未连接|在线|离线|连接中|聊天|今天|昨天|明天|预定任务|查看所有.*|账号|账户|账号详情|账户详情|详情|详细信息|个人资料|我的账号|使用情况|用量|额度|账单|订阅|套餐|免费版|专业版|高级版|升级|扩展|扩展程序|插件|浏览器|集成|连接的应用|已关联|未关联|退出|退出登录|登录|重新登录|新建|历史|帮助|关于)$/i;
+    const BAD_AGENT_NAME_RE = /^(?:Meta|Muse|Hatch|Hark|Cue|Dot|Button|Settings|Profile|Account|Account Details|Details|User|Avatar|Loading|Unknown|Home|Chat|New Chat|Log in|Sign up|Logout|Sign out|Connected|Online|Offline|Active|Default|General|Today|Tasks|Billing|Usage|Subscription|Plan|Plans|Free|Pro|Plus|Integrations|Connections|Extensions|Browser|Sidebar|Menu|Notifications|Security|Privacy|Language|Theme|Google|Chrome|Gmail|Calendar|GitHub|Notion|Slack|Muse for Chrome|Download Muse for Chrome|warming(?:\s+up)?|waking(?:\s+up)?|awakening|starting(?:\s+up)?|initializing|booting|connecting|reconnecting|disconnecting|disconnected|thinking|working|searching|researching|typing|replying|responding|generating|processing|preparing|sending|syncing|refreshing|waiting|running|executing|analyzing|reading|idle|busy|sleeping|asleep|ready|unavailable|error|failed|retry|retrying|待登录账号|已登录账号|通用|设置|已连接|未连接|已断开|断开连接|在线|离线|已离线|连接中|已休眠|休眠|空闲|待命|忙碌|未就绪|已就绪|已阅读|发送失败|连接失败|连接超时|网络异常|预热|启动|重连|聊天|今天|昨天|明天|预定任务|查看所有.*|账号|账户|账号详情|账户详情|详情|详细信息|个人资料|我的账号|使用情况|用量|额度|账单|订阅|套餐|免费版|专业版|高级版|升级|扩展|扩展程序|插件|浏览器|集成|连接的应用|已关联|未关联|退出|退出登录|登录|重新登录|新建|历史|帮助|关于)$/i;
     const recordAgentName = (raw) => {
       if (typeof raw !== 'string') return;
       const clean = raw.replace(/\s+/g, ' ').trim();
@@ -1389,7 +1389,7 @@ pub(super) const LOGIN_CAPTURE_INIT_JS: &str = r#"(() => {
           recordAgentName(am[1]);
         }
       }
-      if (!/percent_used|percentUsed|quota_status|quotaStatus|usage_row_value_label|usageRowValueLabel|topup_balance|topupBalance|remaining_credits|credit_balance|out_of_credits|UNLIMITED|email|credits|allowance|balance|usage|tokens|billing|subscription|harkTokens|dailyLimit|dailyUsed|poolLimit|poolUsed|dailyResetsAt|poolResetsAt|meters|displayName|display_name/i.test(txt)) return;
+      if (!/percent_used|percentUsed|quota_status|quotaStatus|usage_row_value_label|usageRowValueLabel|topup_balance|topupBalance|remaining_credits|credit_balance|out_of_credits|UNLIMITED|email|credits|allowance|balance|usage|tokens|billing|subscription|harkTokens|dailyLimit|dailyUsed|poolLimit|poolUsed|dailyResetsAt|poolResetsAt|meters|displayName|display_name|hatch|companion|character|museName|muse_name|agentName|agent_name|persona/i.test(txt)) return;
       try {
         inspectNode(JSON.parse(txt), 0, false);
         return;
@@ -2500,6 +2500,7 @@ pub(super) const IDENTITY_PROBE_JS: &str = r#"(() => {
           const badNameRe = /^(?:Meta|Muse|Hark|Button|Settings|Profile|Account|User|Avatar|Loading|Unknown|Hatch|Home|Chat|New Chat|Log in|Sign up|待登录账号|已登录账号|通用|设置)$/i;
           const keyedEmailRe = /\\?"(?:email|user_email|userEmail|contact_email|contactEmail|primary_email|primaryEmail|email_address|emailAddress|billing_email|billingEmail|customer_email|customerEmail|login_email|loginEmail|account_email|accountEmail|verified_email|verifiedEmail|display_label|displayLabel|contact_point|contactPoint)\\?"\s*:\s*\\?"([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})\\?"/g;
           const keyedNameRe = /\\?"(?:display_name|displayName|full_name|fullName|preferred_username)\\?"\s*:\s*\\?"([^"\\]{2,60})\\?"/g;
+          const keyedAgentRe = /\\?"(?:hatchName|hatch_name|companionName|companion_name|agentName|agent_name|characterName|character_name|museName|muse_name)\\?"\s*:\s*\\?"([^"\\]{1,36})\\?"/g;
           for (let i = 0; i < nfLen; i++) {
             const entry = self.__next_f[i];
             const chunkStr = Array.isArray(entry) && typeof entry[1] === 'string'
@@ -2513,6 +2514,15 @@ pub(super) const IDENTITY_PROBE_JS: &str = r#"(() => {
                 const gm = chunkStr.match(re);
                 if (gm) nfEmails.push(...gm);
               }
+            }
+            if (/hatch|companion|character|agent|museName|muse_name/i.test(chunkStr) && chunkStr.length < 180000) {
+              let am;
+              while ((am = keyedAgentRe.exec(chunkStr)) !== null) {
+                if (typeof window.__maamRecordAgentName === 'function') {
+                  window.__maamRecordAgentName(am[1]);
+                }
+              }
+              keyedAgentRe.lastIndex = 0;
             }
             if (!nfName && chunkStr.length < 180000 && /user_id|userId|viewer|profile|account|email/i.test(chunkStr)) {
               const nm = keyedNameRe.exec(chunkStr);
@@ -2621,8 +2631,8 @@ pub(super) const IDENTITY_PROBE_JS: &str = r#"(() => {
     const foundEmail = validEmails.find((e) => !providerMail.test(e)) || validEmails[0] || '';
     const displayName = (window.__maamApiName || window.__maamNextFName || window.__maamMetaJsonName || '').trim();
     const extractAgentName = () => {
-      const badRe = /^(?:Meta|Muse|Hatch|Hark|Cue|Dot|Button|Settings|Profile|Account|Account Details|Details|User|Avatar|Loading|Unknown|Home|Chat|New Chat|Log in|Sign up|Logout|Sign out|Connected|Online|Offline|Active|Default|General|Today|Tasks|Billing|Usage|Subscription|Plan|Plans|Free|Pro|Plus|Integrations|Connections|Extensions|Browser|Sidebar|Menu|Notifications|Security|Privacy|Language|Theme|Google|Chrome|Gmail|Calendar|GitHub|Notion|Slack|Muse for Chrome|Download Muse for Chrome|待登录账号|已登录账号|通用|设置|已连接|未连接|在线|离线|连接中|聊天|今天|昨天|明天|预定任务|查看所有.*|账号|账户|账号详情|账户详情|详情|详细信息|个人资料|我的账号|使用情况|用量|额度|账单|订阅|套餐|免费版|专业版|高级版|升级|扩展|扩展程序|插件|浏览器|集成|连接的应用|已关联|未关联|退出|退出登录|登录|重新登录|新建|历史|帮助|关于)$/i;
-      const taskPhraseRe = /(?:预定任务|智能体功能导览|查看所有|任务导览|^每天|^每周|^每月|^定时|^提醒|^任务\s*\d|账号详情|账户详情|详细信息|个人资料|使用情况|连接的应用|muse for chrome)/i;
+      const badRe = /^(?:Meta|Muse|Hatch|Hark|Cue|Dot|Button|Settings|Profile|Account|Account Details|Details|User|Avatar|Loading|Unknown|Home|Chat|New Chat|Log in|Sign up|Logout|Sign out|Connected|Online|Offline|Active|Default|General|Today|Tasks|Billing|Usage|Subscription|Plan|Plans|Free|Pro|Plus|Integrations|Connections|Extensions|Browser|Sidebar|Menu|Notifications|Security|Privacy|Language|Theme|Google|Chrome|Gmail|Calendar|GitHub|Notion|Slack|Muse for Chrome|Download Muse for Chrome|warming(?:\s+up)?|waking(?:\s+up)?|awakening|starting(?:\s+up)?|initializing|booting|connecting|reconnecting|disconnecting|disconnected|thinking|working|searching|researching|typing|replying|responding|generating|processing|preparing|sending|syncing|refreshing|waiting|running|executing|analyzing|reading|idle|busy|sleeping|asleep|ready|unavailable|error|failed|retry|retrying|待登录账号|已登录账号|通用|设置|已连接|未连接|已断开|断开连接|在线|离线|已离线|连接中|已休眠|休眠|空闲|待命|忙碌|未就绪|已就绪|已阅读|发送失败|连接失败|连接超时|网络异常|预热|启动|重连|聊天|今天|昨天|明天|预定任务|查看所有.*|账号|账户|账号详情|账户详情|详情|详细信息|个人资料|我的账号|使用情况|用量|额度|账单|订阅|套餐|免费版|专业版|高级版|升级|扩展|扩展程序|插件|浏览器|集成|连接的应用|已关联|未关联|退出|退出登录|登录|重新登录|新建|历史|帮助|关于)$/i;
+      const taskPhraseRe = /(?:预定任务|智能体功能导览|查看所有|任务导览|^每天|^每周|^每月|^定时|^提醒|^任务\s*\d|账号详情|账户详情|详细信息|个人资料|使用情况|连接的应用|muse for chrome|^(?:正在|努力|仍在|即将|准备|开始|重新)|^(?:预热|连接|重连|启动|初始化|唤醒|加载|思考|工作|搜索|检索|回复|输入|生成|处理|准备|发送|待命|空闲|休眠|同步|刷新|等待|执行|运行|分析|读取|解析|查询)中$)/i;
       const isValidAgent = (raw) => {
         if (typeof raw !== 'string') return '';
         const clean = raw.replace(/\s+/g, ' ').trim();
@@ -2664,6 +2674,14 @@ pub(super) const IDENTITY_PROBE_JS: &str = r#"(() => {
             if (candidate) return candidate;
           }
         }
+        const rawDocTitle = (document.title || '').trim();
+        if (rawDocTitle && host.endsWith('muse.ai')) {
+          const titleParts = rawDocTitle.split(/\s*[—–\-|·]\s*/);
+          for (const part of titleParts) {
+            const cand = isValidAgent(part);
+            if (cand) return cand;
+          }
+        }
         const statusCandidates = document.querySelectorAll('span, div, p');
         for (const el of statusCandidates) {
           const txt = (el.textContent || '').trim();
@@ -2691,11 +2709,15 @@ pub(super) const IDENTITY_PROBE_JS: &str = r#"(() => {
         const ar = hatchAnchor && hatchAnchor.getBoundingClientRect ? hatchAnchor.getBoundingClientRect() : null;
         if (hatchAnchor && ar && ar.width > 0 && ar.height > 0) {
           const anchorBtn = hatchAnchor.closest ? hatchAnchor.closest('button') : null;
+          const scored = [];
+          const seenCands = new Set();
           let cur = hatchAnchor.parentElement;
           for (let depth = 0; cur && depth < 4; depth++, cur = cur.parentElement) {
             const rect = cur.getBoundingClientRect ? cur.getBoundingClientRect() : null;
             if (!rect || rect.height > 240 || rect.width > 420) break;
             for (const node of cur.querySelectorAll('h1, h2, h3, h4, p, span, div')) {
+              if (seenCands.has(node)) continue;
+              seenCands.add(node);
               if (node === hatchAnchor || node.contains(hatchAnchor) || hatchAnchor.contains(node)) continue;
               if (isInsideTaskSection(node) || (node.closest && node.closest('a, nav, [data-testid*="message" i], [data-message-author-role], [role="log"]'))) continue;
               const nodeBtn = node.closest ? node.closest('button') : null;
@@ -2703,13 +2725,32 @@ pub(super) const IDENTITY_PROBE_JS: &str = r#"(() => {
               if (node.children && node.children.length > 0 && !node.tagName.startsWith('H')) continue;
               const sr = node.getBoundingClientRect ? node.getBoundingClientRect() : null;
               if (!sr || sr.height === 0 || sr.height > 44) continue;
-              if (sr.top < ar.bottom - 12 || sr.top > ar.bottom + 48) {
+              if (sr.top < ar.top + ar.height * 0.4 || sr.top > ar.bottom + 56) {
                 const nearInline = anchorBtn && anchorBtn.contains(node) && Math.abs((sr.top + sr.height / 2) - (ar.top + ar.height / 2)) <= 24;
                 if (!nearInline) continue;
               }
               const cand = isValidAgent(node.innerText || node.textContent || '');
-              if (cand) return cand;
+              if (cand) {
+                let score = 0;
+                if (node.tagName && /^H[1-4]$/.test(node.tagName)) score += 300;
+                try {
+                  const cs = window.getComputedStyle ? window.getComputedStyle(node) : null;
+                  if (cs) {
+                    const fs = parseFloat(cs.fontSize || '0');
+                    const fw = parseInt(cs.fontWeight || '400', 10);
+                    if (Number.isFinite(fs)) score += fs * 10;
+                    if (Number.isFinite(fw) && fw >= 600) score += 60;
+                  }
+                } catch (_) {}
+                const dy = Math.max(0, sr.top - ar.bottom);
+                score -= dy * 0.5;
+                scored.push({ cand, score });
+              }
             }
+          }
+          if (scored.length > 0) {
+            scored.sort((a, b) => b.score - a.score);
+            return scored[0].cand;
           }
           const ariaCand = isValidAgent(
             (hatchAnchor.getAttribute && hatchAnchor.getAttribute('aria-label')) ||
@@ -2717,6 +2758,43 @@ pub(super) const IDENTITY_PROBE_JS: &str = r#"(() => {
             ''
           );
           if (ariaCand) return ariaCand;
+        }
+        if (host.endsWith('muse.ai')) {
+          const vw = window.innerWidth || 0;
+          const topScored = [];
+          for (const mediaEl of document.querySelectorAll('img, video, canvas')) {
+            const mr = mediaEl.getBoundingClientRect ? mediaEl.getBoundingClientRect() : null;
+            if (!mr || mr.width < 28 || mr.width > 120 || mr.height < 28 || mr.height > 120 || mr.top > 120) continue;
+            if (vw > 0 && Math.abs((mr.left + mr.width / 2) - vw / 2) > vw * 0.35) continue;
+            let container = mediaEl.parentElement;
+            for (let up = 0; container && up < 4; up++, container = container.parentElement) {
+              const cr = container.getBoundingClientRect ? container.getBoundingClientRect() : null;
+              if (!cr || cr.height > 160 || cr.width > 360) break;
+              for (const node of container.querySelectorAll('h1, h2, h3, h4, p, span, div')) {
+                if (node === mediaEl || node.contains(mediaEl) || isInsideTaskSection(node)) continue;
+                if (node.closest && node.closest('nav, [data-testid*="message" i], [data-message-author-role], [role="log"]')) continue;
+                if (node.children && node.children.length > 0 && !node.tagName.startsWith('H')) continue;
+                const sr = node.getBoundingClientRect ? node.getBoundingClientRect() : null;
+                if (!sr || sr.height === 0 || sr.height > 40 || sr.top < mr.top + mr.height * 0.35 || sr.top > mr.bottom + 48) continue;
+                const cand = isValidAgent(node.innerText || node.textContent || '');
+                if (cand) {
+                  let score = node.tagName && /^H[1-4]$/.test(node.tagName) ? 200 : 0;
+                  try {
+                    const cs = window.getComputedStyle ? window.getComputedStyle(node) : null;
+                    if (cs) {
+                      const fs = parseFloat(cs.fontSize || '0');
+                      if (Number.isFinite(fs)) score += fs * 10;
+                    }
+                  } catch (_) {}
+                  topScored.push({ cand, score });
+                }
+              }
+            }
+          }
+          if (topScored.length > 0) {
+            topScored.sort((a, b) => b.score - a.score);
+            return topScored[0].cand;
+          }
         }
       }
       return '';
@@ -5704,23 +5782,28 @@ pub(super) const WEBVIEW_BROWSER_DIRECT_CONTROL_JS: &str = r#"(() => {
 
     let cleanTimer = null;
     const scheduleCleanBubbles = () => {
+      if (document.documentElement?.dataset?.maamSuspended === '1') return;
       if (cleanTimer !== null) return;
       if (typeof window.requestIdleCallback === 'function') {
         cleanTimer = window.requestIdleCallback(() => {
           cleanTimer = null;
-          cleanBrowserControlBubbles();
+          if (document.documentElement?.dataset?.maamSuspended !== '1') {
+            cleanBrowserControlBubbles();
+          }
         }, { timeout: 260 });
       } else {
         cleanTimer = setTimeout(() => {
           cleanTimer = null;
-          cleanBrowserControlBubbles();
+          if (document.documentElement?.dataset?.maamSuspended !== '1') {
+            cleanBrowserControlBubbles();
+          }
         }, 220);
       }
     };
     const rootTarget = document.documentElement || document;
     if (typeof MutationObserver === 'function' && rootTarget) {
       const mo = new MutationObserver(scheduleCleanBubbles);
-      mo.observe(rootTarget, { childList: true, subtree: true, characterData: true });
+      mo.observe(rootTarget, { childList: true, subtree: true });
     }
     if (document.readyState === 'loading') {
       document.addEventListener('DOMContentLoaded', cleanBrowserControlBubbles, { once: true });
