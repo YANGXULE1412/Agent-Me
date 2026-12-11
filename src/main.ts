@@ -7963,7 +7963,14 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     };
     btn.addEventListener("mouseenter", () => {
       clearHoverPrewarmTimer();
-      if (isMobilePlatform(state.platform) || modal.kind !== "none" || busy) return;
+      if (
+        isMobilePlatform(state.platform) ||
+        state.platform === "windows" ||
+        modal.kind !== "none" ||
+        busy
+      ) {
+        return;
+      }
       const pid = btn.dataset.railProvider as ProviderId | undefined;
       if (!pid) return;
       const targetAcc = pickPrimaryWebAccount(pid);
@@ -7971,16 +7978,23 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       const isWarm = state.warmAccounts.some(
         (w) => w.providerId === targetAcc.providerId && w.uuid === targetAcc.uuid
       );
-      if (isWarm && pid !== "muse") return;
+      if (isWarm) return;
       hoverPrewarmTimer = window.setTimeout(() => {
         hoverPrewarmTimer = null;
         void invoke("prewarm_account", { providerId: targetAcc.providerId, uuid: targetAcc.uuid }).catch(() => {});
-      }, 80);
+      }, 220);
     });
     btn.addEventListener("mouseleave", clearHoverPrewarmTimer);
     btn.addEventListener("mousedown", () => {
       clearHoverPrewarmTimer();
-      if (isMobilePlatform(state.platform) || modal.kind !== "none" || busy) return;
+      if (
+        isMobilePlatform(state.platform) ||
+        state.platform === "windows" ||
+        modal.kind !== "none" ||
+        busy
+      ) {
+        return;
+      }
       const pid = btn.dataset.railProvider as ProviderId | undefined;
       if (!pid) return;
       const targetAcc = pickPrimaryWebAccount(pid);
@@ -13228,7 +13242,14 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
 
     row.addEventListener("mouseenter", () => {
       clearHoverPrewarmTimer();
-      if (isMobilePlatform(state.platform) || modal.kind !== "none" || busy) return;
+      if (
+        isMobilePlatform(state.platform) ||
+        state.platform === "windows" ||
+        modal.kind !== "none" ||
+        busy
+      ) {
+        return;
+      }
       const uuid = row.dataset.switchUuid;
       if (!uuid) return;
       const targetPid = resolveElementProviderId(row, provider.id);
@@ -13248,17 +13269,24 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       const isWarm = state.warmAccounts.some(
         (w) => w.providerId === targetPid && w.uuid === uuid
       );
-      if (isActive || (isWarm && targetPid !== "muse")) return;
+      if (isActive || isWarm) return;
       hoverPrewarmTimer = window.setTimeout(() => {
         hoverPrewarmTimer = null;
         void invoke("prewarm_account", { providerId: targetPid, uuid }).catch(() => {});
-      }, 80);
+      }, 220);
     });
 
     row.addEventListener("mouseleave", clearHoverPrewarmTimer);
     row.addEventListener("mousedown", () => {
       clearHoverPrewarmTimer();
-      if (isMobilePlatform(state.platform) || modal.kind !== "none" || busy) return;
+      if (
+        isMobilePlatform(state.platform) ||
+        state.platform === "windows" ||
+        modal.kind !== "none" ||
+        busy
+      ) {
+        return;
+      }
       const uuid = row.dataset.switchUuid;
       if (!uuid) return;
       const targetPid = resolveElementProviderId(row, provider.id);

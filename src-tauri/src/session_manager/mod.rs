@@ -236,6 +236,7 @@ struct WarmDesktopEntry {
   profile_verified: bool,
   is_hidden: AtomicBool,
   direct_control_active: AtomicBool,
+  memory_low: AtomicBool,
 }
 
 struct ActiveSessionSlot {
@@ -409,6 +410,7 @@ struct InnerState {
   #[cfg_attr(not(desktop), allow(dead_code))]
   vault_last_heal_at: HashMap<AccountKey, u64>,
   keep_alive_last_at: HashMap<AccountKey, u64>,
+  muse_vm_keep_alive_last_at: HashMap<AccountKey, u64>,
   #[cfg(desktop)]
   in_flight_group_members: HashMap<AccountKey, usize>,
   in_flight_protocol_muse: HashMap<AccountKey, usize>,
@@ -1103,6 +1105,7 @@ impl SessionManager {
         vault_last_backup_at: HashMap::new(),
         vault_last_heal_at: HashMap::new(),
         keep_alive_last_at: HashMap::new(),
+        muse_vm_keep_alive_last_at: HashMap::new(),
         #[cfg(desktop)]
         in_flight_group_members: HashMap::new(),
         in_flight_protocol_muse: HashMap::new(),
@@ -2400,6 +2403,17 @@ impl SessionManager {
       }
     });
 
+    let mgr_startup_muse = Arc::clone(self);
+    let app_startup_muse = app.clone();
+    tauri::async_runtime::spawn(async move {
+      tokio::time::sleep(tokio::time::Duration::from_secs(8)).await;
+      if mgr_startup_muse.persistent_keep_alive_enabled() {
+        let _ = mgr_startup_muse
+          .run_muse_vm_keep_alive_tick(&app_startup_muse, true)
+          .await;
+      }
+    });
+
     let mgr_periodic = Arc::clone(self);
     let app_periodic = app.clone();
     tauri::async_runtime::spawn(async move {
@@ -2461,6 +2475,9 @@ impl SessionManager {
         if mgr_periodic.persistent_keep_alive_enabled() {
           let _ = mgr_periodic
             .run_background_keep_alive_tick_with_mode(&app_periodic, woke_from_sleep)
+            .await;
+          let _ = mgr_periodic
+            .run_muse_vm_keep_alive_tick(&app_periodic, woke_from_sleep)
             .await;
         }
         mgr_periodic
@@ -2532,12 +2549,23 @@ impl SessionManager {
     let mgr_prewarm = Arc::clone(self);
     let app_prewarm = app.clone();
     tauri::async_runtime::spawn(async move {
-      let initial_delay_ms = if had_startup_candidate { 900 } else { 350 };
+      let (initial_delay_ms, extra_rounds, round_delay_ms) = if cfg!(windows) {
+        (
+          if had_startup_candidate { 2500 } else { 1200 },
+          if had_startup_candidate { 2 } else { 3 },
+          3500,
+        )
+      } else {
+        (
+          if had_startup_candidate { 900 } else { 350 },
+          if had_startup_candidate { 3 } else { 4 },
+          550,
+        )
+      };
       tokio::time::sleep(std::time::Duration::from_millis(initial_delay_ms)).await;
       mgr_prewarm.prewarm_next_cold_account(&app_prewarm).await;
-      let extra_rounds = if had_startup_candidate { 3 } else { 4 };
       for _ in 0..extra_rounds {
-        tokio::time::sleep(std::time::Duration::from_millis(550)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(round_delay_ms)).await;
         mgr_prewarm.prewarm_next_cold_account(&app_prewarm).await;
       }
       let media_dir = {
@@ -2817,7 +2845,7 @@ impl SessionManager {
         }
       }
 
-      if idle_reclaim_mins > 0 {
+      if idle_reclaim_mins > 0 && !self.persistent_keep_alive_enabled() {
         let idle_ms = (idle_reclaim_mins as u64) * 60_000;
         let mut candidates: Vec<(AccountKey, u64)> = locked
           .warm_pool
@@ -2977,6 +3005,18 @@ impl SessionManager {
   }
 
   #[cfg(desktop)]
+  fn set_entry_low_memory_if_needed(
+    wv: &tauri::Webview,
+    entry: &WarmDesktopEntry,
+    low: bool,
+  ) {
+    let prev = entry.memory_low.swap(low, Ordering::AcqRel);
+    if prev != low {
+      platform::set_desktop_webview_low_memory(wv, low);
+    }
+  }
+
+  #[cfg(desktop)]
   fn hide_warm_entry_if_needed(wv: &tauri::Webview, entry: &WarmDesktopEntry) {
     if !entry.is_hidden.swap(true, Ordering::AcqRel) {
       let _ = wv.hide();
@@ -3131,7 +3171,7 @@ impl SessionManager {
       }
     });
 
-    let stage_loading_behind = cfg!(target_os = "macos")
+    let stage_loading_behind = cfg!(any(target_os = "macos", windows))
       && active_committed_label.is_none()
       && active_loading_label.is_some()
       && right_phys > 1
@@ -3251,6 +3291,7 @@ impl SessionManager {
           if is_active {
             Self::set_entry_input_frozen_if_needed(&wv, entry, locked.modal_active);
           }
+          Self::set_entry_low_memory_if_needed(&wv, entry, true);
           if !entry.suspended.swap(true, Ordering::AcqRel) {
             let _ = wv.eval("window.__maamSetSuspended && window.__maamSetSuspended(true)");
           }
@@ -3287,6 +3328,7 @@ impl SessionManager {
             Self::apply_warm_entry_bounds_if_changed(&wv, entry, split_rect);
           }
           Self::sync_entry_browser_direct_control_if_needed(&wv, entry, false);
+          Self::set_entry_low_memory_if_needed(&wv, entry, true);
           if !entry.suspended.swap(true, Ordering::AcqRel) {
             let _ = wv.eval("window.__maamSetSuspended && window.__maamSetSuspended(true)");
           }
@@ -3299,6 +3341,7 @@ impl SessionManager {
           .find(|e| e.webview_label == active_label)
         {
           if let Some(acc_wv) = app.get_webview(active_label) {
+            Self::set_entry_low_memory_if_needed(&acc_wv, entry, false);
             if entry.suspended.swap(false, Ordering::AcqRel) {
               let _ = acc_wv.eval("window.__maamSetSuspended && window.__maamSetSuspended(false)");
             }
@@ -3356,17 +3399,28 @@ impl SessionManager {
       if is_active {
         continue;
       }
+      let is_loading_fg =
+        stage_loading_behind && Some(&entry.webview_label) == active_loading_label.as_ref();
       let keep_awake = (group_work_behind && locked.in_flight_group_members.contains_key(&entry.account_key))
-        || (stage_loading_behind && Some(&entry.webview_label) == active_loading_label.as_ref());
+        || is_loading_fg;
       if let Some(wv) = app.get_webview(&entry.webview_label) {
         #[cfg(target_os = "macos")]
         Self::apply_warm_entry_bounds_if_changed(&wv, entry, stage_rect);
         #[cfg(target_os = "macos")]
         Self::show_warm_entry_if_needed(&wv, entry);
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(windows)]
+        if is_loading_fg {
+          Self::apply_warm_entry_bounds_if_changed(&wv, entry, stage_rect);
+          entry.is_hidden.store(false, Ordering::Release);
+          platform::prepare_desktop_loading_webview_behind(&wv);
+        } else {
+          Self::hide_warm_entry_if_needed(&wv, entry);
+        }
+        #[cfg(all(not(target_os = "macos"), not(windows)))]
         Self::hide_warm_entry_if_needed(&wv, entry);
         Self::set_entry_input_frozen_if_needed(&wv, entry, false);
         Self::sync_entry_browser_direct_control_if_needed(&wv, entry, false);
+        Self::set_entry_low_memory_if_needed(&wv, entry, !keep_awake);
         if keep_awake {
           if entry.suspended.swap(false, Ordering::AcqRel) {
             let _ = wv.eval("window.__maamSetSuspended && window.__maamSetSuspended(false)");
@@ -3384,6 +3438,7 @@ impl SessionManager {
         .find(|e| e.webview_label == active_label)
       {
         if let Some(acc_wv) = app.get_webview(&active_label) {
+          Self::set_entry_low_memory_if_needed(&acc_wv, entry, false);
           if entry.suspended.swap(false, Ordering::AcqRel) {
             let _ = acc_wv.eval("window.__maamSetSuspended && window.__maamSetSuspended(false)");
           }
@@ -5670,6 +5725,7 @@ impl SessionManager {
       locked.vault_last_backup_at.remove(&key);
       locked.vault_last_heal_at.remove(&key);
       locked.keep_alive_last_at.remove(&key);
+      locked.muse_vm_keep_alive_last_at.remove(&key);
       crate::cookie_vault::remove_account_cookies(&locked.app_data_dir, &key);
       Self::invalidate_account_cookie_cache(&key);
       crate::storage::remove_offloaded_avatars_for_uuid(&locked.store_path, &uuid);
@@ -6574,6 +6630,7 @@ impl SessionManager {
       locked.vault_last_backup_at.remove(&key);
       locked.vault_last_heal_at.remove(&key);
       locked.keep_alive_last_at.remove(&key);
+      locked.muse_vm_keep_alive_last_at.remove(&key);
       crate::cookie_vault::remove_account_cookies(&locked.app_data_dir, &key);
       Self::invalidate_account_cookie_cache(&key);
       crate::storage::remove_offloaded_avatars_for_uuid(&locked.store_path, &uuid);

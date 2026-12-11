@@ -7,6 +7,46 @@ const KEEP_ALIVE_DEFAULT_INTERVAL_MS: u64 = 15 * 60 * 1000;
 const KEEP_ALIVE_URGENT_INTERVAL_MS: u64 = 5 * 60 * 1000;
 const KEEP_ALIVE_EXPIRY_URGENT_WINDOW_MS: u64 = 48 * 60 * 60 * 1000;
 const KEEP_ALIVE_BATCH_LIMIT: usize = 4;
+pub(super) const MUSE_VM_KEEP_ALIVE_INTERVAL_MS: u64 = 2 * 60 * 1000;
+
+#[cfg(desktop)]
+const MUSE_WEBVIEW_RECONNECT_NUDGE_JS: &str = r#"(() => {
+  try {
+    const host = (location.hostname || '').toLowerCase();
+    if (host !== 'muse.ai' && !host.endsWith('.muse.ai')) return;
+    const statusSel = 'header, [class*="status" i], [data-testid*="status" i], aside, main';
+    const els = document.querySelectorAll(statusSel);
+    const idleOrWarmingRe = /^(?:正在预热|预热中|空闲中|连接中|正在连接|已断开|warming\s*up|idle|reconnecting|disconnected)[….\s]*$/i;
+    const connectedRe = /^(?:已连接|connected)$/i;
+    let sawConnected = false;
+    let sawIdleOrWarming = false;
+    for (let i = 0; i < els.length && i < 80; i++) {
+      const root = els[i];
+      const nodes = root.querySelectorAll('span, div, p, button, strong');
+      for (let j = 0; j < nodes.length && j < 120; j++) {
+        const el = nodes[j];
+        if (el.children.length > 0) continue;
+        const txt = (el.textContent || '').replace(/\s+/g, ' ').trim();
+        if (!txt || txt.length > 48) continue;
+        if (connectedRe.test(txt)) {
+          sawConnected = true;
+        } else if (idleOrWarmingRe.test(txt)) {
+          sawIdleOrWarming = true;
+        }
+      }
+      if (sawConnected) break;
+    }
+    if (!sawConnected && sawIdleOrWarming) {
+      const ve = new Event('visibilitychange');
+      ve.__maamAllow = true;
+      document.dispatchEvent(ve);
+      window.dispatchEvent(new Event('online'));
+      if (typeof PointerEvent === 'function') {
+        document.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, clientX: 24, clientY: 24 }));
+      }
+    }
+  } catch (_) {}
+})()"#;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -32,6 +72,13 @@ pub(super) fn keep_alive_interval_for_account(acc: &AccountRecord, now: u64) -> 
 pub(super) fn should_attempt_self_heal(last_heal_at: Option<u64>, now: u64) -> bool {
   match last_heal_at {
     Some(prev) => now.saturating_sub(prev) >= VAULT_HEAL_COOLDOWN_MS,
+    None => true,
+  }
+}
+
+pub(super) fn should_run_muse_vm_keep_alive(last_at: Option<u64>, now: u64) -> bool {
+  match last_at {
+    Some(prev) => now.saturating_sub(prev) >= MUSE_VM_KEEP_ALIVE_INTERVAL_MS,
     None => true,
   }
 }
@@ -204,7 +251,114 @@ impl SessionManager {
     self: &Arc<Self>,
     app: &AppHandle,
   ) -> Result<KeepAliveReport, String> {
-    Ok(self.run_background_keep_alive_tick_with_mode(app, true).await)
+    let report = self.run_background_keep_alive_tick_with_mode(app, true).await;
+    let _ = self.run_muse_vm_keep_alive_tick(app, true).await;
+    Ok(report)
+  }
+
+  pub(super) async fn run_muse_vm_keep_alive_tick(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    force_all: bool,
+  ) -> usize {
+    use futures_util::stream::{self, StreamExt};
+
+    let now = now_ms();
+    let targets: Vec<(AccountKey, Option<Url>, PathBuf, Vec<String>, Url, Option<String>)> = {
+      let mut locked = self.inner.lock().await;
+      let mut out = Vec::new();
+      for acc in &locked.store.accounts {
+        if !acc.provider_id.is_muse() || acc.auth_state != AuthState::Authenticated {
+          continue;
+        }
+        let key = AccountKey {
+          provider_id: acc.provider_id.clone(),
+          uuid: acc.uuid.clone(),
+        };
+        if !force_all
+          && !should_run_muse_vm_keep_alive(
+            locked.muse_vm_keep_alive_last_at.get(&key).copied(),
+            now,
+          )
+        {
+          continue;
+        }
+        let Some(spec) = resolve_provider(&key.provider_id) else {
+          continue;
+        };
+        if !spec.info.enabled {
+          continue;
+        }
+        let Ok(entry_url) = Url::parse(&spec.info.entry_url) else {
+          continue;
+        };
+        let proxy_url = Self::resolve_account_effective_proxy(&locked.store, acc)
+          .ok()
+          .flatten();
+        #[cfg(desktop)]
+        let warm_label = locked
+          .warm_pool
+          .get(&key)
+          .map(|e| e.webview_label.clone());
+        #[cfg(not(desktop))]
+        let warm_label: Option<String> = None;
+        out.push((
+          key,
+          proxy_url,
+          locked.app_data_dir.clone(),
+          spec.allowed_hosts,
+          entry_url,
+          warm_label,
+        ));
+      }
+      for (key, _, _, _, _, _) in &out {
+        locked.muse_vm_keep_alive_last_at.insert(key.clone(), now);
+      }
+      out
+    };
+
+    if targets.is_empty() {
+      return 0;
+    }
+
+    let results: Vec<usize> = stream::iter(targets)
+      .map(|(key, proxy_url, app_data_dir, allowed_hosts, entry_url, warm_label)| async move {
+        let base_specs = match self
+          .read_cookie_specs_for_vault(app, &key, &allowed_hosts, &entry_url)
+          .await
+        {
+          Some(specs) => specs,
+          None => match cookie_vault::load_account_cookies(&app_data_dir, &key) {
+            Some(entry) => entry.cookies,
+            None => return 0,
+          },
+        };
+        let cookie_header = cookie_vault::cookie_specs_to_header(&base_specs, "muse.ai");
+        if cookie_header.is_empty() {
+          return 0;
+        }
+        let bucket = format!("{}:{}", key.provider_id.as_str(), key.uuid);
+        let warmed = matches!(
+          crate::protocol_muse::keep_muse_vm_warm(&bucket, proxy_url.as_ref(), &cookie_header).await,
+          Ok(true)
+        );
+        #[cfg(desktop)]
+        if warmed {
+          if let Some(label) = warm_label {
+            if let Some(wv) = app.get_webview(&label) {
+              let _ = wv.eval(MUSE_WEBVIEW_RECONNECT_NUDGE_JS);
+            }
+          }
+        }
+        #[cfg(not(desktop))]
+        let _ = warm_label;
+        if warmed { 1 } else { 0 }
+      })
+      .buffer_unordered(4)
+      .collect()
+      .await;
+
+    results.into_iter().sum()
   }
 
   pub(crate) async fn backup_all_authenticated_cookies_to_vault(
@@ -469,5 +623,19 @@ mod keep_alive_tests {
     assert!(should_attempt_self_heal(None, now));
     assert!(!should_attempt_self_heal(Some(now - 60_000), now));
     assert!(should_attempt_self_heal(Some(now - VAULT_HEAL_COOLDOWN_MS), now));
+  }
+
+  #[test]
+  fn muse_vm_keep_alive_enforces_cooldown() {
+    let now = 1_000_000_000u64;
+    assert!(should_run_muse_vm_keep_alive(None, now));
+    assert!(!should_run_muse_vm_keep_alive(
+      Some(now - (MUSE_VM_KEEP_ALIVE_INTERVAL_MS - 1)),
+      now
+    ));
+    assert!(should_run_muse_vm_keep_alive(
+      Some(now - MUSE_VM_KEEP_ALIVE_INTERVAL_MS),
+      now
+    ));
   }
 }

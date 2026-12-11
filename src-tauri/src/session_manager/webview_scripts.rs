@@ -282,34 +282,41 @@ pub(super) const BACKGROUND_RAF_INIT_JS: &str = r#"(() => {
     const origCancel = window.cancelAnimationFrame ? window.cancelAnimationFrame.bind(window) : null;
     if (!origRaf) return;
     let nextId = 1;
-    const timers = new Map();
-    const natives = new Map();
+    const pending = new Map();
     window.requestAnimationFrame = (cb) => {
       if (typeof cb !== 'function') return 0;
       const id = nextId++;
-      if (document.visibilityState !== 'hidden') {
-        const nid = origRaf((ts) => {
-          natives.delete(id);
-          cb(ts);
-        });
-        natives.set(id, nid);
+      if (document.documentElement?.dataset?.maamSuspended === '1') {
+        const tid = setTimeout(() => {
+          pending.delete(id);
+          cb(performance.now());
+        }, 32);
+        pending.set(id, { nid: null, tid });
         return id;
       }
-      const tid = setTimeout(() => {
-        timers.delete(id);
-        cb(performance.now());
-      }, 32);
-      timers.set(id, tid);
+      let settled = false;
+      const finish = (ts) => {
+        if (settled) return;
+        settled = true;
+        const entry = pending.get(id);
+        pending.delete(id);
+        if (entry) {
+          if (entry.tid !== null) clearTimeout(entry.tid);
+          if (entry.nid !== null && origCancel) origCancel(entry.nid);
+        }
+        cb(ts);
+      };
+      const tid = setTimeout(() => finish(performance.now()), 64);
+      const nid = origRaf((ts) => finish(ts));
+      pending.set(id, { nid, tid });
       return id;
     };
     window.cancelAnimationFrame = (id) => {
-      if (timers.has(id)) {
-        clearTimeout(timers.get(id));
-        timers.delete(id);
-      } else if (natives.has(id)) {
-        const nid = natives.get(id);
-        natives.delete(id);
-        if (origCancel) origCancel(nid);
+      const entry = pending.get(id);
+      if (entry) {
+        pending.delete(id);
+        if (entry.tid !== null) clearTimeout(entry.tid);
+        if (entry.nid !== null && origCancel) origCancel(entry.nid);
       } else if (origCancel) {
         origCancel(id);
       }
@@ -484,7 +491,7 @@ pub(super) const LOGIN_CAPTURE_INIT_JS: &str = r#"(() => {
               const st = document.createElement('style');
               st.id = '__maam_suspend_css';
               st.textContent =
-                'html[data-maam-suspended="1"] *,html[data-maam-suspended="1"] *::before,html[data-maam-suspended="1"] *::after{animation-play-state:paused!important;transition:none!important;}';
+                'html[data-maam-suspended="1"] *,html[data-maam-suspended="1"] *::before,html[data-maam-suspended="1"] *::after{animation-play-state:paused!important;transition:none!important;will-change:auto!important;backdrop-filter:none!important;-webkit-backdrop-filter:none!important;}html[data-maam-suspended="1"] img,html[data-maam-suspended="1"] video,html[data-maam-suspended="1"] canvas{content-visibility:auto!important;}';
               (document.head || root).appendChild(st);
             }
             root.dataset.maamSuspended = '1';
@@ -496,6 +503,21 @@ pub(super) const LOGIN_CAPTURE_INIT_JS: &str = r#"(() => {
                 }
               } catch (_) {}
             });
+            try {
+              const net = window.__maamNet;
+              if (net && Date.now() - Math.max(net.wsLastAt || 0, net.esLastAt || 0) > 15000) {
+                if (Array.isArray(net.entries)) net.entries.length = 0;
+                if (Array.isArray(net.wsEvents)) net.wsEvents.length = 0;
+                net.wsText = '';
+                net.esText = '';
+              }
+              if (window.__maamProtoCapture !== true && Array.isArray(window.__maamProtoCaptureLogs)) {
+                window.__maamProtoCaptureLogs.length = 0;
+              }
+              if (Array.isArray(window.__maamPageErrors) && window.__maamPageErrors.length > 20) {
+                window.__maamPageErrors.splice(0, window.__maamPageErrors.length - 10);
+              }
+            } catch (_) {}
           } else {
             delete root.dataset.maamSuspended;
             document.querySelectorAll('[data-maam-was-paused="1"]').forEach((el) => {

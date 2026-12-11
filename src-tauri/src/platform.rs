@@ -596,7 +596,13 @@ pub fn format_account_proxy(proxy: &url::Url) -> String {
 pub const WINDOWS_WEBVIEW2_PERF_ARGS: &str =
   "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection \
    --autoplay-policy=no-user-gesture-required \
-   --disable-background-networking --no-first-run --disable-sync";
+   --disable-background-networking --no-first-run --disable-sync \
+   --process-per-site --disable-extensions --disable-default-apps \
+   --disable-component-extensions-with-background-pages \
+   --disable-domain-reliability --disable-speech-api \
+   --disable-background-timer-throttling \
+   --disable-backgrounding-occluded-windows \
+   --disable-renderer-backgrounding";
 
 #[allow(dead_code)]
 pub fn windows_proxy_browser_args(proxy: &url::Url) -> String {
@@ -1110,6 +1116,68 @@ pub fn ensure_windows_webview_interactive(webview: &tauri::Webview) {
       );
     }
   });
+}
+
+#[cfg(windows)]
+pub fn prepare_windows_loading_webview_behind(webview: &tauri::Webview) {
+  let _ = webview.with_webview(|platform_wv| unsafe {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
+    use windows::Win32::UI::WindowsAndMessaging::{
+      SetWindowPos, HWND_BOTTOM, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE,
+      SWP_SHOWWINDOW,
+    };
+
+    let controller = platform_wv.controller();
+    let _ = controller.SetIsVisible(true);
+    let mut hwnd = HWND::default();
+    if controller.ParentWindow(&mut hwnd).is_ok() && !hwnd.is_invalid() {
+      apply_windows_clipsiblings(hwnd);
+      let _ = EnableWindow(hwnd, false);
+      let _ = SetWindowPos(
+        hwnd,
+        Some(HWND_BOTTOM),
+        0,
+        0,
+        0,
+        0,
+        SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOOWNERZORDER | SWP_NOSIZE | SWP_SHOWWINDOW,
+      );
+    }
+  });
+}
+
+#[cfg(desktop)]
+pub fn prepare_desktop_loading_webview_behind(webview: &tauri::Webview) {
+  #[cfg(windows)]
+  prepare_windows_loading_webview_behind(webview);
+  #[cfg(not(windows))]
+  let _ = webview;
+}
+
+#[cfg(windows)]
+pub fn set_windows_webview_low_memory(webview: &tauri::Webview, low: bool) {
+  let _ = webview.with_webview(move |platform_wv| unsafe {
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+      ICoreWebView2_19, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL,
+    };
+    use windows::core::Interface;
+
+    if let Ok(core) = platform_wv.controller().CoreWebView2() {
+      if let Ok(wv19) = core.cast::<ICoreWebView2_19>() {
+        let level = COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL(if low { 1 } else { 0 });
+        let _ = wv19.SetMemoryUsageTargetLevel(level);
+      }
+    }
+  });
+}
+
+#[cfg(desktop)]
+pub fn set_desktop_webview_low_memory(webview: &tauri::Webview, low: bool) {
+  #[cfg(windows)]
+  set_windows_webview_low_memory(webview, low);
+  #[cfg(not(windows))]
+  let _ = (webview, low);
 }
 
 #[cfg(desktop)]
@@ -4536,6 +4604,11 @@ mod tests {
     assert!(http_args.contains("--disable-background-networking"));
     assert!(http_args.contains("--no-first-run"));
     assert!(http_args.contains("--disable-sync"));
+    assert!(http_args.contains("--process-per-site"));
+    assert!(http_args.contains("--disable-extensions"));
+    assert!(http_args.contains("--disable-background-timer-throttling"));
+    assert!(http_args.contains("--disable-backgrounding-occluded-windows"));
+    assert!(http_args.contains("--disable-renderer-backgrounding"));
     assert!(http_args.contains("--proxy-server=http://127.0.0.1:18080"));
 
     let socks_url = url::Url::parse("socks5h://127.0.0.1:1080").unwrap();

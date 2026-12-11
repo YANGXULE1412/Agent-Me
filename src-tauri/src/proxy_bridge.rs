@@ -10,9 +10,10 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::RwLock;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const POOL_FAILOVER_CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
 const MAX_HEADER_BYTES: usize = 32 * 1024;
 const POOL_FAIL_THRESHOLD: u8 = 2;
-const POOL_COOLDOWN: Duration = Duration::from_secs(60);
+const POOL_COOLDOWN: Duration = Duration::from_secs(120);
 
 static BRIDGE_MAP: OnceLock<Mutex<HashMap<String, url::Url>>> = OnceLock::new();
 
@@ -511,16 +512,23 @@ fn split_host_port(authority: &str, default_port: u16) -> Result<(String, u16), 
   Ok((trimmed.to_string(), default_port))
 }
 
-async fn connect_upstream_tcp(upstream: &url::Url) -> Result<TcpStream, String> {
+async fn connect_upstream_tcp_with_timeout(
+  upstream: &url::Url,
+  timeout: Duration,
+) -> Result<TcpStream, String> {
   let host = upstream.host_str().ok_or_else(|| "代理缺少主机".to_string())?;
   let port = upstream.port_or_known_default().ok_or_else(|| "代理缺少端口".to_string())?;
   let addr = format!("{}:{}", host.trim_matches(['[', ']']), port);
-  let stream = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(&addr))
+  let stream = tokio::time::timeout(timeout, TcpStream::connect(&addr))
     .await
     .map_err(|_| "连接代理服务器超时".to_string())?
     .map_err(|e| format!("连接代理服务器失败: {e}"))?;
   let _ = stream.set_nodelay(true);
   Ok(stream)
+}
+
+async fn connect_upstream_tcp(upstream: &url::Url) -> Result<TcpStream, String> {
+  connect_upstream_tcp_with_timeout(upstream, CONNECT_TIMEOUT).await
 }
 
 async fn socks5_handshake_connect<S: AsyncRead + AsyncWrite + Unpin>(
@@ -671,11 +679,22 @@ async fn connect_upstream_for_request(
   target: &str,
   version: &str,
 ) -> Result<(TcpStream, bool, Vec<u8>), String> {
+  connect_upstream_for_request_with_timeout(upstream, head_str, method, target, version, CONNECT_TIMEOUT).await
+}
+
+async fn connect_upstream_for_request_with_timeout(
+  upstream: &url::Url,
+  head_str: &str,
+  method: &str,
+  target: &str,
+  version: &str,
+  connect_timeout: Duration,
+) -> Result<(TcpStream, bool, Vec<u8>), String> {
   let effective_upstream = expand_per_connection_rand_placeholder(upstream);
   let upstream = effective_upstream.as_ref();
   if method.eq_ignore_ascii_case("CONNECT") {
     let (target_host, target_port) = split_host_port(target, 443)?;
-    let mut remote = connect_upstream_tcp(upstream).await?;
+    let mut remote = connect_upstream_tcp_with_timeout(upstream, connect_timeout).await?;
     if upstream.scheme() == "http" {
       let mut req = format!("CONNECT {target_host}:{target_port} HTTP/1.1\r\nHost: {target_host}:{target_port}\r\n");
       if let Some(auth) = build_basic_auth_header(upstream) {
@@ -713,7 +732,7 @@ async fn connect_upstream_for_request(
     .ok_or_else(|| "明文请求缺少目标主机".to_string())?
     .to_string();
   let target_port = parsed_target.port_or_known_default().unwrap_or(80);
-  let mut remote = connect_upstream_tcp(upstream).await?;
+  let mut remote = connect_upstream_tcp_with_timeout(upstream, connect_timeout).await?;
   let mut lines = head_str.split("\r\n");
   let _ = lines.next();
 
@@ -828,11 +847,25 @@ async fn handle_pool_client(mut client: TcpStream, state: Arc<RwLock<PoolRouteSt
     return Err("代理池内所有节点均不可用，已拦截直连".to_string());
   }
 
+  let connect_timeout = if candidates.len() > 1 {
+    POOL_FAILOVER_CONNECT_TIMEOUT
+  } else {
+    CONNECT_TIMEOUT
+  };
   for idx in candidates {
     let Some(upstream) = proxies_snapshot.get(idx) else {
       continue;
     };
-    match connect_upstream_for_request(upstream, head_str, method, target, version).await {
+    match connect_upstream_for_request_with_timeout(
+      upstream,
+      head_str,
+      method,
+      target,
+      version,
+      connect_timeout,
+    )
+    .await
+    {
       Ok((remote, send_200, extra_downstream)) => {
         {
           let mut guard = state.write().await;

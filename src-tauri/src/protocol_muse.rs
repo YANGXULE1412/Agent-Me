@@ -1009,6 +1009,51 @@ pub async fn prewarm_muse_channel(proxy_url: Option<&url::Url>, cookie_header: &
   }
 }
 
+pub async fn keep_muse_vm_warm(
+  bucket: &str,
+  proxy_url: Option<&url::Url>,
+  cookie_header: &str,
+) -> Result<bool, String> {
+  if cookie_header.trim().is_empty() {
+    return Ok(false);
+  }
+  let client = crate::protocol_client::build_account_protocol_http_client(bucket, proxy_url, 15)?;
+  let lease_url = format!("{MUSE_ORIGIN}/api/hatch/lease-vm");
+  let resp = match client
+    .post(&lease_url)
+    .headers(muse_headers(cookie_header))
+    .timeout(Duration::from_secs(12))
+    .json(&serde_json::json!({ "vmType": "standard" }))
+    .send()
+    .await
+  {
+    Ok(r) => r,
+    Err(e) => {
+      crate::protocol_client::evict_account_protocol_http_client(bucket);
+      return Err(format!("Muse VM 保活请求失败: {}", format_reqwest_error(&e)));
+    }
+  };
+  let status_code = resp.status().as_u16();
+  if status_code == 401 || status_code == 403 {
+    return Ok(false);
+  }
+  if resp.status().is_success() {
+    if let Ok(v) = resp.json::<Value>().await {
+      if v.get("status").and_then(|s| s.as_str()) == Some("assigned") {
+        return Ok(true);
+      }
+    }
+  }
+  let _ = client
+    .post(format!("{MUSE_ORIGIN}/api/hatch/vm/wake"))
+    .headers(muse_headers(cookie_header))
+    .timeout(Duration::from_secs(8))
+    .json(&serde_json::json!({ "retry_count": 0 }))
+    .send()
+    .await;
+  Ok(true)
+}
+
 impl MuseNoiseConn {
   fn alloc_stream_id(&mut self) -> u64 {
     let id = self.next_stream_id;

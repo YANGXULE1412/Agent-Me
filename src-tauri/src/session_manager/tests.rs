@@ -1108,6 +1108,7 @@
         profile_verified: true,
         is_hidden: AtomicBool::new(false),
         direct_control_active: AtomicBool::new(false),
+        memory_low: AtomicBool::new(false),
       },
     );
     #[cfg(not(desktop))]
@@ -1256,6 +1257,7 @@
         profile_verified: true,
         is_hidden: AtomicBool::new(false),
         direct_control_active: AtomicBool::new(false),
+        memory_low: AtomicBool::new(false),
       },
     );
     #[cfg(not(desktop))]
@@ -1473,6 +1475,7 @@
         profile_verified: true,
         is_hidden: AtomicBool::new(false),
         direct_control_active: AtomicBool::new(false),
+        memory_low: AtomicBool::new(false),
       },
     );
     #[cfg(not(desktop))]

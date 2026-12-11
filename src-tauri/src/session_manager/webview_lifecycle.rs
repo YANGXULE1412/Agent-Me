@@ -1863,7 +1863,7 @@ impl SessionManager {
       match result {
         Ok(webview) => {
           let _ = webview.set_zoom(self.ui_zoom_factor());
-          let (top_label_to_raise, hide_new_for_modal) = {
+          let (top_label_to_raise, hide_new_for_modal, is_fg_loading) = {
             let locked = self.inner.lock().await;
             if let Some(rect) = attached_stage_rect {
               if let Some(entry) = locked.warm_pool.get(key) {
@@ -1886,9 +1886,14 @@ impl SessionManager {
                 }
               })
             };
+            let is_fg_loading = !locked.modal_active
+              && attached_stage_rect.is_some()
+              && locked.active_slot.as_ref().is_some_and(|slot| {
+                !slot.committed && slot.view_instance_id == view_instance_id
+              });
             let hide_bg = locked.modal_active
               || attached_stage_rect.is_none()
-              || (cfg!(windows) && active_label.as_deref() != Some(webview_label));
+              || (cfg!(windows) && !is_fg_loading && active_label.as_deref() != Some(webview_label));
             if hide_bg {
               if let Some(entry) = locked.warm_pool.get(key) {
                 if entry.view_instance_id == view_instance_id {
@@ -1896,10 +1901,15 @@ impl SessionManager {
                 }
               }
             }
-            (active_label, hide_bg)
+            (active_label, hide_bg, is_fg_loading)
           };
           if hide_new_for_modal {
             let _ = webview.hide();
+          } else if cfg!(windows) && is_fg_loading {
+            platform::prepare_desktop_loading_webview_behind(&webview);
+            if let Some(mgr_wv) = app.get_webview("manager") {
+              platform::raise_desktop_webview_to_front(&mgr_wv);
+            }
           } else {
             let _ = webview.show();
             if let Some(top_label) = top_label_to_raise {
@@ -2193,6 +2203,7 @@ impl SessionManager {
           profile_verified: false,
           is_hidden: AtomicBool::new(false),
           direct_control_active: AtomicBool::new(false),
+          memory_low: AtomicBool::new(false),
         },
       );
       let max_warm = Self::effective_max_warm_views(&locked.store.settings);
@@ -2346,7 +2357,7 @@ impl SessionManager {
         };
         if is_fg_now {
           let started = fg_wait_started.get_or_insert_with(std::time::Instant::now);
-          let fg_cap_ms: u64 = if cfg!(windows) { 750 } else { 800 };
+          let fg_cap_ms: u64 = 2200;
           if started.elapsed() >= std::time::Duration::from_millis(fg_cap_ms) {
             break;
           }
@@ -2543,7 +2554,8 @@ impl SessionManager {
     let mgr_next = Arc::clone(self);
     let app_next = app.clone();
     tauri::async_runtime::spawn(async move {
-      tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+      let next_prewarm_delay_ms = if cfg!(windows) { 2000 } else { 350 };
+      tokio::time::sleep(std::time::Duration::from_millis(next_prewarm_delay_ms)).await;
       mgr_next.prewarm_next_cold_account(&app_next).await;
     });
   }
@@ -2711,6 +2723,7 @@ impl SessionManager {
           profile_verified: false,
           is_hidden: AtomicBool::new(false),
           direct_control_active: AtomicBool::new(false),
+          memory_low: AtomicBool::new(false),
         },
       );
     }
@@ -2811,8 +2824,14 @@ impl SessionManager {
         }
       }
       let acc_opt = {
-        let mut locked = self.inner.lock().await;
-        if locked.warm_pool.contains_key(&key)
+        let locked = self.inner.lock().await;
+        let in_flight = locked.warm_pool.values().filter(|e| !e.paint_ready).count();
+        let fg_loading = locked.active_slot.as_ref().is_some_and(|s| !s.committed);
+        let max_warm = Self::effective_max_warm_views(&locked.store.settings);
+        if fg_loading
+          || in_flight >= MAX_CONCURRENT_PREWARMS
+          || locked.warm_pool.len() >= max_warm
+          || locked.warm_pool.contains_key(&key)
           || locked.store.pending_cleanup.contains(&key)
           || (locked.store.settings.isolate_same_proxy_keep_alive
             && Self::has_warm_proxy_conflict(&locked, &key))
@@ -2828,18 +2847,6 @@ impl SessionManager {
         else {
           return Ok(());
         };
-        let max_warm = Self::effective_max_warm_views(&locked.store.settings);
-        if locked.warm_pool.len() >= max_warm {
-          Self::evict_warm_pool_if_needed(
-            app,
-            &mut locked,
-            Some(&key),
-            max_warm.saturating_sub(1),
-          );
-        }
-        if locked.warm_pool.len() >= max_warm {
-          return Ok(());
-        }
         Some(acc)
       };
       if let Some(acc) = acc_opt {
