@@ -122,13 +122,27 @@ jobs:
           distribution: temurin
           java-version: 17
       - uses: gradle/actions/setup-gradle@v4
+      - name: Resolve Android SDK paths
+        id: android-sdk
+        run: echo "home=${ANDROID_HOME}" >> "$GITHUB_OUTPUT"
+      - name: Cache Android SDK and NDK
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ steps.android-sdk.outputs.home }}/ndk/${{ env.NDK_VERSION }}
+            ${{ steps.android-sdk.outputs.home }}/platforms/android-36
+            ${{ steps.android-sdk.outputs.home }}/platforms/android-37.0
+            ${{ steps.android-sdk.outputs.home }}/build-tools/${{ env.BUILD_TOOLS }}
+          key: android-sdk-${{ runner.os }}-${{ env.NDK_VERSION }}-${{ env.BUILD_TOOLS }}-api37
       - name: Install Android SDK and NDK
         run: |
-          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "platforms;android-37.0" "build-tools;$BUILD_TOOLS" "ndk;$NDK_VERSION"
+          if [ ! -d "$ANDROID_HOME/ndk/$NDK_VERSION" ] || [ ! -d "$ANDROID_HOME/platforms/android-36" ] || [ ! -d "$ANDROID_HOME/platforms/android-37.0" ] || [ ! -d "$ANDROID_HOME/build-tools/$BUILD_TOOLS" ]; then
+            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "platforms;android-37.0" "build-tools;$BUILD_TOOLS" "ndk;$NDK_VERSION"
+          fi
           echo "NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-linux-android,armv7-linux-androideabi,i686-linux-android,x86_64-linux-android
+          targets: aarch64-linux-android
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: ./src-tauri -> target
@@ -144,7 +158,7 @@ jobs:
         run: |
           ok=0
           for attempt in 1 2 3; do
-            if npm run tauri -- android build --debug --apk --ci; then
+            if npm run tauri -- android build --debug --apk --target aarch64 --ci; then
               ok=1
               break
             fi
@@ -155,13 +169,18 @@ jobs:
           if [ "$ok" -ne 1 ]; then
             exit 1
           fi
-          cp src-tauri/gen/android/app/build/outputs/apk/universal/debug/*.apk "$RUNNER_TEMP/account-manager-debug.apk"
+          debug_apk=$(find src-tauri/gen/android/app/build/outputs/apk -type f -name '*.apk' | head -n 1)
+          if [ -z "$debug_apk" ]; then
+            echo "Debug APK not found" >&2
+            exit 1
+          fi
+          cp "$debug_apk" "$RUNNER_TEMP/account-manager-debug.apk"
       - name: Build release APK
         if: env.APK_VARIANT == 'release'
         run: |
           ok=0
           for attempt in 1 2 3; do
-            if npm run tauri -- android build --apk --ci; then
+            if npm run tauri -- android build --apk --target aarch64 --ci; then
               ok=1
               break
             fi
@@ -185,11 +204,16 @@ jobs:
           keystore="$RUNNER_TEMP/android-release.keystore"
           trap 'rm -f "$keystore"' EXIT
           printf %s "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$keystore"
+          unsigned_apk=$(find src-tauri/gen/android/app/build/outputs/apk -type f -name '*-unsigned.apk' | head -n 1)
+          if [ -z "$unsigned_apk" ]; then
+            echo "Unsigned release APK not found" >&2
+            exit 1
+          fi
           "$ANDROID_HOME/build-tools/$BUILD_TOOLS/apksigner" sign \
             --ks "$keystore" --ks-key-alias "$ANDROID_KEY_ALIAS" \
             --ks-pass env:ANDROID_KEYSTORE_PASSWORD --key-pass env:ANDROID_KEY_PASSWORD \
             --out "$RUNNER_TEMP/account-manager-release.apk" \
-            src-tauri/gen/android/app/build/outputs/apk/universal/release/*-unsigned.apk
+            "$unsigned_apk"
       - name: Verify APK signature
         run: '"$ANDROID_HOME/build-tools/$BUILD_TOOLS/apksigner" verify "$RUNNER_TEMP"/account-manager-*.apk'
       - uses: actions/upload-artifact@v7
