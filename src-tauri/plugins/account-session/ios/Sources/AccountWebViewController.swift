@@ -594,12 +594,27 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
       if let proxyRaw = spec.proxyUrl, !proxyRaw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
         if let proxyCfg = Self.buildHttpConnectProxyConfig(raw: proxyRaw) {
           persistentStore.proxyConfigurations = [proxyCfg]
+        } else {
+          AccountSessionCoordinator.shared.emitSessionFailed(
+            spec: spec,
+            reason: AccountSessionLanguage.text("账号代理配置无效，已阻止加载页面", "Invalid account proxy configuration; blocked navigation")
+          )
+          dismiss(animated: true)
+          return
         }
       } else {
         persistentStore.proxyConfigurations = []
       }
       dataStore = persistentStore
     } else {
+      if let proxyRaw = spec.proxyUrl, !proxyRaw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        AccountSessionCoordinator.shared.emitSessionFailed(
+          spec: spec,
+          reason: AccountSessionLanguage.text("iOS 17 以下系统不支持独立账号代理，已阻止加载页面", "iOS < 17 does not support per-account proxy; blocked navigation")
+        )
+        dismiss(animated: true)
+        return
+      }
       dataStore = WKWebsiteDataStore.nonPersistent()
     }
 

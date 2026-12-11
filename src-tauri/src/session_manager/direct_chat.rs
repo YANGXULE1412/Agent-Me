@@ -414,7 +414,7 @@ impl SessionManager {
       provider_id: provider_id.clone(),
       uuid: uuid.clone(),
     };
-    let (is_active, is_authed, persist_pair, snap) = {
+    let (is_active, is_authed, save_rev, snap) = {
       let mut locked = self.inner.lock().await;
       let idx = locked
         .store
@@ -494,16 +494,16 @@ impl SessionManager {
           locked.notice = Some(format!("已将「{}」切换回网页端模式", alias));
         }
       }
-      let persist_pair = if store_dirty {
-        Some((locked.store_path.clone(), locked.store.clone()))
+      let save_rev = if store_dirty {
+        Some(self.bump_store_disk_revision())
       } else {
         None
       };
       let snap = Self::snapshot_from_locked(&locked);
-      (is_active, is_authed, persist_pair, snap)
+      (is_active, is_authed, save_rev, snap)
     };
-    if let Some((path, store_clone)) = persist_pair {
-      Self::persist_store_off_lock(path, store_clone).await?;
+    if let Some(rev) = save_rev {
+      self.persist_store_serialized(rev).await?;
     }
     self.emit_snapshot(app, &snap);
     if !enabled && is_active {
@@ -521,7 +521,7 @@ impl SessionManager {
     app: &AppHandle,
     enabled: bool,
   ) -> Result<ManagerSnapshot, String> {
-    let (changed_count, need_switch_key, persist_pair, snap) = {
+    let (changed_count, need_switch_key, save_rev, snap) = {
       let mut locked = self.inner.lock().await;
       let mut target_keys: Vec<(ProviderId, String)> = Vec::new();
       let mut changed_count = 0usize;
@@ -594,14 +594,14 @@ impl SessionManager {
           }
         }
       }
-      let persist_pair = if changed_count > 0 {
+      let save_rev = if changed_count > 0 {
         locked.notice = Some(if enabled {
           format!("已将 {changed_count} 个账号切换为原生轻量模式")
         } else {
           format!("已将 {changed_count} 个账号切回网页端模式")
         });
         self.mark_store_dirty();
-        Some((locked.store_path.clone(), locked.store.clone()))
+        Some(self.bump_store_disk_revision())
       } else {
         locked.notice = Some("当前没有需要切换的账号".to_string());
         None
@@ -615,10 +615,10 @@ impl SessionManager {
       } else {
         None
       };
-      (changed_count, need_switch_key, persist_pair, Self::snapshot_from_locked(&locked))
+      (changed_count, need_switch_key, save_rev, Self::snapshot_from_locked(&locked))
     };
-    if let Some((path, store_clone)) = persist_pair {
-      Self::persist_store_off_lock(path, store_clone).await?;
+    if let Some(rev) = save_rev {
+      self.persist_store_serialized(rev).await?;
     }
     self.emit_snapshot(app, &snap);
     if let Some(active_key) = need_switch_key {
@@ -2784,14 +2784,11 @@ impl SessionManager {
         });
       }
       self.mark_store_dirty();
-      (
-        locked.store_path.clone(),
-        locked.store.clone(),
-        Self::snapshot_from_locked(&locked),
-      )
+      let save_rev = self.bump_store_disk_revision();
+      (save_rev, Self::snapshot_from_locked(&locked))
     };
-    let (path, store_clone, snap) = snap;
-    Self::persist_store_off_lock(path, store_clone).await?;
+    let (save_rev, snap) = snap;
+    self.persist_store_serialized(save_rev).await?;
     self.emit_snapshot(app, &snap);
     Ok(snap)
   }
@@ -2806,17 +2803,17 @@ impl SessionManager {
       let mut locked = self.inner.lock().await;
       let before = locked.store.prompt_templates.len();
       locked.store.prompt_templates.retain(|t| t.id != clean_id);
-      let persist_pair = if locked.store.prompt_templates.len() != before {
+      let save_rev = if locked.store.prompt_templates.len() != before {
         self.mark_store_dirty();
-        Some((locked.store_path.clone(), locked.store.clone()))
+        Some(self.bump_store_disk_revision())
       } else {
         None
       };
-      (persist_pair, Self::snapshot_from_locked(&locked))
+      (save_rev, Self::snapshot_from_locked(&locked))
     };
-    let (persist_pair, snap) = snap;
-    if let Some((path, store_clone)) = persist_pair {
-      Self::persist_store_off_lock(path, store_clone).await?;
+    let (save_rev, snap) = snap;
+    if let Some(rev) = save_rev {
+      self.persist_store_serialized(rev).await?;
     }
     self.emit_snapshot(app, &snap);
     Ok(snap)

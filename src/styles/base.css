@@ -1314,6 +1314,18 @@ body,
   border-color: rgba(37, 99, 235, 0.24);
 }
 
+.keep-ready-waiting {
+  background: rgba(217, 119, 6, 0.12);
+  color: #b45309;
+  border-color: rgba(217, 119, 6, 0.3);
+}
+
+.keep-ready-failed {
+  background: rgba(220, 38, 38, 0.12);
+  color: #b91c1c;
+  border-color: rgba(220, 38, 38, 0.3);
+}
+
 .modal-check-row {
   display: flex;
   align-items: flex-start;

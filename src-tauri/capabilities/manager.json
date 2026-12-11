@@ -49,6 +49,7 @@
     "allow-send-cue-direct-message",
     "allow-clear-cue-direct-chat",
     "allow-set-account-lightweight-chat",
+    "allow-set-account-keep-ready",
     "allow-prewarm-account",
     "allow-batch-set-lightweight-chat",
     "allow-send-direct-message",
@@ -151,6 +152,7 @@
     "allow-builtin-browser-control",
     "allow-builtin-browser-get-state",
     "allow-run-builtin-browser-chat",
+    "allow-builtin-browser-set-paused",
     "allow-stop-builtin-browser-task",
     "allow-builtin-browser-tabs-action",
     "allow-builtin-browser-set-proxy",
@@ -163,6 +165,7 @@
     "allow-upsert-scheduled-task",
     "allow-delete-scheduled-task",
     "allow-run-scheduled-task-now",
-    "allow-get-account-usage-metrics"
+    "allow-get-account-usage-metrics",
+    "allow-get-custom-reply-sound-data-url"
   ]
 }

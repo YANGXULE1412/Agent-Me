@@ -3,6 +3,43 @@ use crate::storage::{AccountUsageSample, ScheduledTaskRecord, ScheduledTaskSched
 use std::sync::atomic::{AtomicBool, Ordering};
 
 static SCHEDULE_TICK_BUSY: AtomicBool = AtomicBool::new(false);
+static RUNNING_SCHEDULED_TASKS: std::sync::OnceLock<std::sync::Mutex<HashSet<String>>> =
+  std::sync::OnceLock::new();
+
+struct ScheduledTaskRunGuard(String);
+
+impl ScheduledTaskRunGuard {
+  fn try_acquire(task_id: &str) -> Option<Self> {
+    let set = RUNNING_SCHEDULED_TASKS.get_or_init(|| std::sync::Mutex::new(HashSet::new()));
+    let mut guard = set.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.insert(task_id.to_string()) {
+      Some(Self(task_id.to_string()))
+    } else {
+      None
+    }
+  }
+
+  fn is_running(task_id: &str) -> bool {
+    RUNNING_SCHEDULED_TASKS
+      .get()
+      .map(|set| {
+        set
+          .lock()
+          .unwrap_or_else(|e| e.into_inner())
+          .contains(task_id)
+      })
+      .unwrap_or(false)
+  }
+}
+
+impl Drop for ScheduledTaskRunGuard {
+  fn drop(&mut self) {
+    if let Some(set) = RUNNING_SCHEDULED_TASKS.get() {
+      let mut guard = set.lock().unwrap_or_else(|e| e.into_inner());
+      guard.remove(&self.0);
+    }
+  }
+}
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -69,30 +106,57 @@ pub(super) fn current_local_clock(now_ms_val: u64) -> (i64, u8, u8) {
   #[cfg(windows)]
   {
     #[repr(C)]
-    #[allow(dead_code)]
+    #[allow(dead_code, non_snake_case)]
+    struct WinFileTime {
+      dwLowDateTime: u32,
+      dwHighDateTime: u32,
+    }
+    #[repr(C)]
+    #[allow(dead_code, non_snake_case)]
     struct WinSystemTime {
-      w_year: u16,
-      w_month: u16,
-      w_day_of_week: u16,
-      w_day: u16,
-      w_hour: u16,
-      w_minute: u16,
-      w_second: u16,
-      w_milliseconds: u16,
+      wYear: u16,
+      wMonth: u16,
+      wDayOfWeek: u16,
+      wDay: u16,
+      wHour: u16,
+      wMinute: u16,
+      wSecond: u16,
+      wMilliseconds: u16,
     }
     #[link(name = "kernel32")]
     extern "system" {
-      fn GetLocalTime(lp_system_time: *mut WinSystemTime);
+      fn FileTimeToSystemTime(
+        lpFileTime: *const WinFileTime,
+        lpSystemTime: *mut WinSystemTime,
+      ) -> i32;
+      fn SystemTimeToTzSpecificLocalTime(
+        lpTimeZoneInformation: *const core::ffi::c_void,
+        lpUniversalTime: *const WinSystemTime,
+        lpLocalTime: *mut WinSystemTime,
+      ) -> i32;
     }
-    let mut st = std::mem::MaybeUninit::<WinSystemTime>::zeroed();
-    let st = unsafe {
-      GetLocalTime(st.as_mut_ptr());
-      st.assume_init()
+    let ft_ticks = now_ms_val.saturating_mul(10_000).saturating_add(116_444_736_000_000_000);
+    let ft = WinFileTime {
+      dwLowDateTime: ft_ticks as u32,
+      dwHighDateTime: (ft_ticks >> 32) as u32,
     };
-    if st.w_year >= 1970 && (1..=12).contains(&st.w_month) && (1..=31).contains(&st.w_day) {
-      let day_key =
-        (st.w_year as i64) * 10_000 + (st.w_month as i64) * 100 + (st.w_day as i64);
-      return (day_key, (st.w_hour as u8).min(23), (st.w_minute as u8).min(59));
+    let mut utc_st = std::mem::MaybeUninit::<WinSystemTime>::zeroed();
+    let mut st = std::mem::MaybeUninit::<WinSystemTime>::zeroed();
+    let converted = unsafe {
+      FileTimeToSystemTime(&ft, utc_st.as_mut_ptr()) != 0
+        && SystemTimeToTzSpecificLocalTime(
+          core::ptr::null(),
+          utc_st.as_ptr(),
+          st.as_mut_ptr(),
+        ) != 0
+    };
+    if converted {
+      let st = unsafe { st.assume_init() };
+      if st.wYear >= 1970 && (1..=12).contains(&st.wMonth) && (1..=31).contains(&st.wDay) {
+        let day_key =
+          (st.wYear as i64) * 10_000 + (st.wMonth as i64) * 100 + (st.wDay as i64);
+        return (day_key, (st.wHour as u8).min(23), (st.wMinute as u8).min(59));
+      }
     }
   }
   let secs = (now_ms_val / 1000) as i64;
@@ -103,27 +167,14 @@ pub(super) fn current_local_clock(now_ms_val: u64) -> (i64, u8, u8) {
   (day_key, hour, minute)
 }
 
-fn day_key_for_timestamp(ts_ms: u64, now_ms_val: u64, now_day_key: i64) -> i64 {
-  let diff_secs = (now_ms_val.saturating_sub(ts_ms) / 1000) as i64;
-  let days_ago = diff_secs / 86_400;
-  if days_ago > 0 {
-    now_day_key - days_ago
-  } else {
-    // Same 24h rolling window: compare HH:MM boundary cleanly using elapsed minutes vs midnight
-    let (_, now_h, now_m) = ((0i64), ((now_ms_val / 1000) % 86_400 / 3600) as i64, ((now_ms_val / 1000) % 3600 / 60) as i64);
-    let _ = (now_h, now_m);
-    let _ = ts_ms;
-    now_day_key
-  }
-}
-
-pub(super) fn is_scheduled_task_due(
+pub(super) fn is_scheduled_task_due_with_clock<F>(
   task: &ScheduledTaskRecord,
   now_ms_val: u64,
-  local_hour: u8,
-  local_min: u8,
-  local_day_key: i64,
-) -> bool {
+  clock_at: F,
+) -> bool
+where
+  F: Fn(u64) -> (i64, u8, u8),
+{
   let has_monitor = task
     .monitor_url
     .as_deref()
@@ -134,15 +185,15 @@ pub(super) fn is_scheduled_task_due(
   }
   match &task.schedule {
     ScheduledTaskSchedule::Daily { hour, minute } => {
+      let (local_day_key, local_hour, local_min) = clock_at(now_ms_val);
       let target_mins = (*hour as u16).min(23) * 60 + (*minute as u16).min(59);
       let current_mins = (local_hour as u16).min(23) * 60 + (local_min as u16).min(59);
       if current_mins < target_mins {
         return false;
       }
       if let Some(last_ms) = task.last_run_at_ms {
-        let elapsed_ms = now_ms_val.saturating_sub(last_ms);
-        let since_target_ms = ((current_mins - target_mins) as u64) * 60_000 + 60_000;
-        if elapsed_ms <= since_target_ms && day_key_for_timestamp(last_ms, now_ms_val, local_day_key) == local_day_key {
+        let (last_day_key, _, _) = clock_at(last_ms);
+        if last_day_key >= local_day_key {
           return false;
         }
       }
@@ -157,6 +208,25 @@ pub(super) fn is_scheduled_task_due(
       }
     }
   }
+}
+
+#[cfg(test)]
+pub(super) fn is_scheduled_task_due(
+  task: &ScheduledTaskRecord,
+  now_ms_val: u64,
+  local_hour: u8,
+  local_min: u8,
+  local_day_key: i64,
+) -> bool {
+  is_scheduled_task_due_with_clock(task, now_ms_val, |ts_ms| {
+    if ts_ms == now_ms_val {
+      (local_day_key, local_hour, local_min)
+    } else {
+      let diff_secs = (now_ms_val.saturating_sub(ts_ms) / 1000) as i64;
+      let days_ago = diff_secs / 86_400;
+      (local_day_key - days_ago, local_hour, local_min)
+    }
+  })
 }
 
 pub(super) fn find_best_failover_account_locked(
@@ -300,19 +370,18 @@ impl SessionManager {
     auto_failover_enabled: bool,
   ) -> Result<ManagerSnapshot, String> {
     let clamped = low_quota_alert_threshold_pct.clamp(0, 95);
-    let (path, store_clone, snap) = {
+    let (save_rev, snap) = {
       let mut locked = self.inner.lock().await;
       locked.store.settings.low_quota_alert_threshold_pct = clamped;
       locked.store.settings.auto_failover_enabled = auto_failover_enabled;
       self.mark_store_dirty();
       locked.notice = Some("已保存低额告警与故障转移规则".to_string());
       (
-        locked.store_path.clone(),
-        locked.store.clone(),
+        self.bump_store_disk_revision(),
         Self::snapshot_from_locked(&locked),
       )
     };
-    Self::persist_store_off_lock(path, store_clone).await?;
+    self.persist_store_serialized(save_rev).await?;
     self.emit_snapshot(app, &snap);
     Ok(snap)
   }
@@ -404,7 +473,7 @@ impl SessionManager {
       },
     };
 
-    let (path, store_clone, snap) = {
+    let (save_rev, snap) = {
       let mut locked = self.inner.lock().await;
       let account_exists = task.account_uuid == "builtin_monitor"
         || if task.provider_id.is_external() {
@@ -470,12 +539,11 @@ impl SessionManager {
       self.mark_store_dirty();
       locked.notice = Some("已保存定时任务".to_string());
       (
-        locked.store_path.clone(),
-        locked.store.clone(),
+        self.bump_store_disk_revision(),
         Self::snapshot_from_locked(&locked),
       )
     };
-    Self::persist_store_off_lock(path, store_clone).await?;
+    self.persist_store_serialized(save_rev).await?;
     self.emit_snapshot(app, &snap);
     Ok(snap)
   }
@@ -489,7 +557,7 @@ impl SessionManager {
     if clean_id.is_empty() {
       return Err("无效的定时任务 ID".to_string());
     }
-    let (path, store_clone, snap) = {
+    let (save_rev, snap) = {
       let mut locked = self.inner.lock().await;
       let before = locked.store.scheduled_tasks.len();
       locked.store.scheduled_tasks.retain(|t| t.id != clean_id);
@@ -499,12 +567,11 @@ impl SessionManager {
       self.mark_store_dirty();
       locked.notice = Some("已删除定时任务".to_string());
       (
-        locked.store_path.clone(),
-        locked.store.clone(),
+        self.bump_store_disk_revision(),
         Self::snapshot_from_locked(&locked),
       )
     };
-    Self::persist_store_off_lock(path, store_clone).await?;
+    self.persist_store_serialized(save_rev).await?;
     self.emit_snapshot(app, &snap);
     Ok(snap)
   }
@@ -702,6 +769,9 @@ impl SessionManager {
     task_id: &str,
   ) -> Result<ManagerSnapshot, String> {
     let clean_id = task_id.trim().to_string();
+    let Some(_task_run_guard) = ScheduledTaskRunGuard::try_acquire(&clean_id) else {
+      return Err("该定时任务正在执行中，请勿重复触发".to_string());
+    };
     let (task, allow_failover, low_threshold) = {
       let locked = self.inner.lock().await;
       let t = locked
@@ -918,7 +988,7 @@ impl SessionManager {
       let proxy_opt = {
         let locked = self.inner.lock().await;
         let active_k = locked.active_slot.as_ref().map(|s| s.account_key.clone());
-        Self::resolve_builtin_browser_proxy_locked(&locked.store, active_k.as_ref()).ok().flatten()
+        Self::resolve_builtin_browser_proxy_locked(&locked.store, active_k.as_ref())?
       };
       #[cfg(not(desktop))]
       let proxy_opt: Option<Url> = None;
@@ -1180,14 +1250,16 @@ impl SessionManager {
       return;
     }
     let now = now_ms();
-    let (local_day_key, local_hour, local_min) = current_local_clock(now);
     let due_ids: Vec<String> = {
       let locked = self.inner.lock().await;
       locked
         .store
         .scheduled_tasks
         .iter()
-        .filter(|t| is_scheduled_task_due(t, now, local_hour, local_min, local_day_key))
+        .filter(|t| {
+          !ScheduledTaskRunGuard::is_running(&t.id)
+            && is_scheduled_task_due_with_clock(t, now, current_local_clock)
+        })
         .map(|t| t.id.clone())
         .collect()
     };
@@ -1370,6 +1442,8 @@ mod scheduler_tests {
       cue_agents: Vec::new(),
       active_cue_agent_uid: None,
       lightweight_chat: false,
+      keep_ready: false,
+      keep_ready_updated_at_ms: None,
     };
     let now = 2_000_000_000_000u64;
     let samples = vec![
@@ -1413,5 +1487,40 @@ mod scheduler_tests {
     assert!(day_key >= 20231114);
     assert!(hour <= 23);
     assert!(minute <= 59);
+  }
+
+  #[test]
+  fn daily_task_does_not_repeat_on_dst_fallback_day() {
+    let mut t = make_task(ScheduledTaskSchedule::Daily { hour: 0, minute: 0 });
+    // Simulated New York DST fallback:
+    // t0 = 00:00 EDT (day 20261101)
+    // t1 = 02:00 EST (still day 20261101, 3 real hours = 10_800_000 ms later!)
+    // t2 = 00:00 EST next day (20261102)
+    let t0 = 1_793_505_600_000u64;
+    let t1 = t0 + 3 * 3_600_000;
+    let t2 = t0 + 25 * 3_600_000;
+    let ny_dst_clock = move |ts_ms: u64| -> (i64, u8, u8) {
+      if ts_ms == t0 {
+        (20261101, 0, 0)
+      } else if ts_ms == t1 {
+        (20261101, 2, 0)
+      } else {
+        (20261102, 0, 0)
+      }
+    };
+    assert!(is_scheduled_task_due_with_clock(&t, t0, ny_dst_clock));
+    t.last_run_at_ms = Some(t0);
+    assert!(!is_scheduled_task_due_with_clock(&t, t1, ny_dst_clock));
+    assert!(is_scheduled_task_due_with_clock(&t, t2, ny_dst_clock));
+  }
+
+  #[test]
+  fn scheduled_task_run_guard_prevents_concurrent_same_task_execution() {
+    let g1 = ScheduledTaskRunGuard::try_acquire("task-lock-test").expect("first acquire");
+    assert!(ScheduledTaskRunGuard::is_running("task-lock-test"));
+    assert!(ScheduledTaskRunGuard::try_acquire("task-lock-test").is_none());
+    drop(g1);
+    assert!(!ScheduledTaskRunGuard::is_running("task-lock-test"));
+    assert!(ScheduledTaskRunGuard::try_acquire("task-lock-test").is_some());
   }
 }

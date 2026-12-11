@@ -1835,6 +1835,14 @@
   white-space: nowrap;
 }
 
+.wx-clash-group-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 240px;
+  overflow-y: auto;
+}
+
 .wx-clash-group-row {
   display: flex;
   flex-direction: column;

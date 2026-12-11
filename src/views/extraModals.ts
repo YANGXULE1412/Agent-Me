@@ -144,6 +144,16 @@ export function renderAddRenameModalHtml(
             }).join("")}
           </div>
           <input id="modal-timezone-input" class="modal-input" maxlength="64" placeholder="${tHtml("留空跟随系统，如 Asia/Tokyo")}" value="${escapeHtml(modal.timezoneDraft)}" autocomplete="off" spellcheck="false" ${saving ? "disabled" : ""} />
+          ${
+            !creating && !isMobilePlatform(platform)
+              ? `
+                <label class="modal-check-row" for="modal-keep-ready-toggle">
+                  <input id="modal-keep-ready-toggle" class="setting-checkbox" type="checkbox" ${modal.keepReady ? "checked" : ""} ${saving ? "disabled" : ""} />
+                  <span>${tHtml("保持就绪（后台常驻登录态与页面，快速切换免重载）")}</span>
+                </label>
+              `
+              : ""
+          }
           ${cookieInfo ? `<div class="cookie-detail-box ${cookieInfo.tone}" title="${escapeHtml(cookieInfo.tooltip)}"><span class="cookie-expiry-dot"></span><span>${escapeHtml(cookieInfo.detailText)}</span></div>` : ""}
           <details class="modal-collapsible" ${cookieHasContent ? "open" : ""}>
             <summary class="modal-collapsible-summary">${tHtml("导入 Cookie（可选）")}</summary>

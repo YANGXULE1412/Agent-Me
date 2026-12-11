@@ -335,6 +335,112 @@ pub async fn test_connection(
   })
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SelfHostedSnapshotPull {
+  NotFound { revision: u64 },
+  Found { payload: String, revision: u64 },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SelfHostedSnapshotPushResult {
+  pub clean_base: String,
+  pub revision: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SelfHostedPushError {
+  Conflict {
+    current_revision: Option<u64>,
+    message: String,
+  },
+  Other(String),
+}
+
+impl SelfHostedPushError {
+  pub fn message(&self) -> &str {
+    match self {
+      Self::Conflict { message, .. } | Self::Other(message) => message,
+    }
+  }
+}
+
+pub fn parse_self_hosted_snapshot_pull_body(body: &str) -> Result<SelfHostedSnapshotPull, String> {
+  #[derive(Deserialize)]
+  #[serde(rename_all = "camelCase")]
+  struct SnapResp {
+    #[serde(default)]
+    exists: bool,
+    #[serde(default)]
+    revision: u64,
+    #[serde(default)]
+    payload: String,
+  }
+  let parsed: SnapResp =
+    serde_json::from_str(body).map_err(|_| "解析自建服务快照失败".to_string())?;
+  let trimmed = parsed.payload.trim().to_string();
+  if !parsed.exists || trimmed.is_empty() {
+    return Ok(SelfHostedSnapshotPull::NotFound {
+      revision: parsed.revision,
+    });
+  }
+  if trimmed.len() > MAX_SYNC_BODY_BYTES {
+    return Err("自建同步快照体积超出限制".to_string());
+  }
+  Ok(SelfHostedSnapshotPull::Found {
+    payload: trimmed,
+    revision: parsed.revision,
+  })
+}
+
+pub async fn push_snapshot_checked(
+  app: &AppHandle,
+  base_url: &str,
+  token: &str,
+  encrypted_json: &str,
+  expected_revision: Option<u64>,
+) -> Result<SelfHostedSnapshotPushResult, SelfHostedPushError> {
+  let clean_base = normalize_self_hosted_url(base_url).map_err(SelfHostedPushError::Other)?;
+  let headers = bearer_headers(token, true).map_err(SelfHostedPushError::Other)?;
+  let url = format!("{clean_base}/v1/snapshot");
+  let mut req_body = json!({ "payload": encrypted_json });
+  if let Some(rev) = expected_revision {
+    req_body["expectedRevision"] = json!(rev);
+  }
+  let (status, body) =
+    cloud_http_request(app, "PUT", &url, headers, Some(req_body.to_string()), false)
+      .await
+      .map_err(SelfHostedPushError::Other)?;
+  if status == 401 || status == 403 {
+    return Err(SelfHostedPushError::Other(
+      "自建同步登录已失效，请重新登录".to_string(),
+    ));
+  }
+  if status == 409 {
+    let current_revision = serde_json::from_str::<Value>(&body)
+      .ok()
+      .and_then(|v| v.get("currentRevision").and_then(|r| r.as_u64()));
+    return Err(SelfHostedPushError::Conflict {
+      current_revision,
+      message: "云端快照已被其他设备更新，需要拉取合并后重试".to_string(),
+    });
+  }
+  if !(200..300).contains(&status) {
+    return Err(SelfHostedPushError::Other(parse_error_message(
+      &body,
+      format!("上传快照到自建服务失败（HTTP {status}）"),
+    )));
+  }
+  let revision = serde_json::from_str::<Value>(&body)
+    .ok()
+    .and_then(|v| v.get("revision").and_then(|r| r.as_u64()))
+    .unwrap_or_else(|| expected_revision.map_or(1, |r| r.saturating_add(1)));
+  Ok(SelfHostedSnapshotPushResult {
+    clean_base,
+    revision,
+  })
+}
+
+#[allow(dead_code)]
 pub async fn push_snapshot(
   app: &AppHandle,
   base_url: &str,
@@ -342,32 +448,17 @@ pub async fn push_snapshot(
   encrypted_json: &str,
   expected_revision: Option<u64>,
 ) -> Result<String, String> {
-  let clean_base = normalize_self_hosted_url(base_url)?;
-  let headers = bearer_headers(token, true)?;
-  let url = format!("{clean_base}/v1/snapshot");
-  let mut req_body = json!({ "payload": encrypted_json });
-  if let Some(rev) = expected_revision {
-    req_body["expectedRevision"] = json!(rev);
-  }
-  let (status, body) =
-    cloud_http_request(app, "PUT", &url, headers, Some(req_body.to_string()), false).await?;
-  if status == 401 || status == 403 {
-    return Err("自建同步登录已失效，请重新登录".to_string());
-  }
-  if status == 409 {
-    return Err("云端快照已被其他设备更新，请先拉取一次再上传".to_string());
-  }
-  if !(200..300).contains(&status) {
-    return Err(parse_error_message(&body, format!("上传快照到自建服务失败（HTTP {status}）")));
-  }
-  Ok(clean_base)
+  push_snapshot_checked(app, base_url, token, encrypted_json, expected_revision)
+    .await
+    .map(|r| r.clean_base)
+    .map_err(|e| e.message().to_string())
 }
 
-pub async fn pull_snapshot(
+pub async fn pull_snapshot_with_revision(
   app: &AppHandle,
   base_url: &str,
   token: &str,
-) -> Result<String, String> {
+) -> Result<SelfHostedSnapshotPull, String> {
   let clean_base = normalize_self_hosted_url(base_url)?;
   let headers = bearer_headers(token, false)?;
   let url = format!("{clean_base}/v1/snapshot");
@@ -378,24 +469,19 @@ pub async fn pull_snapshot(
   if !(200..300).contains(&status) {
     return Err(parse_error_message(&body, format!("从自建服务拉取快照失败（HTTP {status}）")));
   }
-  #[derive(Deserialize)]
-  #[serde(rename_all = "camelCase")]
-  struct SnapResp {
-    #[serde(default)]
-    exists: bool,
-    #[serde(default)]
-    payload: String,
+  parse_self_hosted_snapshot_pull_body(&body)
+}
+
+#[allow(dead_code)]
+pub async fn pull_snapshot(
+  app: &AppHandle,
+  base_url: &str,
+  token: &str,
+) -> Result<String, String> {
+  match pull_snapshot_with_revision(app, base_url, token).await? {
+    SelfHostedSnapshotPull::Found { payload, .. } => Ok(payload),
+    SelfHostedSnapshotPull::NotFound { .. } => Err("自建同步服务尚无云端快照".to_string()),
   }
-  let parsed: SnapResp =
-    serde_json::from_str(&body).map_err(|_| "解析自建服务快照失败".to_string())?;
-  let trimmed = parsed.payload.trim().to_string();
-  if !parsed.exists || trimmed.is_empty() {
-    return Err("自建同步服务尚无云端快照".to_string());
-  }
-  if trimmed.len() > MAX_SYNC_BODY_BYTES {
-    return Err("自建同步快照体积超出限制".to_string());
-  }
-  Ok(trimmed)
 }
 
 pub async fn push_single_event(
@@ -781,7 +867,7 @@ impl SelfHostedRealtimeRuntime {
                           if let Some(ev_val) = val.get("events") {
                             if let Ok(envelopes) = serde_json::from_value::<Vec<SelfHostedEventEnvelope>>(ev_val.clone()) {
                               if !envelopes.is_empty() {
-                                let _ = mgr.apply_self_hosted_sync_events(&app, envelopes).await;
+                                let _ = mgr.apply_self_hosted_sync_events_ws(&app, envelopes).await;
                               }
                             }
                           }

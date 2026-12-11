@@ -732,30 +732,7 @@ async fn install_macos_update(
     });
   }
 
-  let swap_script = r#"pid="$1"
-src_app="$2"
-dst_app="$3"
-extract_dir="$4"
-i=0
-while kill -0 "$pid" 2>/dev/null && [ "$i" -lt 100 ]; do
-  sleep 0.1
-  i=$((i + 1))
-done
-backup="${dst_app}.maam-backup.$$"
-rm -rf "$backup" 2>/dev/null || true
-if [ -e "$dst_app" ]; then
-  mv "$dst_app" "$backup" || exit 1
-fi
-if mv "$src_app" "$dst_app"; then
-  rm -rf "$backup" "$extract_dir" 2>/dev/null || true
-  /usr/bin/xattr -dr com.apple.quarantine "$dst_app" 2>/dev/null || true
-  /usr/bin/open -n "$dst_app"
-else
-  if [ -e "$backup" ] && [ ! -e "$dst_app" ]; then
-    mv "$backup" "$dst_app" 2>/dev/null || true
-  fi
-  exit 1
-fi"#;
+  let swap_script = build_macos_swap_script();
 
   std::process::Command::new("/bin/sh")
     .arg("-c")
@@ -942,13 +919,92 @@ pub async fn open_external_url(app: &AppHandle, raw_url: &str) -> Result<(), Str
   #[cfg(desktop)]
   {
     let _ = app;
-    crate::platform::open_external_browser(parsed.as_str())
+    let clean_url = parsed.as_str().to_string();
+    tokio::task::spawn_blocking(move || crate::platform::open_external_browser(&clean_url))
+      .await
+      .map_err(|e| format!("拉起系统浏览器任务异常: {e}"))?
   }
 
   #[cfg(mobile)]
   {
     crate::platform::mobile::open_external_url(app, parsed.as_str()).await
   }
+}
+
+#[cfg(target_os = "macos")]
+fn build_macos_swap_script() -> &'static str {
+  r#"pid="$1"
+src_app="$2"
+dst_app="$3"
+extract_dir="$4"
+open_cmd="${MAAM_OPEN_CMD:-/usr/bin/open}"
+proc_check_cmd="${MAAM_PROCESS_CHECK_CMD:-}"
+poll_attempts="${MAAM_LAUNCH_POLL_ATTEMPTS:-12}"
+i=0
+while kill -0 "$pid" 2>/dev/null && [ "$i" -lt 100 ]; do
+  sleep 0.1
+  i=$((i + 1))
+done
+backup="${dst_app}.maam-backup.$$"
+rm -rf "$backup" 2>/dev/null || true
+if [ -e "$dst_app" ]; then
+  mv "$dst_app" "$backup" || exit 1
+fi
+rollback_old() {
+  broken="${dst_app}.maam-failed.$$"
+  rm -rf "$broken" 2>/dev/null || true
+  if [ -e "$dst_app" ]; then
+    mv "$dst_app" "$broken" 2>/dev/null || rm -rf "$dst_app" 2>/dev/null || true
+  fi
+  if [ -e "$backup" ]; then
+    mv "$backup" "$dst_app" 2>/dev/null || true
+  fi
+  rm -rf "$broken" 2>/dev/null || true
+  if [ -e "$dst_app" ]; then
+    "$open_cmd" -n "$dst_app" 2>/dev/null || true
+  fi
+}
+if mv "$src_app" "$dst_app"; then
+  if [ -z "$MAAM_OPEN_CMD" ]; then
+    /usr/bin/xattr -dr com.apple.quarantine "$dst_app" 2>/dev/null || true
+  fi
+  if ! "$open_cmd" -n "$dst_app"; then
+    rollback_old
+    exit 1
+  fi
+  verified=0
+  j=0
+  while [ "$j" -lt "$poll_attempts" ]; do
+    if [ -n "$proc_check_cmd" ]; then
+      if sh -c "$proc_check_cmd" >/dev/null 2>&1; then
+        sleep 0.2
+        if sh -c "$proc_check_cmd" >/dev/null 2>&1; then
+          verified=1
+          break
+        fi
+      fi
+    elif /usr/bin/pgrep -f "$dst_app/Contents/MacOS/" >/dev/null 2>&1; then
+      sleep 1
+      if /usr/bin/pgrep -f "$dst_app/Contents/MacOS/" >/dev/null 2>&1; then
+        verified=1
+        break
+      fi
+    fi
+    sleep 0.5
+    j=$((j + 1))
+  done
+  if [ "$verified" -eq 1 ]; then
+    rm -rf "$backup" "$extract_dir" 2>/dev/null || true
+    exit 0
+  fi
+  rollback_old
+  exit 1
+else
+  if [ -e "$backup" ] && [ ! -e "$dst_app" ]; then
+    mv "$backup" "$dst_app" 2>/dev/null || true
+  fi
+  exit 1
+fi"#
 }
 
 #[cfg(test)]
@@ -978,5 +1034,74 @@ mod tests {
     .is_ok());
     assert!(validate_download_url("http://github.com/evil.zip").is_err());
     assert!(validate_download_url("https://evil.example.com/app.zip").is_err());
+  }
+
+  #[cfg(target_os = "macos")]
+  #[test]
+  fn macos_swap_script_keeps_backup_until_launch_verified_and_rolls_back_on_failure() {
+    let dir = std::env::temp_dir().join(format!("maam-updater-test-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let dst = dir.join("AgentMe.app");
+    let src_fail = dir.join("NewFail.app");
+    let extract_fail = dir.join("extract_fail");
+    std::fs::create_dir_all(dst.join("Contents/MacOS")).unwrap();
+    std::fs::write(dst.join("Contents/MacOS/ver"), "old").unwrap();
+    std::fs::create_dir_all(src_fail.join("Contents/MacOS")).unwrap();
+    std::fs::write(src_fail.join("Contents/MacOS/ver"), "new-broken").unwrap();
+    std::fs::create_dir_all(&extract_fail).unwrap();
+
+    // Case 1: launch/process verification fails -> rolls back to old app and exits non-zero
+    let status_fail = std::process::Command::new("/bin/sh")
+      .arg("-c")
+      .arg(build_macos_swap_script())
+      .arg("_")
+      .arg("999999")
+      .arg(&src_fail)
+      .arg(&dst)
+      .arg(&extract_fail)
+      .env("MAAM_OPEN_CMD", "true")
+      .env("MAAM_PROCESS_CHECK_CMD", "false")
+      .env("MAAM_LAUNCH_POLL_ATTEMPTS", "2")
+      .status()
+      .unwrap();
+    assert!(!status_fail.success());
+    assert_eq!(std::fs::read_to_string(dst.join("Contents/MacOS/ver")).unwrap(), "old");
+    let leftover_backups = std::fs::read_dir(&dir)
+      .unwrap()
+      .flatten()
+      .filter(|e| e.file_name().to_string_lossy().contains("maam-backup"))
+      .count();
+    assert_eq!(leftover_backups, 0);
+
+    // Case 2: launch/process verification succeeds -> keeps new app and cleans backup & extract_dir
+    let src_ok = dir.join("NewOk.app");
+    let extract_ok = dir.join("extract_ok");
+    std::fs::create_dir_all(src_ok.join("Contents/MacOS")).unwrap();
+    std::fs::write(src_ok.join("Contents/MacOS/ver"), "new-ok").unwrap();
+    std::fs::create_dir_all(&extract_ok).unwrap();
+
+    let status_ok = std::process::Command::new("/bin/sh")
+      .arg("-c")
+      .arg(build_macos_swap_script())
+      .arg("_")
+      .arg("999999")
+      .arg(&src_ok)
+      .arg(&dst)
+      .arg(&extract_ok)
+      .env("MAAM_OPEN_CMD", "true")
+      .env("MAAM_PROCESS_CHECK_CMD", "true")
+      .env("MAAM_LAUNCH_POLL_ATTEMPTS", "2")
+      .status()
+      .unwrap();
+    assert!(status_ok.success());
+    assert_eq!(std::fs::read_to_string(dst.join("Contents/MacOS/ver")).unwrap(), "new-ok");
+    assert!(!extract_ok.exists());
+    let leftover_ok = std::fs::read_dir(&dir)
+      .unwrap()
+      .flatten()
+      .filter(|e| e.file_name().to_string_lossy().contains("maam-backup"))
+      .count();
+    assert_eq!(leftover_ok, 0);
+    let _ = std::fs::remove_dir_all(&dir);
   }
 }

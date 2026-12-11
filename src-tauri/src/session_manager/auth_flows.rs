@@ -168,7 +168,7 @@ impl SessionManager {
       {
         target.cookie_expires_at_ms = Some(now_ms() + 90 * 86_400 * 1000);
         target.cookie_session_only = false;
-        let _ = save_store_atomic(&locked.store_path, &locked.store);
+        self.schedule_debounced_store_save();
       }
       if locked.cue_browser_waiting_uuid.as_deref() == Some(key.uuid.as_str()) {
         locked.cue_browser_waiting_uuid = None;
@@ -402,12 +402,27 @@ impl SessionManager {
     if let Some(code) = payload.code.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
       let proxy_url = {
         let locked = self.inner.lock().await;
-        locked
+        match locked
           .store
           .accounts
           .iter()
           .find(|a| a.provider_id.is_hark() && a.uuid == uuid)
-          .and_then(|acc| Self::resolve_account_effective_proxy(&locked.store, acc).ok().flatten())
+        {
+          Some(acc) => match Self::resolve_account_effective_proxy(&locked.store, acc) {
+            Ok(p) => p,
+            Err(err) => {
+              drop(locked);
+              let snap = {
+                let mut locked2 = self.inner.lock().await;
+                locked2.notice = Some(format!("账号代理未就绪，已阻止授权请求：{err}"));
+                Self::snapshot_from_locked(&locked2)
+              };
+              self.emit_snapshot(app, &snap);
+              return;
+            }
+          },
+          None => None,
+        }
       };
       let region = payload.region.as_deref().or(stored_region.as_deref());
       match crate::protocol_hark::redeem_hark_desktop_code(
@@ -549,13 +564,25 @@ impl SessionManager {
       .unwrap_or_else(|| "google".to_string());
 
     let proxy_url = {
-      let locked = self.inner.lock().await;
-      locked
+      let mut locked = self.inner.lock().await;
+      match locked
         .store
         .accounts
         .iter()
         .find(|a| a.provider_id.is_hark() && a.uuid == uuid)
-        .and_then(|acc| Self::resolve_account_effective_proxy(&locked.store, acc).ok().flatten())
+      {
+        Some(acc) => match Self::resolve_account_effective_proxy(&locked.store, acc) {
+          Ok(p) => p,
+          Err(err) => {
+            locked.notice = Some(format!("账号代理未就绪，已阻止发起登录：{err}"));
+            let snap = Self::snapshot_from_locked(&locked);
+            drop(locked);
+            self.emit_snapshot(app, &snap);
+            return;
+          }
+        },
+        None => None,
+      }
     };
 
     let mgr_cb = Arc::clone(self);
@@ -1247,9 +1274,7 @@ impl SessionManager {
       if !dirty {
         return;
       }
-      if save_store_atomic(&locked.store_path, &locked.store).is_err() {
-        return;
-      }
+      self.schedule_debounced_store_save();
       self.mark_store_dirty();
       (Some(Self::snapshot_from_locked(&locked)), notify_msg)
     };
@@ -1296,7 +1321,9 @@ impl SessionManager {
       if Self::is_active_cue_role_custom(acc) {
         return;
       }
-      let proxy = Self::resolve_account_effective_proxy(&locked.store, acc).ok().flatten();
+      let Ok(proxy) = Self::resolve_account_effective_proxy(&locked.store, acc) else {
+        return;
+      };
       let thread = locked
         .store
         .cue_direct_chats
@@ -1381,7 +1408,14 @@ impl SessionManager {
           if Self::is_active_cue_role_custom(acc) {
             break;
           }
-          let proxy = Self::resolve_account_effective_proxy(&locked.store, acc).ok().flatten();
+          let proxy = match Self::resolve_account_effective_proxy(&locked.store, acc) {
+            Ok(p) => p,
+            Err(_) => {
+              drop(locked);
+              tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+              continue;
+            }
+          };
           let tz = acc.timezone.clone().or_else(|| {
             acc.proxy_pool_id.as_deref().and_then(|pid| {
               locked
@@ -1655,7 +1689,7 @@ impl SessionManager {
       } else {
         acc.cue_agents = next;
         acc.active_cue_agent_uid = next_active;
-        let _ = save_store_atomic(&locked.store_path, &locked.store);
+        self.schedule_debounced_store_save();
         self.mark_store_dirty();
         Some(Self::snapshot_from_locked(&locked))
       }
@@ -1728,7 +1762,7 @@ impl SessionManager {
     }
     self.stop_cue_realtime_listener(&uuid);
 
-    let (is_custom_target, snap) = {
+    let (save_rev, is_custom_target, snap) = {
       let mut locked = self.inner.lock().await;
       let acc_idx = locked
         .store
@@ -1791,11 +1825,13 @@ impl SessionManager {
         chat.thread_url = Some(format!("https://cue.im/chat/{}", target_agent.session_uid));
       }
 
-      save_store_atomic(&locked.store_path, &locked.store)?;
+      let save_rev = self.bump_store_disk_revision();
       self.mark_store_dirty();
       locked.notice = Some(format!("已切换 Cue 角色：{}", target_agent.name));
-      (target_agent.is_custom, Self::snapshot_from_locked(&locked))
+      (save_rev, target_agent.is_custom, Self::snapshot_from_locked(&locked))
     };
+    let _ = snap;
+    self.persist_store_serialized(save_rev).await?;
 
     if !is_custom_target {
       self.ensure_cue_realtime_listener(app, uuid.clone());
@@ -1891,10 +1927,12 @@ impl SessionManager {
           role_prompt,
         });
       }
-      save_store_atomic(&locked.store_path, &locked.store)?;
+      let save_rev = self.bump_store_disk_revision();
       self.mark_store_dirty();
-      Self::snapshot_from_locked(&locked)
+      (save_rev, Self::snapshot_from_locked(&locked))
     };
+    let (save_rev, snap) = snap;
+    self.persist_store_serialized(save_rev).await?;
     let _ = snap;
     self.select_cue_agent(app, &uuid, &resolved_agent_uid).await
   }
@@ -1908,7 +1946,7 @@ impl SessionManager {
     let uuid = normalize_uuid(raw_uuid).ok_or_else(|| "无效的账号 UUID".to_string())?;
     let role_id = raw_role_id.trim();
     let deleted_topic_id = format!("cue-agent-{role_id}");
-    let (next_active_to_select, snap) = {
+    let (save_rev, next_active_to_select, snap) = {
       let mut locked = self.inner.lock().await;
       let acc = locked
         .store
@@ -1948,10 +1986,11 @@ impl SessionManager {
           group.commander = group.members.first().cloned();
         }
       }
-      save_store_atomic(&locked.store_path, &locked.store)?;
+      let save_rev = self.bump_store_disk_revision();
       self.mark_store_dirty();
-      (next_active, Self::snapshot_from_locked(&locked))
+      (save_rev, next_active, Self::snapshot_from_locked(&locked))
     };
+    self.persist_store_serialized(save_rev).await?;
     if let Some(next_uid) = next_active_to_select {
       return self.select_cue_agent(app, &uuid, &next_uid).await;
     }
@@ -2466,9 +2505,7 @@ impl SessionManager {
       else {
         return Err("未找到对应的 ChatGPT Dot 账号".to_string());
       };
-      let proxy_url = Self::resolve_account_effective_proxy(&locked.store, acc)
-        .ok()
-        .flatten();
+      let proxy_url = Self::resolve_account_effective_proxy(&locked.store, acc)?;
       let bound_thread_url = locked
         .store
         .cue_direct_chats
@@ -2512,7 +2549,7 @@ impl SessionManager {
         target.lightweight_chat = true;
         target.auth_updated_at_ms = now_ms();
       }
-      let _ = save_store_atomic(&locked.store_path, &locked.store);
+      self.schedule_debounced_store_save();
     }
     self.mark_store_dirty();
     self.schedule_auth_cloud_push(app);

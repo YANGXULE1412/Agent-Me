@@ -39,33 +39,19 @@ pub fn open_external_browser(url: &str) -> Result<(), String> {
   }
   #[cfg(target_os = "macos")]
   {
-    let out = std::process::Command::new("/usr/bin/open")
-      .arg("-u")
+    match std::process::Command::new("/usr/bin/open")
       .arg(clean)
-      .output();
-    match out {
-      Ok(o) if o.status.success() => return Ok(()),
-      Ok(o) => {
-        let out2 = std::process::Command::new("/usr/bin/open")
-          .arg(clean)
-          .output();
-        if matches!(out2, Ok(ref o2) if o2.status.success()) {
-          return Ok(());
-        }
-        let escaped = clean.replace('\\', "\\\\").replace('"', "\\\"");
-        let out3 = std::process::Command::new("/usr/bin/osascript")
-          .arg("-e")
-          .arg(format!("open location \"{escaped}\""))
-          .output();
-        if matches!(out3, Ok(ref o3) if o3.status.success()) {
-          return Ok(());
-        }
-        let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
-        return Err(if err.is_empty() {
-          format!("打开系统浏览器失败 (exit {})", o.status)
+      .output()
+    {
+      Ok(out) if out.status.success() => return Ok(()),
+      Ok(out) => {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        let detail = if stderr.is_empty() {
+          format!("退出码 {:?}", out.status.code())
         } else {
-          format!("打开系统浏览器失败: {err}")
-        });
+          stderr
+        };
+        return Err(format!("打开系统浏览器失败: {detail}"));
       }
       Err(_) => {}
     }

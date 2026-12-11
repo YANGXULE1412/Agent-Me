@@ -910,7 +910,7 @@ fn attach_builtin_browser_tab_sync(
     .filter(|s| !s.is_empty())
     .and_then(|u| normalize_browser_url(u).ok())
     .unwrap_or_else(|| DEFAULT_BUILTIN_BROWSER_URL.to_string());
-  let parsed_url: url::Url = start_url_str
+  let _parsed_url: url::Url = start_url_str
     .parse()
     .map_err(|_| "内置浏览器初始地址无效".to_string())?;
 
@@ -920,10 +920,17 @@ fn attach_builtin_browser_tab_sync(
   let tab_id_nav = tab_id.to_string();
   let tab_id_load = tab_id.to_string();
 
+  #[cfg(target_os = "macos")]
+  let initial_nav_url: url::Url = "about:blank"
+    .parse()
+    .map_err(|_| "about:blank 无效".to_string())?;
+  #[cfg(not(target_os = "macos"))]
+  let initial_nav_url: url::Url = parsed_url.clone();
+
   #[allow(unused_mut)]
   let mut builder = tauri::webview::WebviewBuilder::new(
     tab_label,
-    tauri::WebviewUrl::External(parsed_url),
+    tauri::WebviewUrl::External(initial_nav_url),
   )
   .disable_drag_drop_handler()
   .zoom_hotkeys_enabled(true)
@@ -1088,9 +1095,20 @@ pub async fn create_builtin_browser_tab_webview(
 
   #[cfg(target_os = "macos")]
   {
+    let start_url_str = initial_url
+      .map(str::trim)
+      .filter(|s| !s.is_empty())
+      .and_then(|u| normalize_browser_url(u).ok())
+      .unwrap_or_else(|| DEFAULT_BUILTIN_BROWSER_URL.to_string());
+    let target_url: url::Url = start_url_str
+      .parse()
+      .map_err(|_| "内置浏览器初始地址无效".to_string())?;
     if let Err(err) = crate::platform::configure_desktop_proxy(&wv, proxy_url.cloned()).await {
-      let _ = err;
+      let _ = wv.close();
+      return Err(format!("内置浏览器配置代理失败，已阻止直连: {err}"));
     }
+    wv.navigate(target_url)
+      .map_err(|e| format!("内置浏览器导航失败: {e}"))?;
   }
   #[cfg(not(target_os = "macos"))]
   let _ = proxy_url;

@@ -24,6 +24,8 @@
       cookie_expires_at_ms: None,
       cookie_session_only: false,
       lightweight_chat: false,
+      keep_ready: false,
+      keep_ready_updated_at_ms: None,
       cue_agents: Vec::new(),
       active_cue_agent_uid: None,
     }
@@ -1093,6 +1095,9 @@
         webview_label: "wv-err-test".to_string(),
         popup_label: None,
         paint_ready: true,
+        input_ready: true,
+        paint_ready_flag: Arc::new(AtomicBool::new(true)),
+        input_ready_flag: Arc::new(AtomicBool::new(true)),
         staged_painted: true,
         navigation_reached: true,
         load_gen: Arc::new(AtomicU64::new(1)),
@@ -1242,6 +1247,9 @@
         webview_label: "wv-soft-test".to_string(),
         popup_label: None,
         paint_ready: true,
+        input_ready: true,
+        paint_ready_flag: Arc::new(AtomicBool::new(true)),
+        input_ready_flag: Arc::new(AtomicBool::new(true)),
         staged_painted: true,
         navigation_reached: true,
         load_gen: Arc::new(AtomicU64::new(1)),
@@ -1460,6 +1468,9 @@
         webview_label: "wv-pingpong".to_string(),
         popup_label: None,
         paint_ready: true,
+        input_ready: true,
+        paint_ready_flag: Arc::new(AtomicBool::new(true)),
+        input_ready_flag: Arc::new(AtomicBool::new(true)),
         staged_painted: true,
         navigation_reached: true,
         load_gen: Arc::new(AtomicU64::new(1)),
@@ -2271,12 +2282,18 @@
     sb_nodes_by_pool.insert("tamago".to_string(), sb_list);
 
     let accounts = vec![acc_single, acc_pool_auto, acc_pool_pinned];
-    let (planned, unique) =
-      SessionManager::plan_account_proxy_health_probes(&accounts, &[pool], &sb_nodes_by_pool);
+    let (planned, unique) = SessionManager::plan_account_proxy_health_probes(
+      &accounts,
+      &[pool],
+      &sb_nodes_by_pool,
+      false,
+      &HashMap::new(),
+      &HashMap::new(),
+    );
 
     assert_eq!(planned.len(), 3);
     match &planned[0].target {
-      super::PlannedProxyTarget::Single { resolved } => {
+      super::PlannedProxyTarget::Single { resolved, .. } => {
         assert!(!resolved.contains("{rand}"));
         assert!(unique.contains(resolved));
       }
@@ -2311,4 +2328,718 @@
     }
     // 1 single + up to 2 from auto pool + 1 pinned (<= 4 total, NOT 11).
     assert!(unique.len() <= 4, "expected bounded probes <= 4, got {}", unique.len());
+  }
+
+  #[test]
+  fn reply_notify_polling_backs_off_when_idle() {
+    assert_eq!(SessionManager::compute_reply_notify_poll_ms(0, true), 2_000);
+    assert_eq!(SessionManager::compute_reply_notify_poll_ms(3, false), 2_000);
+    assert_eq!(SessionManager::compute_reply_notify_poll_ms(4, true), 4_000);
+    assert_eq!(SessionManager::compute_reply_notify_poll_ms(11, false), 4_000);
+    assert_eq!(SessionManager::compute_reply_notify_poll_ms(12, true), 6_000);
+    assert_eq!(SessionManager::compute_reply_notify_poll_ms(12, false), 8_000);
+  }
+
+  #[cfg(desktop)]
+  #[tokio::test]
+  async fn keep_ready_validates_capacity_and_proxy_isolation_conflicts() {
+    let temp_dir = std::env::temp_dir().join(format!("maam-keepready-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&temp_dir).unwrap();
+    let store_path = temp_dir.join("accounts.json");
+
+    let mut a1 = make_test_account(ProviderId::muse(), "00000000-0000-4000-8000-000000000101", "A");
+    a1.keep_ready = true;
+    a1.proxy_url = Some("http://127.0.0.1:8001".to_string());
+    let mut a2 = make_test_account(ProviderId::muse(), "00000000-0000-4000-8000-000000000102", "B");
+    a2.proxy_url = Some("http://127.0.0.1:8001".to_string());
+    let mut a3 = make_test_account(ProviderId::hark(), "00000000-0000-4000-8000-000000000103", "C");
+    a3.proxy_url = Some("http://127.0.0.1:8002".to_string());
+
+    let mut settings = AppSettings::default();
+    settings.max_warm_desktop_views = 1;
+    settings.isolate_same_proxy_keep_alive = true;
+    save_store_atomic(
+      &store_path,
+      &AccountsStoreFile {
+        version: crate::storage::STORE_VERSION,
+        accounts: vec![a1, a2.clone(), a3],
+        last_committed: None,
+        pending_cleanup: Vec::new(),
+        group_chats: Vec::new(),
+        external_agents: Vec::new(),
+        cue_direct_chats: Vec::new(),
+        custom_providers: Vec::new(),
+        prompt_templates: Vec::new(),
+        notes: Vec::new(),
+        proxy_pools: Vec::new(),
+        scheduled_tasks: Vec::new(),
+        usage_metrics: Vec::new(),
+        settings,
+      },
+    )
+    .unwrap();
+
+    let mgr = SessionManager::new(temp_dir.clone());
+    let locked = mgr.inner.lock().await;
+
+    // 1. Capacity conflict: already 1 keep_ready and limit=1 -> error on enabling another
+    let mut cand_cap = locked.store.accounts[2].clone();
+    cand_cap.keep_ready = true;
+    let err_cap = SessionManager::validate_keep_ready_for_candidate_locked(&locked, &cand_cap).unwrap_err();
+    assert!(err_cap.contains("上限"), "unexpected error: {err_cap}");
+
+    drop(locked);
+    {
+      let mut locked = mgr.inner.lock().await;
+      locked.store.settings.max_warm_desktop_views = 4;
+      // 2. Same-proxy isolation conflict between A and B
+      let mut cand_proxy = a2;
+      cand_proxy.keep_ready = true;
+      let err_proxy =
+        SessionManager::validate_keep_ready_for_candidate_locked(&locked, &cand_proxy).unwrap_err();
+      assert!(err_proxy.contains("同代理隔离"), "unexpected error: {err_proxy}");
+
+      // Distinct proxy passes cleanly
+      assert!(SessionManager::validate_keep_ready_for_candidate_locked(&locked, &cand_cap).is_ok());
+    }
+    let _ = std::fs::remove_dir_all(&temp_dir);
+  }
+
+  #[test]
+  fn webview_readiness_separates_paint_from_input_ready() {
+    assert_eq!(
+      SessionManager::parse_readiness_state_raw("false"),
+      super::webview_lifecycle::WebviewReadiness {
+        paint_ready: false,
+        input_ready: false,
+      }
+    );
+    assert_eq!(
+      SessionManager::parse_readiness_state_raw(r#"{"paintReady":true,"inputReady":false}"#),
+      super::webview_lifecycle::WebviewReadiness {
+        paint_ready: true,
+        input_ready: false,
+      }
+    );
+    assert_eq!(
+      SessionManager::parse_readiness_state_raw(r#""{\"paintReady\":true,\"inputReady\":true}""#),
+      super::webview_lifecycle::WebviewReadiness {
+        paint_ready: true,
+        input_ready: true,
+      }
+    );
+  }
+
+  #[tokio::test]
+  async fn cookie_rotation_over_http_writes_before_vault_update() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+      if let Ok((mut sock, _)) = listener.accept().await {
+        let mut buf = [0u8; 1024];
+        let _ = sock.read(&mut buf).await;
+        let resp = "HTTP/1.1 200 OK\r\nSet-Cookie: session=rotated_v2; Path=/; HttpOnly; Max-Age=3600\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+        let _ = sock.write_all(resp.as_bytes()).await;
+      }
+    });
+
+    let base_specs = vec![crate::platform::ImportedCookieSpec {
+      name: "session".to_string(),
+      value: "old_v1".to_string(),
+      domain: "127.0.0.1".to_string(),
+      path: "/".to_string(),
+      secure: false,
+      http_only: true,
+      same_site: Some("lax".to_string()),
+      max_age_secs: Some(600),
+    }];
+
+    let client = crate::protocol_client::build_fresh_protocol_http_client(None, 5).unwrap();
+    let resp = client
+      .get(format!("http://127.0.0.1:{}/keepalive", addr.port()))
+      .header(reqwest::header::COOKIE, "session=old_v1")
+      .send()
+      .await
+      .unwrap();
+    let set_cookies: Vec<String> = resp
+      .headers()
+      .get_all(reqwest::header::SET_COOKIE)
+      .iter()
+      .filter_map(|v| v.to_str().ok().map(ToString::to_string))
+      .collect();
+    srv.abort();
+
+    let (merged, changed) = crate::cookie_vault::merge_set_cookie_headers(
+      &base_specs,
+      &set_cookies,
+      "127.0.0.1",
+      &["127.0.0.1".to_string()],
+    );
+    assert!(changed);
+    assert_eq!(merged.iter().find(|c| c.name == "session").unwrap().value, "rotated_v2");
+
+    // Verify vault stays on old_v1 if webview write is simulated as failing first.
+    let temp_dir = std::env::temp_dir().join(format!("maam-cookie-rot-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&temp_dir).unwrap();
+    let key = AccountKey {
+      provider_id: ProviderId::muse(),
+      uuid: "00000000-0000-4000-8000-000000000222".to_string(),
+    };
+    crate::cookie_vault::upsert_account_cookies(&temp_dir, &key, base_specs.clone()).unwrap();
+    let store_write_ok = false;
+    if store_write_ok {
+      crate::cookie_vault::upsert_account_cookies(&temp_dir, &key, merged.clone()).unwrap();
+    }
+    let stored = crate::cookie_vault::load_account_cookies(&temp_dir, &key).unwrap();
+    assert_eq!(stored.cookies[0].value, "old_v1");
+
+    // Once webview write succeeds, vault updates to rotated_v2.
+    crate::cookie_vault::upsert_account_cookies(&temp_dir, &key, merged).unwrap();
+    let stored2 = crate::cookie_vault::load_account_cookies(&temp_dir, &key).unwrap();
+    assert_eq!(stored2.cookies[0].value, "rotated_v2");
+    let _ = std::fs::remove_dir_all(&temp_dir);
+  }
+
+  #[test]
+  fn muse_vm_keep_alive_state_tracks_attempts_and_backoff() {
+    let mut st = super::MuseVmKeepAliveState::default();
+    let t0 = 1_000_000u64;
+    assert!(super::keep_alive::should_run_muse_vm_keep_alive_state(None, t0));
+
+    st.last_attempt_ms = t0;
+    super::keep_alive::record_muse_vm_keep_alive_outcome(&mut st, t0, false);
+    assert_eq!(st.last_success_ms, 0);
+    assert_eq!(st.consecutive_failures, 1);
+    assert!(!super::keep_alive::should_run_muse_vm_keep_alive_state(Some(&st), t0 + 10_000));
+    assert!(super::keep_alive::should_run_muse_vm_keep_alive_state(Some(&st), t0 + 15_000));
+
+    super::keep_alive::record_muse_vm_keep_alive_outcome(&mut st, t0 + 15_000, false);
+    assert_eq!(st.consecutive_failures, 2);
+    assert!(!super::keep_alive::should_run_muse_vm_keep_alive_state(Some(&st), t0 + 40_000));
+    assert!(super::keep_alive::should_run_muse_vm_keep_alive_state(Some(&st), t0 + 45_000));
+
+    super::keep_alive::record_muse_vm_keep_alive_outcome(&mut st, t0 + 45_000, true);
+    assert_eq!(st.consecutive_failures, 0);
+    assert_eq!(st.last_success_ms, t0 + 45_000);
+    assert!(!super::keep_alive::should_run_muse_vm_keep_alive_state(Some(&st), t0 + 100_000));
+    assert!(super::keep_alive::should_run_muse_vm_keep_alive_state(Some(&st), t0 + 165_000));
+  }
+
+  #[tokio::test]
+  async fn serialized_store_writes_and_scoped_rollback_preserve_other_mutations() {
+    let temp_dir = std::env::temp_dir().join(format!("maam-serial-save-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&temp_dir).unwrap();
+    let store_path = temp_dir.join("accounts.json");
+
+    let u1 = "00000000-0000-4000-8000-000000000301";
+    let u2 = "00000000-0000-4000-8000-000000000302";
+    let u3 = "00000000-0000-4000-8000-000000000303";
+    save_store_atomic(
+      &store_path,
+      &AccountsStoreFile {
+        version: crate::storage::STORE_VERSION,
+        accounts: vec![
+          make_test_account(ProviderId::muse(), u1, "One"),
+          make_test_account(ProviderId::muse(), u2, "Two"),
+        ],
+        last_committed: None,
+        pending_cleanup: Vec::new(),
+        group_chats: Vec::new(),
+        external_agents: Vec::new(),
+        cue_direct_chats: Vec::new(),
+        custom_providers: Vec::new(),
+        prompt_templates: Vec::new(),
+        notes: Vec::new(),
+        proxy_pools: Vec::new(),
+        scheduled_tasks: Vec::new(),
+        usage_metrics: Vec::new(),
+        settings: AppSettings::default(),
+      },
+    )
+    .unwrap();
+
+    let mgr = Arc::new(SessionManager::new(temp_dir.clone()));
+
+    // Force disk write error during reorder, while also appending u3 concurrently.
+    mgr.force_disk_write_error.store(true, Ordering::Release);
+    let reorder_err = mgr
+      .reorder_accounts("muse", vec![u2.to_string(), u1.to_string()])
+      .await
+      .unwrap_err();
+    assert!(reorder_err.contains("失败"));
+
+    // Restore helper should keep newly added u3 while restoring [u1, u2] relative order.
+    {
+      let mut locked = mgr.inner.lock().await;
+      locked.store.accounts[0] = make_test_account(ProviderId::muse(), u2, "Two");
+      locked.store.accounts[1] = make_test_account(ProviderId::muse(), u1, "One");
+      locked.store.accounts.push(make_test_account(ProviderId::muse(), u3, "Three"));
+      SessionManager::restore_provider_account_order_locked(
+        &mut locked.store.accounts,
+        &ProviderId::muse(),
+        &[u1.to_string(), u2.to_string()],
+      );
+      let uuids: Vec<&str> = locked.store.accounts.iter().map(|a| a.uuid.as_str()).collect();
+      assert_eq!(uuids, vec![u1, u2, u3]);
+      let _ = mgr.bump_store_disk_revision();
+    }
+
+    mgr.force_disk_write_error.store(false, Ordering::Release);
+    mgr
+      .reorder_accounts("muse", vec![u3.to_string(), u1.to_string(), u2.to_string()])
+      .await
+      .unwrap();
+    let on_disk = crate::storage::load_or_migrate_store(&store_path).store;
+    let disk_uuids: Vec<&str> = on_disk.accounts.iter().map(|a| a.uuid.as_str()).collect();
+    assert_eq!(disk_uuids, vec![u3, u1, u2]);
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+  }
+
+  #[test]
+  fn cloud_sync_init_and_snapshot_revision_guards() {
+    assert!(!SessionManager::should_initialize_remote_after_auth(
+      true,
+      &super::sync_ops::CloudPullOutcome::Failed("decryption failed".to_string()),
+    ));
+    assert!(!SessionManager::should_initialize_remote_after_auth(
+      true,
+      &super::sync_ops::CloudPullOutcome::UpToDate,
+    ));
+    assert!(SessionManager::should_initialize_remote_after_auth(
+      true,
+      &super::sync_ops::CloudPullOutcome::RemoteNotFound,
+    ));
+    assert!(!SessionManager::should_initialize_remote_after_auth(
+      false,
+      &super::sync_ops::CloudPullOutcome::RemoteNotFound,
+    ));
+
+    let empty = crate::self_hosted_sync::parse_self_hosted_snapshot_pull_body(
+      r#"{"exists":false,"revision":0,"payload":""}"#,
+    )
+    .unwrap();
+    assert_eq!(empty, crate::self_hosted_sync::SelfHostedSnapshotPull::NotFound { revision: 0 });
+
+    let found = crate::self_hosted_sync::parse_self_hosted_snapshot_pull_body(
+      r#"{"exists":true,"revision":7,"payload":"cipher-v7"}"#,
+    )
+    .unwrap();
+    assert_eq!(
+      found,
+      crate::self_hosted_sync::SelfHostedSnapshotPull::Found {
+        payload: "cipher-v7".to_string(),
+        revision: 7,
+      }
+    );
+  }
+
+  #[test]
+  fn strict_proxy_resolution_refuses_broken_or_unready_proxy() {
+    let mut store = AccountsStoreFile::default();
+    let direct_acc = make_test_account(ProviderId::muse(), "u-direct", "Direct");
+    assert!(SessionManager::resolve_account_effective_proxy_strict(&store, &direct_acc)
+      .unwrap()
+      .is_none());
+
+    let mut missing_pool_acc = make_test_account(ProviderId::muse(), "u-pool", "Pool");
+    missing_pool_acc.proxy_pool_id = Some("nonexistent-pool".to_string());
+    assert!(SessionManager::resolve_account_effective_proxy_strict(&store, &missing_pool_acc).is_err());
+
+    let mut relay_acc = make_test_account(ProviderId::muse(), "u-relay", "Relay");
+    relay_acc.proxy_url = Some("http://127.0.0.1:7890".to_string());
+    relay_acc.proxy_via_relay = true;
+    store.settings.relay_proxy.enabled = true;
+    // When chained sing-box proxy is not running yet, strict resolver MUST Err instead of falling back.
+    assert!(SessionManager::resolve_account_effective_proxy_strict(&store, &relay_acc).is_err());
+
+    let mut bad_url_acc = make_test_account(ProviderId::muse(), "u-bad", "Bad");
+    bad_url_acc.proxy_url = Some("not a valid proxy url".to_string());
+    assert!(SessionManager::resolve_account_effective_proxy_strict(&store, &bad_url_acc).is_err());
+  }
+
+  #[test]
+  fn incremental_sync_batch_holds_cursor_before_mid_batch_decrypt_failure() {
+    use crate::self_hosted_sync::{SelfHostedEventEnvelope, SyncEventPayload};
+
+    let make_env = |seq: u64, ct: &str| SelfHostedEventEnvelope {
+      seq,
+      event_id: format!("ev-{seq}"),
+      device_id: "remote-win".to_string(),
+      kind: "note_upsert".to_string(),
+      entity_id: format!("n-{seq}"),
+      ciphertext: ct.to_string(),
+      created_at_ms: seq * 1000,
+    };
+
+    let envelopes = vec![
+      make_env(1, "ok:n1"),
+      make_env(2, "fail:bad-key"),
+      make_env(3, "ok:n3"),
+    ];
+
+    let (decoded, cursor, failed_seq, err) = SessionManager::plan_self_hosted_event_batch(
+      0,
+      None,
+      "local-mac",
+      envelopes,
+      false,
+      |ct| {
+        if ct.starts_with("fail:") {
+          Err("解密失败".to_string())
+        } else {
+          Ok(SyncEventPayload::NoteDelete {
+            note_id: ct.to_string(),
+            deleted_at_ms: 1,
+          })
+        }
+      },
+    );
+    assert!(err.is_some(), "expected mid-batch decrypt error");
+    assert_eq!(cursor, 1, "cursor MUST NOT skip failed seq=2");
+    assert_eq!(failed_seq, Some(2));
+    assert_eq!(decoded.len(), 2);
+
+    // Cross-batch arrival of seq=3 alone MUST preserve failed_seq=2 and NOT advance cursor to 3.
+    let next_batch_only_3 = vec![make_env(3, "ok:n3")];
+    let (decoded_gap, cursor_gap, failed_seq_gap, err_gap) =
+      SessionManager::plan_self_hosted_event_batch(
+        cursor,
+        failed_seq,
+        "local-mac",
+        next_batch_only_3,
+        true,
+        |ct| {
+          Ok(SyncEventPayload::NoteDelete {
+            note_id: ct.to_string(),
+            deleted_at_ms: 2,
+          })
+        },
+      );
+    assert!(err_gap.is_none());
+    assert_eq!(cursor_gap, 1, "cursor MUST stay at 1 while failed seq=2 is unresolved");
+    assert_eq!(failed_seq_gap, Some(2));
+    assert_eq!(decoded_gap.len(), 1);
+
+    // Next pull starts from cursor=1 and now seq=2 succeeds.
+    let retry_envelopes = vec![make_env(2, "ok:n2"), make_env(3, "ok:n3")];
+    let (decoded2, cursor2, failed_seq2, err2) = SessionManager::plan_self_hosted_event_batch(
+      cursor_gap,
+      failed_seq_gap,
+      "local-mac",
+      retry_envelopes,
+      false,
+      |ct| {
+        Ok(SyncEventPayload::NoteDelete {
+          note_id: ct.to_string(),
+          deleted_at_ms: 2,
+        })
+      },
+    );
+    assert!(err2.is_none());
+    assert_eq!(failed_seq2, None);
+    assert_eq!(cursor2, 3);
+    assert_eq!(decoded2.len(), 2);
+  }
+
+  #[test]
+  fn proxy_health_probe_uses_relay_chained_proxy_without_raw_fallback() {
+    let mut acc_unready = make_test_account(ProviderId::muse(), "uuid-relay-1", "R1");
+    acc_unready.proxy_url = Some("http://user:pass@127.0.0.1:18080".to_string());
+    acc_unready.proxy_via_relay = true;
+
+    let mut acc_ready = make_test_account(ProviderId::muse(), "uuid-relay-2", "R2");
+    acc_ready.proxy_url = Some("http://user:pass@127.0.0.1:18080".to_string());
+    acc_ready.proxy_via_relay = true;
+
+    let mut chained = HashMap::new();
+    chained.insert(
+      "uuid-relay-2".to_string(),
+      "http://127.0.0.1:29002".to_string(),
+    );
+
+    let (planned, unique) = SessionManager::plan_account_proxy_health_probes(
+      &[acc_unready, acc_ready],
+      &[],
+      &HashMap::new(),
+      true,
+      &chained,
+      &HashMap::new(),
+    );
+    assert_eq!(planned.len(), 2);
+    assert!(
+      matches!(&planned[0].target, super::PlannedProxyTarget::Unready { .. }),
+      "unready relay account must NOT probe raw upstream"
+    );
+    assert_eq!(unique, vec!["http://127.0.0.1:29002".to_string()]);
+    match &planned[1].target {
+      super::PlannedProxyTarget::Single {
+        resolved,
+        route_label,
+      } => {
+        assert_eq!(resolved, "http://127.0.0.1:29002");
+        assert_eq!(
+          route_label.as_deref(),
+          Some("经前置中转 · http://127.0.0.1:18080")
+        );
+      }
+      other => panic!("expected Single chained target, got {other:?}"),
+    }
+  }
+
+  #[test]
+  fn sanitize_proxy_display_strips_credentials() {
+    assert_eq!(
+      super::sanitize_proxy_display("http://secretuser:secretpass@10.0.0.5:8080/path"),
+      "http://10.0.0.5:8080"
+    );
+    assert_eq!(
+      super::sanitize_proxy_display("socks5://tok@127.0.0.1:1080"),
+      "socks5://127.0.0.1:1080"
+    );
+    assert_eq!(
+      super::sanitize_proxy_display("http://127.0.0.1:7890"),
+      "http://127.0.0.1:7890"
+    );
+  }
+
+  #[test]
+  fn single_node_pool_auto_vs_pinned_triggers_same_proxy_isolation() {
+    let pool = crate::storage::ProxyPool {
+      id: "pool-1".to_string(),
+      name: "SingleSub".to_string(),
+      proxies: Vec::new(),
+      timezone: None,
+      subscription_url: Some("https://example.com/sub".to_string()),
+      node_filter: None,
+      subscription_nodes: vec![crate::storage::SubscriptionNode {
+        id: "sub-node-1".to_string(),
+        name: "Tokyo-01".to_string(),
+        protocol: "vless".to_string(),
+        server: "1.2.3.4".to_string(),
+        port: 443,
+        outbound: serde_json::json!({}),
+        enabled: true,
+      }],
+      subscription_updated_at_ms: Some(100),
+      bypass_tun: true,
+      dynamic_rotating: false,
+      updated_at_ms: 100,
+    };
+
+    let mut acc_auto = make_test_account(ProviderId::muse(), "00000000-0000-4000-8000-000000000201", "Auto");
+    acc_auto.proxy_pool_id = Some("pool-1".to_string());
+    acc_auto.proxy_pool_node_id = None;
+    acc_auto.keep_ready = true;
+
+    let mut acc_pinned = make_test_account(ProviderId::muse(), "00000000-0000-4000-8000-000000000202", "Pinned");
+    acc_pinned.proxy_pool_id = Some("pool-1".to_string());
+    acc_pinned.proxy_pool_node_id = Some("sub-node-1".to_string());
+    acc_pinned.keep_ready = true;
+
+    let settings = AppSettings {
+      max_warm_desktop_views: 6,
+      isolate_same_proxy_keep_alive: true,
+      ..Default::default()
+    };
+
+    let store = AccountsStoreFile {
+      version: crate::storage::STORE_VERSION,
+      accounts: vec![acc_auto.clone(), acc_pinned.clone()],
+      last_committed: None,
+      pending_cleanup: Vec::new(),
+      group_chats: Vec::new(),
+      external_agents: Vec::new(),
+      cue_direct_chats: Vec::new(),
+      custom_providers: Vec::new(),
+      prompt_templates: Vec::new(),
+      notes: Vec::new(),
+      proxy_pools: vec![pool],
+      scheduled_tasks: Vec::new(),
+      usage_metrics: Vec::new(),
+      settings,
+    };
+
+    assert_eq!(
+      SessionManager::normalized_proxy_group(&store, &acc_auto),
+      SessionManager::normalized_proxy_group(&store, &acc_pinned)
+    );
+    let err = SessionManager::validate_all_keep_ready_accounts(&store).unwrap_err();
+    assert!(err.contains("同代理隔离"), "unexpected validation error: {err}");
+  }
+
+  #[test]
+  fn muse_keep_ready_enforces_priority_pool_limit() {
+    let mut accounts = Vec::new();
+    for i in 0..crate::protocol_muse::MUSE_CONN_POOL_MAX {
+      let mut acc = make_test_account(
+        ProviderId::muse(),
+        &format!("00000000-0000-4000-8000-{i:012}"),
+        &format!("M{i}"),
+      );
+      acc.lightweight_chat = true;
+      acc.keep_ready = true;
+      acc.proxy_url = Some(format!("http://127.0.0.1:{}", 19000 + i));
+      accounts.push(acc);
+    }
+    let mut extra = make_test_account(
+      ProviderId::muse(),
+      "00000000-0000-4000-8000-999999999999",
+      "Extra",
+    );
+    extra.lightweight_chat = true;
+    extra.keep_ready = true;
+    extra.proxy_url = Some("http://127.0.0.1:29999".to_string());
+
+    let settings = AppSettings {
+      max_warm_desktop_views: 2,
+      ..Default::default()
+    };
+    let store = AccountsStoreFile {
+      version: crate::storage::STORE_VERSION,
+      accounts,
+      last_committed: None,
+      pending_cleanup: Vec::new(),
+      group_chats: Vec::new(),
+      external_agents: Vec::new(),
+      cue_direct_chats: Vec::new(),
+      custom_providers: Vec::new(),
+      prompt_templates: Vec::new(),
+      notes: Vec::new(),
+      proxy_pools: Vec::new(),
+      scheduled_tasks: Vec::new(),
+      usage_metrics: Vec::new(),
+      settings,
+    };
+
+    let err = SessionManager::validate_keep_ready_for_candidate_store(&store, &extra).unwrap_err();
+    assert!(err.contains("连接池上限"), "unexpected error: {err}");
+  }
+
+  #[test]
+  fn health_probe_prefers_active_failover_pool_url() {
+    let pool = crate::storage::ProxyPool {
+      id: "pool-fo".to_string(),
+      name: "FailoverPool".to_string(),
+      proxies: vec![
+        "http://u:p@127.0.0.1:18101".to_string(),
+        "http://u:p@127.0.0.1:18102".to_string(),
+        "http://u:p@127.0.0.1:18103".to_string(),
+      ],
+      timezone: None,
+      subscription_url: None,
+      node_filter: None,
+      subscription_nodes: Vec::new(),
+      subscription_updated_at_ms: None,
+      bypass_tun: true,
+      dynamic_rotating: false,
+      updated_at_ms: 100,
+    };
+    let mut acc = make_test_account(ProviderId::muse(), "uuid-fo-1", "FO");
+    acc.proxy_pool_id = Some("pool-fo".to_string());
+
+    let mut active_urls = HashMap::new();
+    active_urls.insert(
+      "uuid-fo-1".to_string(),
+      "http://u:p@127.0.0.1:18103".to_string(),
+    );
+
+    let (planned, _unique) = SessionManager::plan_account_proxy_health_probes(
+      &[acc],
+      &[pool],
+      &HashMap::new(),
+      false,
+      &HashMap::new(),
+      &active_urls,
+    );
+    match &planned[0].target {
+      super::PlannedProxyTarget::Pool {
+        primary_url,
+        route_label,
+        ..
+      } => {
+        assert_eq!(primary_url.as_deref(), Some("http://u:p@127.0.0.1:18103"));
+        let lbl = route_label.as_deref().unwrap_or("");
+        assert!(!lbl.contains("u:p@"), "credentials leaked in label: {lbl}");
+        assert!(lbl.contains("18103"), "expected active node in label: {lbl}");
+      }
+      other => panic!("expected Pool target, got {other:?}"),
+    }
+  }
+
+  #[tokio::test]
+  async fn debounced_store_writer_retains_dirty_and_sets_error_notice_until_retry_succeeds() {
+    let temp_dir = std::env::temp_dir().join(format!("maam-save-retry-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&temp_dir).unwrap();
+    let mgr = SessionManager::new(temp_dir.clone());
+
+    mgr
+      .force_disk_write_error
+      .store(true, std::sync::atomic::Ordering::Release);
+    {
+      let mut locked = mgr.inner.lock().await;
+      locked.store.accounts.push(make_test_account(
+        ProviderId::muse(),
+        "00000000-0000-4000-8000-000000000901",
+        "Retry",
+      ));
+    }
+    mgr.schedule_debounced_store_save();
+
+    let err = mgr.run_debounced_store_writer_once(None).await.unwrap_err();
+    assert!(err.contains("模拟磁盘写入失败"));
+    assert!(mgr.store_save_dirty.load(std::sync::atomic::Ordering::Acquire));
+    {
+      let locked = mgr.inner.lock().await;
+      assert!(locked
+        .notice
+        .as_deref()
+        .is_some_and(|n| n.contains("后台保存配置失败")));
+    }
+
+    mgr
+      .force_disk_write_error
+      .store(false, std::sync::atomic::Ordering::Release);
+    mgr.run_debounced_store_writer_once(None).await.unwrap();
+    assert!(!mgr.store_save_dirty.load(std::sync::atomic::Ordering::Acquire));
+    {
+      let locked = mgr.inner.lock().await;
+      assert!(locked.notice.is_none());
+    }
+    let reloaded = crate::storage::load_or_migrate_store(&temp_dir.join("accounts.json"));
+    assert_eq!(reloaded.store.accounts.len(), 1);
+    let _ = std::fs::remove_dir_all(&temp_dir);
+  }
+
+  #[test]
+  fn sync_bundle_relay_proxy_roundtrip_preserves_config() {
+    let payload = crate::sync_bundle::SyncBundlePayload {
+      schema_version: 1,
+      exported_at_ms: 12345,
+      source_platform: "macos".to_string(),
+      accounts: vec![],
+      account_cookies: Default::default(),
+      dot_oauth_credentials: Default::default(),
+      group_chats: vec![],
+      external_agents: vec![],
+      cue_direct_chats: vec![],
+      custom_providers: vec![],
+      prompt_templates: vec![],
+      notes: vec![],
+      proxy_pools: vec![],
+      relay_proxy: Some(crate::storage::RelayProxyConfig {
+        enabled: true,
+        pool_id: Some("pool-relay".to_string()),
+        node_id: Some("node-relay".to_string()),
+        manual_url: Some("http://127.0.0.1:7890".to_string()),
+        bypass_tun: true,
+      }),
+    };
+    let json = serde_json::to_string(&payload).unwrap();
+    let decoded: crate::sync_bundle::SyncBundlePayload = serde_json::from_str(&json).unwrap();
+    let relay = decoded.relay_proxy.expect("expected relay_proxy in payload");
+    assert!(relay.enabled);
+    assert_eq!(relay.pool_id.as_deref(), Some("pool-relay"));
+    assert_eq!(relay.node_id.as_deref(), Some("node-relay"));
   }

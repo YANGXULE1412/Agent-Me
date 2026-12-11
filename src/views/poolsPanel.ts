@@ -14,6 +14,7 @@ import {
   localizeAccountAlias,
   localizeProviderName,
   renderProviderLogo,
+  sanitizeProxyDisplay,
   supportsAccountProxy,
 } from "../utils/accountHelpers";
 
@@ -125,14 +126,14 @@ export function renderPoolsPanel(params: PoolsPanelParams): string {
 
   const proxyAccounts = [...state.accounts]
     .filter((acc) => {
-      if (!supportsAccountProxy(acc.providerId)) return false;
+      if (!supportsAccountProxy(state.platform)) return false;
       if (!q) return true;
       const prov = providerMap.get(acc.providerId);
       const pName = prov ? localizeProviderName(prov).toLowerCase() : acc.providerId.toLowerCase();
       const summary = resolveAccountPoolSummary(state, acc);
       const routeText = summary
         ? `${summary.poolName} ${summary.pinnedNodeName ?? ""}`.toLowerCase()
-        : (acc.proxyUrl ?? "").toLowerCase();
+        : sanitizeProxyDisplay(acc.proxyUrl).toLowerCase();
       return (
         localizeAccountAlias(acc.alias).toLowerCase().includes(q) ||
         pName.includes(q) ||
@@ -204,8 +205,7 @@ export function renderPoolsPanel(params: PoolsPanelParams): string {
                   ${
                     ctrl.groups.length === 0
                       ? `<div class="wx-pools-hint">${tHtml("已连通 · {0} 节点", ctrl.nodes.length)}</div>`
-                      : ctrl.groups
-                          .slice(0, 6)
+                      : `<div class="wx-clash-group-list">${ctrl.groups
                           .map(
                             (grp) => `
                               <div class="wx-clash-group-row">
@@ -222,7 +222,7 @@ export function renderPoolsPanel(params: PoolsPanelParams): string {
                               </div>
                             `
                           )
-                          .join("")
+                          .join("")}</div>`
                   }
                 </div>
               `
@@ -305,7 +305,7 @@ export function renderPoolsPanel(params: PoolsPanelParams): string {
                             <option value="direct" ${currentValue === "direct" ? "selected" : ""}>${tHtml("直连")}</option>
                             ${
                               currentValue === "custom" && acc.proxyUrl
-                                ? `<option value="custom" selected>${escapeHtml(acc.proxyUrl)}</option>`
+                                ? `<option value="custom" selected>${escapeHtml(sanitizeProxyDisplay(acc.proxyUrl))}</option>`
                                 : ""
                             }
                             ${pools
@@ -326,7 +326,7 @@ export function renderPoolsPanel(params: PoolsPanelParams): string {
                                   .map((proxyAddr) => ({
                                     optKey: proxyAddr,
                                     optVal: `pool:${pool.id}|manual:${proxyAddr}`,
-                                    label: `[手动] ${proxyAddr}`,
+                                    label: `[手动] ${sanitizeProxyDisplay(proxyAddr)}`,
                                   }))
                                   .sort((a, b) =>
                                     compareNodeOptionsByLatency(a, b, pool.id, nodeLatencyMap)

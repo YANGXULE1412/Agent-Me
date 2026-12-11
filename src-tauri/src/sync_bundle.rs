@@ -61,6 +61,8 @@ pub struct SyncBundlePayload {
   pub notes: Vec<NoteRecord>,
   #[serde(default, skip_serializing_if = "Vec::is_empty")]
   pub proxy_pools: Vec<ProxyPool>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub relay_proxy: Option<crate::storage::RelayProxyConfig>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1779,11 +1781,53 @@ pub async fn test_cloud_sync_connection(
   }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CloudSyncDownloadOutcome {
+  Found {
+    encrypted_json: String,
+    revision: Option<u64>,
+  },
+  NotFound {
+    revision: Option<u64>,
+  },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CloudSyncUploadError {
+  RevisionConflict {
+    current_revision: Option<u64>,
+    message: String,
+  },
+  Other(String),
+}
+
+impl CloudSyncUploadError {
+  #[allow(dead_code)]
+  pub fn message(&self) -> &str {
+    match self {
+      Self::RevisionConflict { message, .. } | Self::Other(message) => message,
+    }
+  }
+}
+
+#[allow(dead_code)]
 pub async fn upload_cloud_sync_bundle(
   app: &tauri::AppHandle,
   cfg: &CloudSyncRequestConfig,
   encrypted_json: String,
 ) -> Result<(String, Option<String>), String> {
+  upload_cloud_sync_bundle_checked(app, cfg, encrypted_json, None)
+    .await
+    .map(|(url, gid, _)| (url, gid))
+    .map_err(|e| e.message().to_string())
+}
+
+pub async fn upload_cloud_sync_bundle_checked(
+  app: &tauri::AppHandle,
+  cfg: &CloudSyncRequestConfig,
+  encrypted_json: String,
+  expected_revision: Option<u64>,
+) -> Result<(String, Option<String>, Option<u64>), CloudSyncUploadError> {
   match cfg.provider {
     CloudSyncProvider::Webdav => {
       let url = upload_webdav_bundle(
@@ -1794,30 +1838,40 @@ pub async fn upload_cloud_sync_bundle(
         cfg.filename.as_deref(),
         encrypted_json,
       )
-      .await?;
-      Ok((url, None))
+      .await
+      .map_err(CloudSyncUploadError::Other)?;
+      Ok((url, None, None))
     }
     CloudSyncProvider::Http => {
-      let clean_url = normalize_http_sync_url(&cfg.url, "HTTP 同步端点")?;
+      let clean_url = normalize_http_sync_url(&cfg.url, "HTTP 同步端点")
+        .map_err(CloudSyncUploadError::Other)?;
       let mut headers = HashMap::new();
       headers.insert(
         "Content-Type".to_string(),
         "application/json; charset=utf-8".to_string(),
       );
-      if let Some((k, v)) = normalize_auth_header_pair(&cfg.auth_header_name, &cfg.auth_token)? {
+      if let Some((k, v)) = normalize_auth_header_pair(&cfg.auth_header_name, &cfg.auth_token)
+        .map_err(CloudSyncUploadError::Other)?
+      {
         headers.insert(k, v);
       }
-      let (status, _) =
-        cloud_http_request(app, "PUT", &clean_url, headers, Some(encrypted_json), false).await?;
+      let (status, _) = cloud_http_request(app, "PUT", &clean_url, headers, Some(encrypted_json), false)
+        .await
+        .map_err(CloudSyncUploadError::Other)?;
       match status {
-        200..=299 => Ok((clean_url, None)),
-        401 | 403 => Err("HTTP 端点认证失败（401/403），请检查认证头与令牌".to_string()),
-        _ => Err(format!("上传到 HTTP 端点失败（HTTP {status}）")),
+        200..=299 => Ok((clean_url, None, None)),
+        401 | 403 => Err(CloudSyncUploadError::Other(
+          "HTTP 端点认证失败（401/403），请检查认证头与令牌".to_string(),
+        )),
+        _ => Err(CloudSyncUploadError::Other(format!(
+          "上传到 HTTP 端点失败（HTTP {status}）"
+        ))),
       }
     }
     CloudSyncProvider::Cloudflare => {
       let (_, _, slot_url) =
-        normalize_cloudflare_slot_target(&cfg.url, &cfg.slot_id, &cfg.auth_token)?;
+        normalize_cloudflare_slot_target(&cfg.url, &cfg.slot_id, &cfg.auth_token)
+          .map_err(CloudSyncUploadError::Other)?;
       let mut headers = HashMap::new();
       headers.insert(
         "Content-Type".to_string(),
@@ -1825,26 +1879,38 @@ pub async fn upload_cloud_sync_bundle(
       );
       headers.insert("X-Sync-Token".to_string(), cfg.auth_token.trim().to_string());
       let (status, body) =
-        cloud_http_request(app, "PUT", &slot_url, headers, Some(encrypted_json), false).await?;
+        cloud_http_request(app, "PUT", &slot_url, headers, Some(encrypted_json), false)
+          .await
+          .map_err(CloudSyncUploadError::Other)?;
       match status {
-        200..=299 => Ok((slot_url, None)),
-        401 | 403 => Err("Cloudflare 槽位访问口令不匹配（401/403）".to_string()),
-        413 => Err("同步包超过 Cloudflare Worker 大小上限".to_string()),
-        _ => Err(format!("上传到 Cloudflare 槽位失败（HTTP {status}）：{body}")),
+        200..=299 => Ok((slot_url, None, None)),
+        401 | 403 => Err(CloudSyncUploadError::Other(
+          "Cloudflare 槽位访问口令不匹配（401/403）".to_string(),
+        )),
+        413 => Err(CloudSyncUploadError::Other(
+          "同步包超过 Cloudflare Worker 大小上限".to_string(),
+        )),
+        _ => Err(CloudSyncUploadError::Other(format!(
+          "上传到 Cloudflare 槽位失败（HTTP {status}）：{body}"
+        ))),
       }
     }
     CloudSyncProvider::GithubGist => {
       let tok = cfg.auth_token.trim();
       if tok.is_empty() {
-        return Err("请填写 GitHub Token（需具备 gist 权限）".to_string());
+        return Err(CloudSyncUploadError::Other(
+          "请填写 GitHub Token（需具备 gist 权限）".to_string(),
+        ));
       }
-      let filename = normalize_github_gist_filename(cfg.filename.as_deref())?;
+      let filename = normalize_github_gist_filename(cfg.filename.as_deref())
+        .map_err(CloudSyncUploadError::Other)?;
       let mut headers = build_github_headers(tok);
       headers.insert(
         "Content-Type".to_string(),
         "application/json; charset=utf-8".to_string(),
       );
-      let gist_id_opt = normalize_github_gist_id(&cfg.gist_id)?;
+      let gist_id_opt = normalize_github_gist_id(&cfg.gist_id)
+        .map_err(CloudSyncUploadError::Other)?;
       let files_obj = serde_json::json!({
         filename: {
           "content": encrypted_json
@@ -1869,31 +1935,55 @@ pub async fn upload_cloud_sync_bundle(
         )
       };
       let (status, resp_body) =
-        cloud_http_request(app, method, &api_url, headers, Some(body_json), false).await?;
+        cloud_http_request(app, method, &api_url, headers, Some(body_json), false)
+          .await
+          .map_err(CloudSyncUploadError::Other)?;
       match status {
         200..=299 => {
           let parsed: GithubGistApiResp = serde_json::from_str(&resp_body)
-            .map_err(|_| "解析 GitHub Gist 上传结果失败".to_string())?;
+            .map_err(|_| CloudSyncUploadError::Other("解析 GitHub Gist 上传结果失败".to_string()))?;
           let remote = parsed
             .html_url
             .unwrap_or_else(|| format!("https://gist.github.com/{}", parsed.id));
-          Ok((remote, Some(parsed.id)))
+          Ok((remote, Some(parsed.id), None))
         }
-        401 | 403 => Err("GitHub 认证失败或缺少 gist 权限（401/403）".to_string()),
-        404 => Err("找不到指定的 Gist ID（404），请清空 Gist ID 以重新自动创建私有 Gist".to_string()),
-        _ => Err(format!("上传到 GitHub Gist 失败（HTTP {status}）")),
+        401 | 403 => Err(CloudSyncUploadError::Other(
+          "GitHub 认证失败或缺少 gist 权限（401/403）".to_string(),
+        )),
+        404 => Err(CloudSyncUploadError::Other(
+          "找不到指定的 Gist ID（404），请清空 Gist ID 以重新自动创建私有 Gist".to_string(),
+        )),
+        _ => Err(CloudSyncUploadError::Other(format!(
+          "上传到 GitHub Gist 失败（HTTP {status}）"
+        ))),
       }
     }
     CloudSyncProvider::SelfHosted => {
-      let clean_base = crate::self_hosted_sync::push_snapshot(
+      let pushed = crate::self_hosted_sync::push_snapshot_checked(
         app,
         &cfg.url,
         &cfg.auth_token,
         &encrypted_json,
-        None,
+        expected_revision,
       )
-      .await?;
-      Ok((format!("{clean_base}/v1/snapshot"), None))
+      .await
+      .map_err(|e| match e {
+        crate::self_hosted_sync::SelfHostedPushError::Conflict {
+          current_revision,
+          message,
+        } => CloudSyncUploadError::RevisionConflict {
+          current_revision,
+          message,
+        },
+        crate::self_hosted_sync::SelfHostedPushError::Other(msg) => {
+          CloudSyncUploadError::Other(msg)
+        }
+      })?;
+      Ok((
+        format!("{}/v1/snapshot", pushed.clean_base),
+        None,
+        Some(pushed.revision),
+      ))
     }
   }
 }
@@ -1940,21 +2030,40 @@ pub fn validate_github_gist_raw_url(raw_url: &str) -> Result<String, String> {
   Ok(parsed.as_str().to_string())
 }
 
+#[allow(dead_code)]
 pub async fn download_cloud_sync_bundle(
   app: &tauri::AppHandle,
   cfg: &CloudSyncRequestConfig,
 ) -> Result<String, String> {
+  match download_cloud_sync_bundle_checked(app, cfg).await? {
+    CloudSyncDownloadOutcome::Found { encrypted_json, .. } => Ok(encrypted_json),
+    CloudSyncDownloadOutcome::NotFound { .. } => Err("云端尚无快照文件".to_string()),
+  }
+}
+
+pub async fn download_cloud_sync_bundle_checked(
+  app: &tauri::AppHandle,
+  cfg: &CloudSyncRequestConfig,
+) -> Result<CloudSyncDownloadOutcome, String> {
   match cfg.provider {
-    CloudSyncProvider::Webdav => {
-      download_webdav_bundle(
-        app,
-        &cfg.url,
-        &cfg.username,
-        &cfg.password,
-        cfg.filename.as_deref(),
-      )
-      .await
-    }
+    CloudSyncProvider::Webdav => match download_webdav_bundle(
+      app,
+      &cfg.url,
+      &cfg.username,
+      &cfg.password,
+      cfg.filename.as_deref(),
+    )
+    .await
+    {
+      Ok(encrypted_json) => Ok(CloudSyncDownloadOutcome::Found {
+        encrypted_json,
+        revision: None,
+      }),
+      Err(err) if err.contains("404") || err.contains("尚无") => {
+        Ok(CloudSyncDownloadOutcome::NotFound { revision: None })
+      }
+      Err(err) => Err(err),
+    },
     CloudSyncProvider::Http => {
       let clean_url = normalize_http_sync_url(&cfg.url, "HTTP 同步端点")?;
       let mut headers = HashMap::new();
@@ -1971,10 +2080,13 @@ pub async fn download_cloud_sync_bundle(
           if trimmed.len() > MAX_SYNC_BODY_BYTES {
             return Err("远端 HTTP 备份体积超出限制".to_string());
           }
-          Ok(trimmed)
+          Ok(CloudSyncDownloadOutcome::Found {
+            encrypted_json: trimmed,
+            revision: None,
+          })
         }
         401 | 403 => Err("HTTP 端点认证失败（401/403）".to_string()),
-        404 => Err("远端尚无备份文件（404）".to_string()),
+        404 => Ok(CloudSyncDownloadOutcome::NotFound { revision: None }),
         _ => Err(format!("从 HTTP 端点拉取失败（HTTP {status}）")),
       }
     }
@@ -1993,10 +2105,13 @@ pub async fn download_cloud_sync_bundle(
           if trimmed.len() > MAX_SYNC_BODY_BYTES {
             return Err("Cloudflare 槽位体积超出限制".to_string());
           }
-          Ok(trimmed)
+          Ok(CloudSyncDownloadOutcome::Found {
+            encrypted_json: trimmed,
+            revision: None,
+          })
         }
         401 | 403 => Err("Cloudflare 槽位访问口令不匹配（401/403）".to_string()),
-        404 => Err("Cloudflare 槽位尚无备份文件（404）".to_string()),
+        404 => Ok(CloudSyncDownloadOutcome::NotFound { revision: None }),
         _ => Err(format!("从 Cloudflare 槽位拉取失败（HTTP {status}）")),
       }
     }
@@ -2006,14 +2121,22 @@ pub async fn download_cloud_sync_bundle(
         return Err("请填写 GitHub Token".to_string());
       }
       let filename = normalize_github_gist_filename(cfg.filename.as_deref())?;
-      let gid = normalize_github_gist_id(&cfg.gist_id)?
-        .ok_or_else(|| "尚未绑定 GitHub Gist ID，请先在源设备上传或填写 Gist ID".to_string())?;
+      let Some(gid) = normalize_github_gist_id(&cfg.gist_id)? else {
+        return Ok(CloudSyncDownloadOutcome::NotFound { revision: None });
+      };
       let api_url = format!("https://api.github.com/gists/{gid}");
       let headers = build_github_headers(tok);
       let (status, body) = cloud_http_request(app, "GET", &api_url, headers, None, false).await?;
       match status {
         200..=299 => {
-          let (content_opt, raw_url_opt) = extract_github_gist_raw_or_content(&body, &filename)?;
+          let (content_opt, raw_url_opt) = match extract_github_gist_raw_or_content(&body, &filename)
+          {
+            Ok(v) => v,
+            Err(err) if err.contains("尚无文件") => {
+              return Ok(CloudSyncDownloadOutcome::NotFound { revision: None });
+            }
+            Err(err) => return Err(err),
+          };
           let text = if let Some(c) = content_opt {
             c
           } else if let Some(raw_url) = raw_url_opt {
@@ -2038,15 +2161,32 @@ pub async fn download_cloud_sync_bundle(
           if text.len() > MAX_SYNC_BODY_BYTES {
             return Err("GitHub Gist 备份体积超出限制".to_string());
           }
-          Ok(text)
+          Ok(CloudSyncDownloadOutcome::Found {
+            encrypted_json: text,
+            revision: None,
+          })
         }
         401 | 403 => Err("GitHub Token 无效或无权读取该 Gist（401/403）".to_string()),
-        404 => Err("找不到指定的 GitHub Gist（404）".to_string()),
+        404 => Ok(CloudSyncDownloadOutcome::NotFound { revision: None }),
         _ => Err(format!("从 GitHub Gist 拉取失败（HTTP {status}）")),
       }
     }
     CloudSyncProvider::SelfHosted => {
-      crate::self_hosted_sync::pull_snapshot(app, &cfg.url, &cfg.auth_token).await
+      match crate::self_hosted_sync::pull_snapshot_with_revision(app, &cfg.url, &cfg.auth_token)
+        .await?
+      {
+        crate::self_hosted_sync::SelfHostedSnapshotPull::Found { payload, revision } => {
+          Ok(CloudSyncDownloadOutcome::Found {
+            encrypted_json: payload,
+            revision: Some(revision),
+          })
+        }
+        crate::self_hosted_sync::SelfHostedSnapshotPull::NotFound { revision } => {
+          Ok(CloudSyncDownloadOutcome::NotFound {
+            revision: Some(revision),
+          })
+        }
+      }
     }
   }
 }
@@ -2388,6 +2528,8 @@ mod tests {
         cookie_expires_at_ms: None,
         cookie_session_only: false,
         lightweight_chat: false,
+        keep_ready: false,
+        keep_ready_updated_at_ms: None,
         cue_agents: Vec::new(),
         active_cue_agent_uid: None,
       }],
@@ -2412,6 +2554,7 @@ mod tests {
         dynamic_rotating: false,
         updated_at_ms: 1700000000000,
       }],
+      relay_proxy: None,
     };
 
     let encrypted = encrypt_sync_bundle(&payload, "pass1234").expect("encrypt ok");

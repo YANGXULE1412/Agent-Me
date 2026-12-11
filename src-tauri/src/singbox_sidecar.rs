@@ -10,7 +10,7 @@ use std::time::Duration;
 use url::Url;
 
 const MAX_PARSED_NODES: usize = 200;
-const MAX_ACTIVE_NODES_PER_POOL: usize = 40;
+pub const MAX_ACTIVE_NODES_PER_POOL: usize = 40;
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -1158,17 +1158,14 @@ pub fn parse_clash_proxies_payload(
     });
   }
 
-  if groups.is_empty() {
-    if let Some(g) = global_group {
-      groups.push(g);
-    }
-  }
-
   groups.sort_by(|a, b| {
     let a_sel = a.group_type.eq_ignore_ascii_case("selector");
     let b_sel = b.group_type.eq_ignore_ascii_case("selector");
     b_sel.cmp(&a_sel).then_with(|| a.name.cmp(&b.name))
   });
+  if let Some(g) = global_group {
+    groups.push(g);
+  }
   nodes.sort_by(|a, b| a.name.cmp(&b.name));
   (groups, nodes)
 }
@@ -1894,14 +1891,17 @@ pub fn resolve_relay_outbound(
         });
       }
       if let Some(manual_raw) = pref_id.strip_prefix("manual:") {
-        if let Ok(ob) = build_manual_proxy_outbound(manual_raw, "out_relay", None, None) {
-          return Some(RelayOutboundSpec {
-            outbound: ob,
-            bypass_tun: bypass,
-            label: format!("{} / {}", pool.name, manual_raw),
-          });
+        if pool.proxies.iter().any(|p| p == manual_raw) {
+          if let Ok(ob) = build_manual_proxy_outbound(manual_raw, "out_relay", None, None) {
+            return Some(RelayOutboundSpec {
+              outbound: ob,
+              bypass_tun: bypass,
+              label: format!("{} / {}", pool.name, manual_raw),
+            });
+          }
         }
       }
+      return None;
     }
 
     if let Some(node) = pool.subscription_nodes.iter().find(|n| n.enabled) {
@@ -2123,13 +2123,34 @@ pub fn build_singbox_test_config(
   root
 }
 
+pub fn collect_active_pool_nodes_prioritized<'a>(
+  pool: &'a ProxyPool,
+  pinned_ids: &HashSet<&str>,
+) -> Vec<&'a SubscriptionNode> {
+  let mut chosen = Vec::with_capacity(MAX_ACTIVE_NODES_PER_POOL);
+  let mut seen = HashSet::new();
+  for node in pool.subscription_nodes.iter().filter(|n| n.enabled) {
+    if pinned_ids.contains(node.id.as_str()) && seen.insert(node.id.as_str()) {
+      chosen.push(node);
+      if chosen.len() >= MAX_ACTIVE_NODES_PER_POOL {
+        return chosen;
+      }
+    }
+  }
+  for node in pool.subscription_nodes.iter().filter(|n| n.enabled) {
+    if seen.insert(node.id.as_str()) {
+      chosen.push(node);
+      if chosen.len() >= MAX_ACTIVE_NODES_PER_POOL {
+        break;
+      }
+    }
+  }
+  chosen
+}
+
+#[allow(dead_code)]
 pub fn collect_active_pool_nodes<'a>(pool: &'a ProxyPool) -> Vec<&'a SubscriptionNode> {
-  pool
-    .subscription_nodes
-    .iter()
-    .filter(|n| n.enabled)
-    .take(MAX_ACTIVE_NODES_PER_POOL)
-    .collect()
+  collect_active_pool_nodes_prioritized(pool, &HashSet::new())
 }
 
 #[derive(Debug, Clone)]
@@ -2163,6 +2184,7 @@ mod desktop_runtime {
   }
 
   static CHILD_STATE: OnceLock<Mutex<Option<ManagedChild>>> = OnceLock::new();
+  static SYNC_RUNTIME_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
   static POOL_LOCAL_URLS: OnceLock<std::sync::RwLock<HashMap<String, Vec<PoolLocalNode>>>> =
     OnceLock::new();
   static CHAINED_ACCOUNT_URLS: OnceLock<std::sync::RwLock<HashMap<String, Url>>> =
@@ -2265,7 +2287,13 @@ mod desktop_runtime {
   }
 
   async fn wait_port_ready(port: u16, child: &mut Child) -> Result<(), String> {
-    let addr = format!("127.0.0.1:{port}");
+    wait_ports_ready(&[port], child).await
+  }
+
+  async fn wait_ports_ready(ports: &[u16], child: &mut Child) -> Result<(), String> {
+    if ports.is_empty() {
+      return Ok(());
+    }
     for attempt in 0..32 {
       if let Ok(Some(status)) = child.try_wait() {
         let mut stderr_msg = String::new();
@@ -2280,7 +2308,15 @@ mod desktop_runtime {
           format!("sing-box 启动失败: {}", detail.chars().take(240).collect::<String>())
         });
       }
-      if tokio::net::TcpStream::connect(&addr).await.is_ok() {
+      let mut all_open = true;
+      for &port in ports {
+        let addr = format!("127.0.0.1:{port}");
+        if tokio::net::TcpStream::connect(&addr).await.is_err() {
+          all_open = false;
+          break;
+        }
+      }
+      if all_open {
         return Ok(());
       }
       tokio::time::sleep(Duration::from_millis(super::wait_port_ready_backoff_ms(attempt))).await;
@@ -2307,6 +2343,7 @@ mod desktop_runtime {
         w.clear();
       }
     }
+    crate::proxy_bridge::sync_all_chained_account_upstreams(&HashMap::new());
     if let Some(lock) = RELAY_LOCAL_URL.get() {
       if let Ok(mut w) = lock.write() {
         *w = None;
@@ -2330,10 +2367,11 @@ mod desktop_runtime {
   }
 
   pub fn get_chained_account_proxy(account_uuid: &str) -> Option<Url> {
-    CHAINED_ACCOUNT_URLS
+    let raw = CHAINED_ACCOUNT_URLS
       .get()
       .and_then(|m| m.read().ok())
-      .and_then(|r| r.get(account_uuid).cloned())
+      .and_then(|r| r.get(account_uuid).cloned())?;
+    crate::proxy_bridge::resolve_chained_account_http_proxy(account_uuid, raw).ok()
   }
 
   #[allow(dead_code)]
@@ -2443,9 +2481,40 @@ mod desktop_runtime {
     relay: &crate::storage::RelayProxyConfig,
     accounts: &[crate::storage::AccountRecord],
   ) -> Result<(), String> {
+    let _sync_guard = SYNC_RUNTIME_LOCK
+      .get_or_init(|| tokio::sync::Mutex::new(()))
+      .lock()
+      .await;
+    let mut pinned_by_pool: HashMap<&str, HashSet<&str>> = HashMap::new();
+    for acc in accounts {
+      if let (Some(pid), Some(nid)) = (
+        acc.proxy_pool_id.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+        acc
+          .proxy_pool_node_id
+          .as_deref()
+          .map(str::trim)
+          .filter(|s| !s.is_empty() && !s.starts_with("manual:")),
+      ) {
+        pinned_by_pool.entry(pid).or_default().insert(nid);
+      }
+    }
+    if relay.enabled {
+      if let (Some(pid), Some(nid)) = (
+        relay.pool_id.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+        relay
+          .node_id
+          .as_deref()
+          .map(str::trim)
+          .filter(|s| !s.is_empty() && !s.starts_with("manual:")),
+      ) {
+        pinned_by_pool.entry(pid).or_default().insert(nid);
+      }
+    }
+    let empty_pinned: HashSet<&str> = HashSet::new();
     let mut flat_items: Vec<(String, &SubscriptionNode, bool)> = Vec::new();
     for pool in pools {
-      for node in collect_active_pool_nodes(pool) {
+      let pinned = pinned_by_pool.get(pool.id.as_str()).unwrap_or(&empty_pinned);
+      for node in collect_active_pool_nodes_prioritized(pool, pinned) {
         flat_items.push((pool.id.clone(), node, pool.bypass_tun));
       }
     }
@@ -2528,9 +2597,6 @@ mod desktop_runtime {
           if existing.config_hash == next_hash && matches!(existing.child.try_wait(), Ok(None)) {
             return Ok(());
           }
-          let _ = existing.child.kill();
-          let _ = existing.child.wait();
-          *guard = None;
         }
       }
     }
@@ -2569,17 +2635,31 @@ mod desktop_runtime {
       &chained_entries,
       bypass_iface.as_deref(),
     );
-    let cfg_path = runtime_dir(app)?.join("sing-box-runtime.json");
+    let rdir = runtime_dir(app)?;
+    let cfg_path = rdir.join("sing-box-runtime.json");
+    let staging_path = rdir.join("sing-box-runtime.staging.json");
     let cfg_bytes =
       serde_json::to_vec_pretty(&cfg_json).map_err(|e| format!("序列化 sing-box 配置失败: {e}"))?;
-    std::fs::write(&cfg_path, cfg_bytes)
-      .map_err(|e| format!("写入 sing-box 配置失败: {e}"))?;
+    std::fs::write(&staging_path, &cfg_bytes)
+      .map_err(|e| format!("写入 sing-box 临时配置失败: {e}"))?;
 
-    let mut child = spawn_singbox_process(&bin, &cfg_path)?;
-    if let Err(err) = wait_port_ready(ports[0], &mut child).await {
+    let mut child = match spawn_singbox_process(&bin, &staging_path) {
+      Ok(c) => c,
+      Err(err) => {
+        let _ = std::fs::remove_file(&staging_path);
+        return Err(err);
+      }
+    };
+    if let Err(err) = wait_ports_ready(&ports, &mut child).await {
       let _ = child.kill();
       let _ = child.wait();
+      let _ = std::fs::remove_file(&staging_path);
       return Err(err);
+    }
+
+    if std::fs::rename(&staging_path, &cfg_path).is_err() {
+      let _ = std::fs::write(&cfg_path, &cfg_bytes);
+      let _ = std::fs::remove_file(&staging_path);
     }
 
     let mut next_map: HashMap<String, Vec<PoolLocalNode>> = HashMap::new();
@@ -2611,15 +2691,23 @@ mod desktop_runtime {
     }
     let chain_lock = CHAINED_ACCOUNT_URLS.get_or_init(|| std::sync::RwLock::new(HashMap::new()));
     if let Ok(mut w) = chain_lock.write() {
-      *w = next_chained_map;
+      *w = next_chained_map.clone();
     }
+    crate::proxy_bridge::sync_all_chained_account_upstreams(&next_chained_map);
 
-    let child_lock = CHILD_STATE.get_or_init(|| Mutex::new(None));
-    if let Ok(mut guard) = child_lock.lock() {
-      *guard = Some(ManagedChild {
-        config_hash: next_hash,
-        child,
+    let prev_managed = CHILD_STATE
+      .get_or_init(|| Mutex::new(None))
+      .lock()
+      .ok()
+      .and_then(|mut guard| {
+        guard.replace(ManagedChild {
+          config_hash: next_hash,
+          child,
+        })
       });
+    if let Some(mut old) = prev_managed {
+      let _ = old.child.kill();
+      let _ = old.child.wait();
     }
 
     Ok(())
@@ -3126,15 +3214,96 @@ secret: "my-clash-secret"
       }
     });
     let (groups, nodes) = parse_clash_proxies_payload(&payload);
-    assert_eq!(groups.len(), 2);
+    assert_eq!(groups.len(), 3);
     assert_eq!(groups[0].name, "Proxy");
     assert_eq!(groups[0].now, "JP-01");
     assert_eq!(groups[1].name, "Auto");
+    assert_eq!(groups[2].name, "GLOBAL");
     assert_eq!(nodes.len(), 2);
     assert_eq!(nodes[0].name, "JP-01");
     assert_eq!(nodes[0].delay_ms, Some(45));
     assert_eq!(nodes[1].name, "US-01");
     assert_eq!(nodes[1].delay_ms, Some(168));
+  }
+
+  #[test]
+  fn collect_active_pool_nodes_prioritizes_pinned_node_beyond_limit() {
+    let mut nodes = Vec::new();
+    for idx in 1..=45 {
+      nodes.push(make_node(
+        "vless",
+        format!("Node-{idx:02}"),
+        format!("n{idx}.example.com"),
+        443,
+        json!({ "type": "vless", "server": format!("n{idx}.example.com"), "server_port": 443 }),
+      ));
+    }
+    let pinned_id = nodes[40].id.clone();
+    let pool = ProxyPool {
+      id: "pool_41".to_string(),
+      name: "45Nodes".to_string(),
+      proxies: Vec::new(),
+      timezone: None,
+      subscription_url: None,
+      node_filter: None,
+      subscription_nodes: nodes,
+      subscription_updated_at_ms: None,
+      bypass_tun: true,
+      dynamic_rotating: false,
+      updated_at_ms: 0,
+    };
+    let mut pinned = HashSet::new();
+    pinned.insert(pinned_id.as_str());
+    let active = collect_active_pool_nodes_prioritized(&pool, &pinned);
+    assert_eq!(active.len(), MAX_ACTIVE_NODES_PER_POOL);
+    assert_eq!(active[0].id, pinned_id);
+  }
+
+  #[test]
+  fn resolve_relay_outbound_rejects_deleted_manual_or_disabled_pinned_node() {
+    let nodes = parse_subscription_content(
+      "vless://11111111-2222-3333-4444-555555555555@a.example.com:443#N1",
+    )
+    .unwrap();
+    let pool = ProxyPool {
+      id: "pool_relay_strict".to_string(),
+      name: "StrictPool".to_string(),
+      proxies: vec!["http://127.0.0.1:8888".to_string()],
+      timezone: None,
+      subscription_url: None,
+      node_filter: None,
+      subscription_nodes: nodes,
+      subscription_updated_at_ms: None,
+      bypass_tun: true,
+      dynamic_rotating: false,
+      updated_at_ms: 0,
+    };
+    let deleted_manual = crate::storage::RelayProxyConfig {
+      enabled: true,
+      pool_id: Some("pool_relay_strict".to_string()),
+      node_id: Some("manual:http://127.0.0.1:9999".to_string()),
+      manual_url: None,
+      bypass_tun: true,
+    };
+    assert!(resolve_relay_outbound(&deleted_manual, std::slice::from_ref(&pool)).is_none());
+
+    let missing_sub = crate::storage::RelayProxyConfig {
+      enabled: true,
+      pool_id: Some("pool_relay_strict".to_string()),
+      node_id: Some("missing-node-id".to_string()),
+      manual_url: None,
+      bypass_tun: true,
+    };
+    assert!(resolve_relay_outbound(&missing_sub, std::slice::from_ref(&pool)).is_none());
+
+    let auto_relay = crate::storage::RelayProxyConfig {
+      enabled: true,
+      pool_id: Some("pool_relay_strict".to_string()),
+      node_id: None,
+      manual_url: None,
+      bypass_tun: true,
+    };
+    assert!(resolve_relay_outbound(&auto_relay, &[pool]).is_some());
   }
 
   #[test]

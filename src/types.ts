@@ -396,6 +396,7 @@ export interface AccountRecord {
   cookieExpiresAtMs: number | null;
   cookieSessionOnly: boolean;
   lightweightChat?: boolean;
+  keepReady?: boolean;
   cueAgents?: CueAgentProfile[];
   activeCueAgentUid?: string | null;
 }
@@ -597,6 +598,26 @@ export interface CueDirectChatRecord {
   messages: GroupChatMessage[];
 }
 
+export type KeepReadyState = "idle" | "waiting" | "ready" | "failed";
+
+export interface AccountKeepReadyStatus {
+  providerId: ProviderId;
+  uuid: string;
+  enabled: boolean;
+  state: KeepReadyState;
+  detail?: string | null;
+}
+
+export interface AccountActiveRoute {
+  providerId: ProviderId;
+  uuid: string;
+  displayLabel: string;
+  actualProxy?: string | null;
+  failoverActive: boolean;
+  poolId?: string | null;
+  nodeId?: string | null;
+}
+
 export interface AccountPageError {
   providerId: ProviderId;
   uuid: string;
@@ -636,6 +657,8 @@ export interface ManagerSnapshot {
   notes?: NoteRecord[];
   scheduledTasks?: ScheduledTaskRecord[];
   selfHostedSyncStatus?: SelfHostedSyncStatus;
+  keepReadyStatuses?: AccountKeepReadyStatus[];
+  activeRoutes?: AccountActiveRoute[];
 }
 
 export type ScheduledTaskSchedule =

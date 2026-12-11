@@ -20,7 +20,7 @@ impl SessionManager {
       return Err("端口号须在 1024 ~ 65535 之间".to_string());
     }
     let clamped_steps = max_agent_steps.clamp(1, 30);
-    let (next_cfg, snap) = {
+    let (next_cfg, save_rev, snap) = {
       let mut locked = self.inner.lock().await;
       let mut cfg = locked.store.settings.browser_bridge.clone();
       cfg.enabled = enabled;
@@ -31,11 +31,12 @@ impl SessionManager {
         cfg.token = crate::browser_bridge::generate_bridge_token();
       }
       locked.store.settings.browser_bridge = cfg.clone();
-      save_store_atomic(&locked.store_path, &locked.store)?;
+      let save_rev = self.bump_store_disk_revision();
       self.mark_store_dirty();
       let snap = Self::snapshot_from_locked(&locked);
-      (cfg, snap)
+      (cfg, save_rev, snap)
     };
+    self.persist_store_serialized(save_rev).await?;
 
     self.emit_snapshot(app, &snap);
     self
@@ -327,7 +328,11 @@ impl SessionManager {
     &self,
     app: &AppHandle,
   ) {
-    let (is_follow, proxy_opt, labels, needs_windows_rebuild) = {
+    let rebuild_seq = self
+      .builtin_browser_proxy_rebuild_seq
+      .fetch_add(1, Ordering::SeqCst)
+      + 1;
+    let (is_follow, proxy_res, labels, needs_windows_rebuild) = {
       let locked = self.inner.lock().await;
       let follow = locked
         .store
@@ -339,41 +344,63 @@ impl SessionManager {
         return;
       }
       let active_key = locked.active_slot.as_ref().map(|s| &s.account_key);
-      let proxy = Self::resolve_builtin_browser_proxy_locked(&locked.store, active_key)
-        .ok()
-        .flatten();
-      let desired_str = proxy.as_ref().map(|u| u.to_string());
+      let proxy_res = Self::resolve_builtin_browser_proxy_locked(&locked.store, active_key);
+      let desired_str = match &proxy_res {
+        Ok(Some(u)) => Some(u.to_string()),
+        Ok(None) => None,
+        Err(_) => Some("__proxy_error__".to_string()),
+      };
       let changed = locked.builtin_browser_applied_proxy != desired_str;
       let labs: Vec<String> = locked
         .builtin_browser_tabs
         .iter()
         .map(|t| t.label.clone())
         .collect();
-      (follow, proxy, labs, changed)
+      (follow, proxy_res, labs, changed)
     };
     if !is_follow || !needs_windows_rebuild {
       return;
     }
+    let proxy_opt = match proxy_res {
+      Ok(p) => p,
+      Err(err) => {
+        let snap = {
+          let mut locked = self.inner.lock().await;
+          locked.builtin_browser_applied_proxy = None;
+          locked.notice = Some(format!("内置浏览器切换账号代理失败，已阻止直连：{err}"));
+          Self::snapshot_from_locked(&locked)
+        };
+        self.emit_snapshot(app, &snap);
+        return;
+      }
+    };
     #[cfg(target_os = "macos")]
     {
       for lbl in labels {
         if let Some(wv) = app.get_webview(&lbl) {
-          let _ = crate::platform::configure_desktop_proxy(&wv, proxy_opt.clone()).await;
+          if let Err(err) = crate::platform::configure_desktop_proxy(&wv, proxy_opt.clone()).await {
+            let mut locked = self.inner.lock().await;
+            locked.builtin_browser_applied_proxy = None;
+            locked.notice = Some(format!("内置浏览器应用代理失败：{err}"));
+            return;
+          }
           break;
         }
       }
-      let mut locked = self.inner.lock().await;
-      locked.builtin_browser_applied_proxy = proxy_opt.map(|u| u.to_string());
+      if self.builtin_browser_proxy_rebuild_seq.load(Ordering::SeqCst) == rebuild_seq {
+        let mut locked = self.inner.lock().await;
+        locked.builtin_browser_applied_proxy = proxy_opt.map(|u| u.to_string());
+      }
     }
     #[cfg(windows)]
     {
       let _ = labels;
       self
-        .rebuild_windows_builtin_browser_tabs(app, proxy_opt.as_ref())
+        .rebuild_windows_builtin_browser_tabs(app, proxy_opt.as_ref(), rebuild_seq)
         .await;
     }
     #[cfg(not(any(target_os = "macos", windows)))]
-    let _ = (app, proxy_opt, labels);
+    let _ = (app, proxy_opt, labels, rebuild_seq);
   }
 
   #[cfg(windows)]
@@ -381,10 +408,13 @@ impl SessionManager {
     &self,
     app: &AppHandle,
     proxy_url: Option<&Url>,
+    rebuild_seq: u64,
   ) {
     let (old_tabs, active_prev_id, rect, dir, zoom) = {
       let locked = self.inner.lock().await;
-      if locked.builtin_browser_tabs.is_empty() {
+      if self.builtin_browser_proxy_rebuild_seq.load(Ordering::SeqCst) != rebuild_seq
+        || locked.builtin_browser_tabs.is_empty()
+      {
         return;
       }
       (
@@ -397,6 +427,9 @@ impl SessionManager {
     };
     let mut scroll_positions: Vec<(f64, f64)> = Vec::with_capacity(old_tabs.len());
     for tab in &old_tabs {
+      if self.builtin_browser_proxy_rebuild_seq.load(Ordering::SeqCst) != rebuild_seq {
+        return;
+      }
       let pos = if let Some(wv) = app.get_webview(&tab.label) {
         crate::builtin_browser::eval_webview_json(
           &wv,
@@ -417,6 +450,9 @@ impl SessionManager {
       };
       scroll_positions.push(pos);
     }
+    if self.builtin_browser_proxy_rebuild_seq.load(Ordering::SeqCst) != rebuild_seq {
+      return;
+    }
     for tab in &old_tabs {
       if let Some(wv) = app.get_webview(&tab.label) {
         let _ = wv.hide();
@@ -425,9 +461,25 @@ impl SessionManager {
     }
     let (px, py, pw, ph) = rect.unwrap_or((420.0, 52.0, 760.0, 680.0));
     let mut rebuilt: Vec<BuiltinBrowserTabEntry> = Vec::with_capacity(old_tabs.len());
+    let mut recoverable: Vec<(String, String)> = Vec::new();
     let mut next_active = None;
     let mut restore_targets: Vec<(String, f64, f64)> = Vec::new();
+    let mut first_err: Option<String> = None;
+
+    let close_created_orphans = |tabs: &[BuiltinBrowserTabEntry]| {
+      for entry in tabs {
+        if let Some(wv) = app.get_webview(&entry.label) {
+          let _ = wv.hide();
+          let _ = wv.close();
+        }
+      }
+    };
+
     for (idx, tab) in old_tabs.into_iter().enumerate() {
+      if self.builtin_browser_proxy_rebuild_seq.load(Ordering::SeqCst) != rebuild_seq {
+        close_created_orphans(&rebuilt);
+        return;
+      }
       let seq = {
         let mut locked = self.inner.lock().await;
         let s = locked.builtin_browser_next_tab_seq.max(1);
@@ -436,42 +488,98 @@ impl SessionManager {
       };
       let new_id = format!("tab_{seq}");
       let new_label = format!("builtin_browser_tab_{seq}");
-      if active_prev_id.as_deref() == Some(tab.id.as_str()) {
-        next_active = Some(new_id.clone());
-      }
       let (sx, sy) = scroll_positions.get(idx).copied().unwrap_or((0.0, 0.0));
-      let _ = crate::builtin_browser::create_builtin_browser_tab_webview(
-        app,
-        &dir,
-        &new_id,
-        &new_label,
-        tauri::LogicalPosition::new(px.max(0.0), py.max(0.0)),
-        tauri::LogicalSize::new(pw.max(41.0), ph.max(41.0)),
-        Some(&tab.url),
-        proxy_url,
-        zoom,
-      )
-      .await;
-      if sx > 2.0 || sy > 2.0 {
-        restore_targets.push((new_label.clone(), sx, sy));
+      let mut created_ok = false;
+      for attempt in 0..4u32 {
+        if self.builtin_browser_proxy_rebuild_seq.load(Ordering::SeqCst) != rebuild_seq {
+          close_created_orphans(&rebuilt);
+          return;
+        }
+        match crate::builtin_browser::create_builtin_browser_tab_webview(
+          app,
+          &dir,
+          &new_id,
+          &new_label,
+          tauri::LogicalPosition::new(px.max(0.0), py.max(0.0)),
+          tauri::LogicalSize::new(pw.max(41.0), ph.max(41.0)),
+          Some(&tab.url),
+          proxy_url,
+          zoom,
+        )
+        .await
+        {
+          Ok(_) => {
+            created_ok = true;
+            break;
+          }
+          Err(err) => {
+            if attempt < 3 && platform::windows_webview_options_in_use(&err) {
+              tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+              continue;
+            }
+            if first_err.is_none() {
+              first_err = Some(err);
+            }
+            break;
+          }
+        }
       }
-      rebuilt.push(BuiltinBrowserTabEntry {
-        id: new_id,
-        label: new_label,
-        url: tab.url,
-        title: tab.title,
-      });
+      if self.builtin_browser_proxy_rebuild_seq.load(Ordering::SeqCst) != rebuild_seq {
+        if created_ok {
+          if let Some(wv) = app.get_webview(&new_label) {
+            let _ = wv.hide();
+            let _ = wv.close();
+          }
+        }
+        close_created_orphans(&rebuilt);
+        return;
+      }
+      if created_ok {
+        if active_prev_id.as_deref() == Some(tab.id.as_str()) {
+          next_active = Some(new_id.clone());
+        }
+        if sx > 2.0 || sy > 2.0 {
+          restore_targets.push((new_label.clone(), sx, sy));
+        }
+        rebuilt.push(BuiltinBrowserTabEntry {
+          id: new_id,
+          label: new_label,
+          url: tab.url,
+          title: tab.title,
+        });
+      } else {
+        recoverable.push((tab.url, tab.title));
+      }
     }
-    let bb_state = {
+    let (bb_state, err_snap) = {
       let mut locked = self.inner.lock().await;
+      if self.builtin_browser_proxy_rebuild_seq.load(Ordering::SeqCst) != rebuild_seq {
+        drop(locked);
+        close_created_orphans(&rebuilt);
+        return;
+      }
       locked.builtin_browser_tabs = rebuilt;
+      locked.builtin_browser_recoverable_tabs = recoverable.clone();
       locked.builtin_browser_active_tab_id = next_active.or_else(|| {
         locked.builtin_browser_tabs.first().map(|t| t.id.clone())
       });
-      locked.builtin_browser_applied_proxy = proxy_url.map(|u| u.to_string());
+      locked.builtin_browser_applied_proxy = if first_err.is_none() {
+        proxy_url.map(|u| u.to_string())
+      } else {
+        None
+      };
+      let es = if let Some(ref err) = first_err {
+        locked.notice = Some(format!("内置浏览器重建部分失败（已保留可恢复标签）：{err}"));
+        Some(Self::snapshot_from_locked(&locked))
+      } else {
+        None
+      };
       Self::apply_desktop_layout_locked(app, &locked);
-      Self::builtin_browser_state_from_locked(&locked)
+      (Self::builtin_browser_state_from_locked(&locked), es)
     };
+    if let Some(snap) = err_snap {
+      self.emit_snapshot(app, &snap);
+    }
     let _ = app.emit_to("manager", "builtin-browser-state", &bb_state);
     if !restore_targets.is_empty() {
       let app_sc = app.clone();
@@ -557,45 +665,63 @@ impl SessionManager {
     let _ = skip_noop;
 
     if need_create_tab {
-      let (tab_id, tab_label, init_url) = {
+      let recoverable_list = {
         let mut locked = self.inner.lock().await;
-        let seq = locked.builtin_browser_next_tab_seq.max(1);
-        locked.builtin_browser_next_tab_seq = seq + 1;
-        let tid = format!("tab_{seq}");
-        let lbl = format!("builtin_browser_tab_{seq}");
+        if url.as_deref().map(str::trim).is_some_and(|s| !s.is_empty()) {
+          locked.builtin_browser_recoverable_tabs.clear();
+          Vec::new()
+        } else {
+          std::mem::take(&mut locked.builtin_browser_recoverable_tabs)
+        }
+      };
+      let targets_to_create: Vec<(String, String)> = if !recoverable_list.is_empty() {
+        recoverable_list
+      } else {
         let start = url
           .as_deref()
           .map(str::trim)
           .filter(|s| !s.is_empty())
           .and_then(|u| crate::builtin_browser::normalize_browser_url(u).ok())
           .unwrap_or_else(|| crate::builtin_browser::DEFAULT_BUILTIN_BROWSER_URL.to_string());
-        locked.builtin_browser_tabs.push(BuiltinBrowserTabEntry {
-          id: tid.clone(),
-          label: lbl.clone(),
-          url: start.clone(),
-          title: "新标签页".to_string(),
-        });
-        locked.builtin_browser_active_tab_id = Some(tid.clone());
-        locked.builtin_browser_applied_proxy = proxy_url.as_ref().map(|u| u.to_string());
-        (tid, lbl, start)
+        vec![(start, "新标签页".to_string())]
       };
-      if let Err(err) = crate::builtin_browser::create_builtin_browser_tab_webview(
-        app,
-        &app_data_dir,
-        &tab_id,
-        &tab_label,
-        tauri::LogicalPosition::new(x.max(0.0), y.max(0.0)),
-        tauri::LogicalSize::new(width.max(41.0), height.max(41.0)),
-        Some(&init_url),
-        proxy_url.as_ref(),
-        zoom_factor,
-      )
-      .await
-      {
-        let mut locked = self.inner.lock().await;
-        locked.builtin_browser_tabs.retain(|t| t.id != tab_id);
-        locked.builtin_browser_active_tab_id = None;
-        return Err(err);
+      for (target_u, target_title) in targets_to_create {
+        let (tab_id, tab_label) = {
+          let mut locked = self.inner.lock().await;
+          let seq = locked.builtin_browser_next_tab_seq.max(1);
+          locked.builtin_browser_next_tab_seq = seq + 1;
+          let tid = format!("tab_{seq}");
+          let lbl = format!("builtin_browser_tab_{seq}");
+          locked.builtin_browser_tabs.push(BuiltinBrowserTabEntry {
+            id: tid.clone(),
+            label: lbl.clone(),
+            url: target_u.clone(),
+            title: target_title,
+          });
+          locked.builtin_browser_active_tab_id = Some(tid.clone());
+          locked.builtin_browser_applied_proxy = proxy_url.as_ref().map(|u| u.to_string());
+          (tid, lbl)
+        };
+        if let Err(err) = crate::builtin_browser::create_builtin_browser_tab_webview(
+          app,
+          &app_data_dir,
+          &tab_id,
+          &tab_label,
+          tauri::LogicalPosition::new(x.max(0.0), y.max(0.0)),
+          tauri::LogicalSize::new(width.max(41.0), height.max(41.0)),
+          Some(&target_u),
+          proxy_url.as_ref(),
+          zoom_factor,
+        )
+        .await
+        {
+          let mut locked = self.inner.lock().await;
+          locked.builtin_browser_tabs.retain(|t| t.id != tab_id);
+          locked.builtin_browser_active_tab_id =
+            locked.builtin_browser_tabs.first().map(|t| t.id.clone());
+          locked.builtin_browser_applied_proxy = None;
+          return Err(err);
+        }
       }
     } else if visible {
       if let (Some(lbl), Some(raw_url)) = (
@@ -876,7 +1002,7 @@ impl SessionManager {
     } else {
       proxy_mode.trim().to_string()
     };
-    let (proxy_url, old_tabs) = {
+    let (proxy_url, old_tabs, save_rev, prev_mode) = {
       let mut locked = self.inner.lock().await;
       let prev_mode = locked.store.settings.builtin_browser_proxy_mode.clone();
       locked.store.settings.builtin_browser_proxy_mode = clean_mode.clone();
@@ -888,10 +1014,15 @@ impl SessionManager {
           return Err(err);
         }
       };
-      save_store_atomic(&locked.store_path, &locked.store)?;
+      let save_rev = self.bump_store_disk_revision();
       self.mark_store_dirty();
-      (resolved, locked.builtin_browser_tabs.clone())
+      (resolved, locked.builtin_browser_tabs.clone(), save_rev, prev_mode)
     };
+    if let Err(err) = self.persist_store_serialized(save_rev).await {
+      let mut locked = self.inner.lock().await;
+      locked.store.settings.builtin_browser_proxy_mode = prev_mode;
+      return Err(err);
+    }
 
     #[cfg(target_os = "macos")]
     {
@@ -908,8 +1039,12 @@ impl SessionManager {
     #[cfg(windows)]
     {
       let _ = old_tabs;
+      let rebuild_seq = self
+        .builtin_browser_proxy_rebuild_seq
+        .fetch_add(1, Ordering::SeqCst)
+        + 1;
       self
-        .rebuild_windows_builtin_browser_tabs(app, proxy_url.as_ref())
+        .rebuild_windows_builtin_browser_tabs(app, proxy_url.as_ref(), rebuild_seq)
         .await;
       let mut locked = self.inner.lock().await;
       locked.notice = Some("已切换内置浏览器代理并恢复各标签页滚动位置".to_string());
@@ -1147,7 +1282,7 @@ impl SessionManager {
       .map(|s| s.chars().take(240).collect::<String>());
     let mins = every_mins.clamp(1, 10_080);
 
-    let (task_id, snap) = {
+    let (task_id, save_rev, snap) = {
       let mut locked = self.inner.lock().await;
       let default_key = locked
         .active_slot
@@ -1191,11 +1326,12 @@ impl SessionManager {
           notify_im_channels: notify_im,
           created_at_ms: now_ms(),
         });
-      save_store_atomic(&locked.store_path, &locked.store)?;
+      let save_rev = self.bump_store_disk_revision();
       self.mark_store_dirty();
       locked.notice = Some("已加入网页定时巡检".to_string());
-      (tid, Self::snapshot_from_locked(&locked))
+      (tid, save_rev, Self::snapshot_from_locked(&locked))
     };
+    self.persist_store_serialized(save_rev).await?;
     self.emit_snapshot(app, &snap);
 
     let mgr_bg = Arc::clone(self);
@@ -1971,7 +2107,7 @@ impl SessionManager {
     keyword: &str,
   ) -> Result<(String, String), String> {
     let needle = keyword.trim().to_ascii_lowercase();
-    let (gid, gname, snap) = {
+    let (gid, gname, save_rev, snap) = {
       let mut locked = self.inner.lock().await;
       let matched = locked
         .store
@@ -1996,10 +2132,11 @@ impl SessionManager {
         .ok_or_else(|| "未找到对应的消息通道".to_string())?;
       ch.target_kind = crate::storage::ImChannelTargetKind::Group;
       ch.target_group_id = Some(matched.0.clone());
-      save_store_atomic(&locked.store_path, &locked.store)?;
+      let save_rev = self.bump_store_disk_revision();
       self.mark_store_dirty();
-      (matched.0, matched.1, Self::snapshot_from_locked(&locked))
+      (matched.0, matched.1, save_rev, Self::snapshot_from_locked(&locked))
     };
+    self.persist_store_serialized(save_rev).await?;
     self.emit_snapshot(app, &snap);
     Ok((gid, gname))
   }
@@ -2046,7 +2183,7 @@ impl SessionManager {
     if needle.is_empty() {
       return Err("请指定账号别名或平台名".to_string());
     }
-    let (acc_key, display, snap) = {
+    let (acc_key, display, save_rev, snap) = {
       let mut locked = self.inner.lock().await;
       let mut candidates: Vec<(AccountKey, String, bool, bool)> = Vec::new();
       for acc in &locked.store.accounts {
@@ -2100,10 +2237,11 @@ impl SessionManager {
         .ok_or_else(|| "未找到对应的消息通道".to_string())?;
       ch.target_kind = crate::storage::ImChannelTargetKind::Direct;
       ch.target_account = Some(key.clone());
-      save_store_atomic(&locked.store_path, &locked.store)?;
+      let save_rev = self.bump_store_disk_revision();
       self.mark_store_dirty();
-      (key, display, Self::snapshot_from_locked(&locked))
+      (key, display, save_rev, Self::snapshot_from_locked(&locked))
     };
+    self.persist_store_serialized(save_rev).await?;
     self.emit_snapshot(app, &snap);
     Ok((acc_key, display))
   }
@@ -2414,7 +2552,7 @@ impl SessionManager {
       }
     }
 
-    let (all_channels, snap) = {
+    let (all_channels, save_rev, snap) = {
       let mut locked = self.inner.lock().await;
       let existing_buf = locked
         .store
@@ -2438,12 +2576,13 @@ impl SessionManager {
       } else {
         locked.store.settings.im_channels.push(channel);
       }
-      save_store_atomic(&locked.store_path, &locked.store)?;
+      let save_rev = self.bump_store_disk_revision();
       self.mark_store_dirty();
       let list = locked.store.settings.im_channels.clone();
       let snap = Self::snapshot_from_locked(&locked);
-      (list, snap)
+      (list, save_rev, snap)
     };
+    self.persist_store_serialized(save_rev).await?;
 
     self.emit_snapshot(app, &snap);
     self
@@ -2460,19 +2599,20 @@ impl SessionManager {
     channel_id: String,
   ) -> Result<(ManagerSnapshot, Vec<crate::storage::ImChannelRuntimeStatus>), String> {
     let trimmed = channel_id.trim().to_string();
-    let (all_channels, snap) = {
+    let (all_channels, save_rev, snap) = {
       let mut locked = self.inner.lock().await;
       let before = locked.store.settings.im_channels.len();
       locked.store.settings.im_channels.retain(|c| c.id != trimmed);
       if locked.store.settings.im_channels.len() == before {
         return Err("未找到对应的外部消息通道".to_string());
       }
-      save_store_atomic(&locked.store_path, &locked.store)?;
+      let save_rev = self.bump_store_disk_revision();
       self.mark_store_dirty();
       let list = locked.store.settings.im_channels.clone();
       let snap = Self::snapshot_from_locked(&locked);
-      (list, snap)
+      (list, save_rev, snap)
     };
+    self.persist_store_serialized(save_rev).await?;
 
     self.emit_snapshot(app, &snap);
     self
@@ -2545,14 +2685,15 @@ impl SessionManager {
             saved_title = existing.title.clone();
           }
           Self::sort_notes_vec(&mut locked.store.notes);
-          save_store_atomic(&locked.store_path, &locked.store)?;
+          let save_rev = self.bump_store_disk_revision();
           self.mark_store_dirty();
-          Some((tid, saved_title, Self::snapshot_from_locked(&locked)))
+          Some((tid, saved_title, save_rev, Self::snapshot_from_locked(&locked)))
         } else {
           None
         }
       };
-      if let Some((tid, saved_title, snap)) = appended {
+      if let Some((tid, saved_title, save_rev, snap)) = appended {
+        self.persist_store_serialized(save_rev).await?;
         self.emit_snapshot(app, &snap);
         return Ok((tid, saved_title));
       }
@@ -2643,14 +2784,15 @@ impl SessionManager {
       let mut locked = self.inner.lock().await;
       let mutated = Self::resolve_single_note_action_locked(&mut locked.store, record, approve)?;
       if mutated {
-        save_store_atomic(&locked.store_path, &locked.store)?;
+        let save_rev = self.bump_store_disk_revision();
         self.mark_store_dirty();
-        Some(Self::snapshot_from_locked(&locked))
+        Some((save_rev, Self::snapshot_from_locked(&locked)))
       } else {
         None
       }
     };
-    if let Some(snap) = snap_opt {
+    if let Some((save_rev, snap)) = snap_opt {
+      self.persist_store_serialized(save_rev).await?;
       self.emit_snapshot(app, &snap);
     }
     Ok(())
@@ -2662,13 +2804,14 @@ impl SessionManager {
     app: &AppHandle,
     record: &mut AiNoteActionRecord,
   ) -> Result<(), String> {
-    let snap = {
+    let (save_rev, snap) = {
       let mut locked = self.inner.lock().await;
       Self::undo_single_note_action_locked(&mut locked.store, record)?;
-      save_store_atomic(&locked.store_path, &locked.store)?;
+      let save_rev = self.bump_store_disk_revision();
       self.mark_store_dirty();
-      Self::snapshot_from_locked(&locked)
+      (save_rev, Self::snapshot_from_locked(&locked))
     };
+    self.persist_store_serialized(save_rev).await?;
     self.emit_snapshot(app, &snap);
     Ok(())
   }

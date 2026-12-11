@@ -70,6 +70,8 @@ pub struct WebDavConfig {
   pub sync_device_id: String,
   #[serde(default)]
   pub sync_events_cursor: u64,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub sync_failed_event_seq: Option<u64>,
   #[serde(default = "default_true")]
   pub sync_realtime_enabled: bool,
   #[serde(default)]
@@ -91,6 +93,8 @@ pub struct WebDavConfig {
   #[serde(default)]
   pub last_remote_exported_at_ms: u64,
   #[serde(default)]
+  pub last_remote_snapshot_revision: Option<u64>,
+  #[serde(default)]
   pub last_sync_status: String,
 }
 
@@ -108,6 +112,7 @@ impl Default for WebDavConfig {
       slot_id: "default".to_string(),
       sync_device_id: String::new(),
       sync_events_cursor: 0,
+      sync_failed_event_seq: None,
       sync_realtime_enabled: true,
       auto_sync_enabled: false,
       auto_pull_on_startup: true,
@@ -118,6 +123,7 @@ impl Default for WebDavConfig {
       sync_passphrase: String::new(),
       last_sync_at_ms: 0,
       last_remote_exported_at_ms: 0,
+      last_remote_snapshot_revision: None,
       last_sync_status: String::new(),
     }
   }
@@ -610,6 +616,10 @@ pub struct AccountRecord {
   pub cookie_session_only: bool,
   #[serde(default)]
   pub lightweight_chat: bool,
+  #[serde(default)]
+  pub keep_ready: bool,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub keep_ready_updated_at_ms: Option<u64>,
   #[serde(default, skip_serializing_if = "Vec::is_empty")]
   pub cue_agents: Vec<CueAgentProfile>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1427,6 +1437,15 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
         .or_else(|| item_obj.get("lightweight_chat"))
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
+      let keep_ready = item_obj
+        .get("keepReady")
+        .or_else(|| item_obj.get("keep_ready"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+      let keep_ready_updated_at_ms = item_obj
+        .get("keepReadyUpdatedAtMs")
+        .or_else(|| item_obj.get("keep_ready_updated_at_ms"))
+        .and_then(|v| v.as_u64());
       if cookie_expires_at_ms.is_some() {
         cookie_session_only = false;
       }
@@ -1519,6 +1538,8 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
         cookie_expires_at_ms,
         cookie_session_only,
         lightweight_chat,
+        keep_ready,
+        keep_ready_updated_at_ms,
         cue_agents,
         active_cue_agent_uid,
       });
@@ -1782,6 +1803,13 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
         settings.webdav.sync_events_cursor = v;
       }
       if let Some(v) = webdav_obj
+        .get("syncFailedEventSeq")
+        .or_else(|| webdav_obj.get("sync_failed_event_seq"))
+        .and_then(|v| v.as_u64())
+      {
+        settings.webdav.sync_failed_event_seq = Some(v);
+      }
+      if let Some(v) = webdav_obj
         .get("syncRealtimeEnabled")
         .or_else(|| webdav_obj.get("sync_realtime_enabled"))
         .and_then(|v| v.as_bool())
@@ -1858,6 +1886,13 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
         .and_then(|v| v.as_u64())
       {
         settings.webdav.last_remote_exported_at_ms = v;
+      }
+      if let Some(v) = webdav_obj
+        .get("lastRemoteSnapshotRevision")
+        .or_else(|| webdav_obj.get("last_remote_snapshot_revision"))
+        .and_then(|v| v.as_u64())
+      {
+        settings.webdav.last_remote_snapshot_revision = Some(v);
       }
       if let Some(v) = webdav_obj
         .get("lastSyncStatus")
@@ -3713,6 +3748,8 @@ mod tests {
       cookie_expires_at_ms: None,
       cookie_session_only: false,
       lightweight_chat: false,
+      keep_ready: false,
+      keep_ready_updated_at_ms: None,
       cue_agents: Vec::new(),
       active_cue_agent_uid: None,
     });

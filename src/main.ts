@@ -96,10 +96,12 @@ import {
   renderProviderLogo,
   renderUserAvatarHtml,
   resolveAccountAvatarUrl,
+  resolveAccountKeepReadyBadge,
   resolveGroupMessageSenderName,
   resolveMemberCategory,
   resolveMemberMeta,
   sameAccountKey,
+  sanitizeProxyDisplay,
   shouldShowChatTimeDivider,
   supportsAccountProxy,
 } from "./utils/accountHelpers";
@@ -227,22 +229,58 @@ function resolvePoolNodeDisplayName(pool: ProxyPool, nodeId: string | null | und
   const clean = (nodeId ?? "").trim();
   if (!clean) return null;
   if (clean.startsWith("manual:")) {
-    return clean.slice("manual:".length);
+    return sanitizeProxyDisplay(clean.slice("manual:".length));
   }
   const found = (pool.subscriptionNodes ?? []).find((n) => n.enabled && n.id === clean);
   return found ? found.name : null;
 }
 
+function hashPoolNodeIndex(accountUuid: string, len: number): number {
+  if (len <= 0) return 0;
+  let hash = 14695981039346656037n;
+  const bytes = new TextEncoder().encode(accountUuid);
+  for (const b of bytes) {
+    hash ^= BigInt(b);
+    hash = (hash * 1099511628211n) & 0xffffffffffffffffn;
+  }
+  return Number(hash % BigInt(len));
+}
+
 function resolveAccountPoolSummary(
   snapshot: ManagerSnapshot,
   acc: AccountRecord
-): { poolName: string; pinnedNodeName: string | null } | null {
+): {
+  poolName: string;
+  pinnedNodeName: string | null;
+  resolvedNodeName: string | null;
+  isAuto: boolean;
+  failoverActive?: boolean;
+} | null {
   if (!acc.proxyPoolId) return null;
   const pool = (snapshot.proxyPools ?? []).find((pl) => pl.id === acc.proxyPoolId);
   if (!pool) return null;
+  const pinnedNodeName = resolvePoolNodeDisplayName(pool, acc.proxyPoolNodeId);
+  const activeRoute = (snapshot.activeRoutes ?? []).find(
+    (r) => r.providerId === acc.providerId && r.uuid === acc.uuid && r.poolId === pool.id
+  );
+  const candidates: string[] = [
+    ...(pool.proxies ?? []).map((p) => sanitizeProxyDisplay(p)),
+    ...(pool.subscriptionNodes ?? []).filter((n) => n.enabled).map((n) => n.name),
+  ];
+  const liveNodeName =
+    activeRoute?.displayLabel.startsWith(`${pool.name} · `)
+      ? activeRoute.displayLabel.slice(`${pool.name} · `.length)
+      : null;
+  const resolvedNodeName =
+    liveNodeName ??
+    pinnedNodeName ??
+    (candidates.length > 0 ? candidates[hashPoolNodeIndex(acc.uuid, candidates.length)] : null);
   return {
     poolName: pool.name,
-    pinnedNodeName: resolvePoolNodeDisplayName(pool, acc.proxyPoolNodeId),
+    pinnedNodeName,
+    resolvedNodeName,
+    isAuto: pinnedNodeName === null,
+    failoverActive: activeRoute?.failoverActive ?? false,
   };
 }
 
@@ -263,6 +301,46 @@ function resolveProxyPoolTestProviderId(
   return fallback;
 }
 
+function patchProxyHealthDotsInDom(list: AccountProxyHealthResult[]): void {
+  if (list.length === 0) return;
+  for (const item of list) {
+    const sel = `.wx-chat-row[data-provider-id="${CSS.escape(item.providerId)}"][data-switch-uuid="${CSS.escape(item.uuid)}"]`;
+    const row = document.querySelector<HTMLElement>(sel);
+    if (!row) continue;
+    const top = row.querySelector<HTMLElement>(".wx-chat-top");
+    if (!top) continue;
+    const existing = top.querySelector<HTMLElement>(".wx-proxy-dot");
+    if (!item.configured) {
+      existing?.remove();
+      continue;
+    }
+    const dotCls = !item.ok
+      ? "is-err"
+      : typeof item.latencyMs === "number" && item.latencyMs < 1200
+        ? "is-fast"
+        : "is-mid";
+    const dotTitle = item.ok
+      ? typeof item.latencyMs === "number"
+        ? `${t("代理延迟")} ${item.latencyMs}ms`
+        : t("代理正常")
+      : item.message || t("代理异常");
+    if (existing) {
+      existing.className = `wx-proxy-dot ${dotCls}`;
+      existing.title = dotTitle;
+    } else {
+      const span = document.createElement("span");
+      span.className = `wx-proxy-dot ${dotCls}`;
+      span.title = dotTitle;
+      const nameEl = top.querySelector(".wx-chat-name");
+      if (nameEl) {
+        nameEl.insertAdjacentElement("afterend", span);
+      } else {
+        top.prepend(span);
+      }
+    }
+  }
+}
+
 async function refreshProxyHealth(providerId: ProviderId): Promise<void> {
   if (proxyHealthInFlight) return;
   proxyHealthInFlight = true;
@@ -274,7 +352,11 @@ async function refreshProxyHealth(providerId: ProviderId): Promise<void> {
       proxyHealthMap.set(proxyHealthKey(item.providerId, item.uuid), item);
     }
     if (modal.kind === "none") {
-      rerenderPreservingScroll();
+      if (desktopDrawerOpen) {
+        rerenderPreservingScroll();
+      } else {
+        patchProxyHealthDotsInDom(list);
+      }
     }
   } catch {
   } finally {
@@ -700,17 +782,25 @@ function dismissBuiltinBrowserStatusAction(): void {
   syncBuiltinBrowserLayoutToBackend(true);
 }
 
-function togglePauseBuiltinBrowserTaskAction(): void {
+async function togglePauseBuiltinBrowserTaskAction(): Promise<void> {
   if (!builtinBrowserRunning) return;
-  const nextPaused = !builtinBrowserPaused;
-  builtinBrowserPaused = nextPaused;
-  builtinBrowserStatusText = nextPaused
-    ? t("已暂停操作（点击继续恢复）")
-    : builtinBrowserStep > 0
-      ? t("继续执行（第{0}步）…", builtinBrowserStep)
-      : t("继续执行中…");
-  builtinBrowserStatusError = false;
-  void invoke("builtin_browser_set_paused", { paused: nextPaused }).catch(() => {});
+  const prevPaused = builtinBrowserPaused;
+  const nextPaused = !prevPaused;
+  try {
+    await invoke("builtin_browser_set_paused", { paused: nextPaused });
+    builtinBrowserPaused = nextPaused;
+    builtinBrowserStatusText = nextPaused
+      ? t("已暂停操作（点击继续恢复）")
+      : builtinBrowserStep > 0
+        ? t("继续执行（第{0}步）…", builtinBrowserStep)
+        : t("继续执行中…");
+    builtinBrowserStatusError = false;
+  } catch (err) {
+    builtinBrowserPaused = prevPaused;
+    const msg = err instanceof Error ? err.message : String(err);
+    builtinBrowserStatusText = t("暂停操作失败：{0}", msg);
+    builtinBrowserStatusError = true;
+  }
   syncBuiltinBrowserStatusUi();
 }
 
@@ -2069,7 +2159,7 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
     if (!isMobilePlatform(state.platform) && hasProxy && accHealth) {
       const dotCls = !accHealth.ok
         ? "is-err"
-        : typeof accHealth.latencyMs === "number" && accHealth.latencyMs < 150
+        : typeof accHealth.latencyMs === "number" && accHealth.latencyMs < 1200
           ? "is-fast"
           : "is-mid";
       const dotTitle = accHealth.ok
@@ -2128,6 +2218,10 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
           <div class="wx-chat-body">
             <div class="wx-chat-top">
               <span class="wx-chat-name">${escapeHtml(displayName)}</span>
+              ${(() => {
+                const kr = resolveAccountKeepReadyBadge(state, acc);
+                return kr ? `<span class="${kr.className}" title="${escapeHtml(kr.title)}">${escapeHtml(kr.label)}</span>` : "";
+              })()}
               ${proxyDotHtml}
               <span class="wx-mode-icon-badge ${lightweight ? "proto" : "web"}" title="${escapeHtml(modeTooltip)}">${lightweight ? ICON_BOLT : ICON_GLOBE}</span>
               ${timeText ? `<span class="wx-chat-time">${escapeHtml(timeText)}</span>` : ""}
@@ -2551,13 +2645,19 @@ function renderDesktopDetailDrawer(
   const cookieExp = formatCookieExpiry(acc);
   const poolSummary = resolveAccountPoolSummary(state, acc);
   const drawerHealth = proxyHealthMap.get(proxyHealthKey(acc.providerId, acc.uuid));
+  const safeProxyUrl = sanitizeProxyDisplay(acc.proxyUrl);
   const drawerProxyText = poolSummary
     ? drawerHealth?.routeLabel
       ? drawerHealth.routeLabel
-      : poolSummary.pinnedNodeName
-        ? t("池 · {0} · {1} (固定)", poolSummary.poolName, poolSummary.pinnedNodeName)
+      : poolSummary.resolvedNodeName
+        ? t(
+            "池 · {0} · {1} ({2})",
+            poolSummary.poolName,
+            poolSummary.resolvedNodeName,
+            poolSummary.failoverActive ? t("容灾生效") : poolSummary.isAuto ? t("自动") : t("固定")
+          )
         : t("池 · {0} (自动)", poolSummary.poolName)
-    : acc.proxyUrl || t("直连网络");
+    : safeProxyUrl || t("直连网络");
   const pinId = `acc:${acc.providerId}:${acc.uuid}`;
   const isPinned = desktopPinnedIds.has(pinId);
   const lightweight = usesNativeDirectStage(acc);
@@ -2815,13 +2915,25 @@ function renderDesktopStageArea(
     const quotaState = resolveQuotaState(displayAcc);
     const presence = resolveAccountPresence(state, displayAcc);
     const poolSummary = resolveAccountPoolSummary(state, displayAcc);
+    const activeRoute = (state.activeRoutes ?? []).find(
+      (r) => r.providerId === displayAcc.providerId && r.uuid === displayAcc.uuid
+    );
     const routeLabel = poolSummary
-      ? poolSummary.pinnedNodeName
-        ? t("代理池: {0} · {1}", poolSummary.poolName, poolSummary.pinnedNodeName)
+      ? poolSummary.resolvedNodeName
+        ? poolSummary.failoverActive
+          ? t("节点: {0} (容灾)", poolSummary.resolvedNodeName)
+          : t("节点: {0}", poolSummary.resolvedNodeName)
         : t("代理池: {0}", poolSummary.poolName)
       : displayAcc.proxyUrl
         ? t("独立代理")
         : "";
+    const routeTitle = poolSummary
+      ? poolSummary.resolvedNodeName
+        ? `${poolSummary.poolName} · ${poolSummary.resolvedNodeName} (${
+            poolSummary.failoverActive ? t("容灾切换") : poolSummary.isAuto ? t("自动") : t("固定")
+          })`
+        : poolSummary.poolName
+      : activeRoute?.displayLabel || sanitizeProxyDisplay(displayAcc.proxyUrl);
     const headerQuota = buildSidebarQuotaSummary(displayAcc, presence, quotaState);
     const modeHtml = `<span class="wx-stage-mode-pill webview">${tHtml("网页")}</span>`;
     return `
@@ -2841,7 +2953,7 @@ function renderDesktopStageArea(
                     ? `<span class="wx-stage-quota-pill ${quotaState.status}">${escapeHtml(tBackend(displayAcc.quotaText))}</span>`
                     : ""
             }
-            ${routeLabel ? `<span class="wx-stage-route-pill">${escapeHtml(routeLabel)}</span>` : ""}
+            ${routeLabel ? `<span class="wx-stage-route-pill" title="${escapeHtml(routeTitle)}">${escapeHtml(routeLabel)}</span>` : ""}
           </div>
           <div class="wx-stage-actions">
             ${
@@ -3624,9 +3736,9 @@ function buildCommandPaletteItems(state: ManagerSnapshot, query: string): Comman
       id: `acc:${acc.providerId}:${acc.uuid}`,
       group: t("账号直达"),
       label: `${alias}`,
-      sub: `${provName}${acc.agentName && acc.agentName !== acc.alias ? ` · ${acc.agentName}` : ""}${acc.proxyUrl ? ` · ${acc.proxyUrl}` : ""}`,
+      sub: `${provName}${acc.agentName && acc.agentName !== acc.alias ? ` · ${acc.agentName}` : ""}${acc.proxyUrl ? ` · ${sanitizeProxyDisplay(acc.proxyUrl)}` : ""}`,
       badge: isCur ? t("当前") : quotaSuffix || undefined,
-      searchText: `${alias} ${acc.agentName ?? ""} ${provName} ${prov.name} ${acc.providerId} ${acc.uuid} ${acc.proxyUrl ?? ""}`.toLowerCase(),
+      searchText: `${alias} ${acc.agentName ?? ""} ${provName} ${prov.name} ${acc.providerId} ${acc.uuid} ${sanitizeProxyDisplay(acc.proxyUrl)}`.toLowerCase(),
       run: async () => {
         await switchToAccountAction(acc.providerId, acc.uuid);
       },
@@ -4480,19 +4592,20 @@ function renderAccountRowHtml(
   const health = proxyHealthMap.get(proxyHealthKey(acc.providerId, acc.uuid));
   let proxyBadgeHtml = "";
   if (supportsProxy) {
+    const safeProxy = sanitizeProxyDisplay(acc.proxyUrl);
     if (!hasConfiguredProxy) {
       proxyBadgeHtml = `<span class="proxy-status-icon is-system" title="${tHtml("未配置独立代理（使用系统网络）")}">${ICON_PROXY_STATUS}</span>`;
     } else if (!health) {
-      const label = boundPool ? t("代理池「{0}」检测中…", boundPool.name) : t("独立代理检测中… ({0})", acc.proxyUrl);
+      const label = boundPool ? t("代理池「{0}」检测中…", boundPool.name) : t("独立代理检测中… ({0})", safeProxy);
       proxyBadgeHtml = `<span class="proxy-status-icon is-pending" title="${escapeHtml(label)}">${ICON_PROXY_STATUS}</span>`;
     } else if (health.ok) {
       const msText = typeof health.latencyMs === "number" ? `${health.latencyMs}ms` : t("已连通");
       const label = boundPool
         ? `${health.message}`
-        : t("代理正常 · {0} ({1})", msText, acc.proxyUrl);
+        : t("代理正常 · {0} ({1})", msText, safeProxy);
       proxyBadgeHtml = `<span class="proxy-status-icon is-ok" title="${escapeHtml(label)}">${ICON_PROXY_STATUS}</span>`;
     } else {
-      const label = boundPool ? health.message : t("代理异常 · {0} ({1})", health.message, acc.proxyUrl);
+      const label = boundPool ? health.message : t("代理异常 · {0} ({1})", health.message, safeProxy);
       proxyBadgeHtml = `<span class="proxy-status-icon is-err" title="${escapeHtml(label)}">${ICON_PROXY_STATUS}</span>`;
     }
   }
@@ -4588,6 +4701,10 @@ function renderAccountRowHtml(
           <div class="account-alias-row">
             <span class="account-alias" title="${escapeHtml(localizeAccountAlias(acc.alias))}">${escapeHtml(localizeAccountAlias(acc.alias))}</span>
             ${proxyBadgeHtml}
+            ${(() => {
+              const kr = resolveAccountKeepReadyBadge(state, acc);
+              return kr ? `<span class="${kr.className}" title="${escapeHtml(kr.title)}">${escapeHtml(kr.label)}</span>` : "";
+            })()}
             ${(acc.providerId === "hark" || acc.providerId === "muse" || acc.providerId === "dot") && acc.lightweightChat ? `<span class="proxy-badge lightweight-pill" title="${tHtml("已开启原生轻量单聊")}">${tHtml("轻量")}</span>` : ""}
             ${shortcutHint}
             ${timezoneBadgeHtml}
@@ -5884,7 +6001,7 @@ function renderNativeDirectStageCard(
     : undefined;
   const effectiveProxy = boundPool
     ? t("代理池：{0}", boundPool.name)
-    : acc.proxyUrl ?? "";
+    : sanitizeProxyDisplay(acc.proxyUrl);
   const stageAvatarUrl = resolveAccountAvatarUrl(acc);
   const avatarHtml = stageAvatarUrl
     ? `<img src="${escapeHtml(stageAvatarUrl)}" alt="" class="cue-stage-avatar-img" />`
@@ -7440,6 +7557,60 @@ let lastDesktopRegions: {
   modal: string;
 } | null = null;
 
+const PRESERVED_INPUT_IDS = new Set([
+  "modal-alias-input",
+  "modal-proxy-input",
+  "modal-timezone-input",
+  "modal-shortcut-input",
+  "modal-max-warm-input",
+  "modal-idle-reclaim-input",
+  "modal-sync-interval-input",
+  "modal-im-name-input",
+  "modal-im-whitelist-input",
+  "modal-im-wx-url-input",
+  "modal-im-qq-appid-input",
+  "modal-im-qq-secret-input",
+  "modal-group-name-input",
+  "modal-group-context-input",
+  "modal-skill-name-input",
+  "modal-skill-desc-input",
+  "modal-skill-content-input",
+  "modal-adapters-json-input",
+  "note-title-input",
+  "note-tags-input",
+  "note-content-input",
+  "note-picker-search-input",
+  "notes-mobile-search-input",
+  "ext-agent-name-input",
+  "ext-agent-url-input",
+  "ext-agent-key-input",
+  "ext-agent-model-input",
+  "ext-agent-cmd-input",
+  "ext-agent-args-input",
+  "ext-agent-workdir-input",
+  "group-chat-input",
+  "group-search-input",
+  "cue-direct-input",
+  "direct-search-input",
+  "cue-token-input",
+  "mobile-messages-search",
+  "mobile-contact-search",
+  "desktop-search-input",
+  "custom-site-name",
+  "custom-site-short",
+  "custom-site-url",
+  "custom-site-hosts",
+  "tpl-shortcut-input",
+  "tpl-title-input",
+  "tpl-content-input",
+  "pool-name-input",
+  "pool-proxies-input",
+  "pool-timezone-input",
+  "pool-sub-url-input",
+  "pool-sub-filter-input",
+  "bb-url-input",
+]);
+
 function render(): void {
   const root = document.querySelector<HTMLElement>("#app");
   if (!root || !snapshot) return;
@@ -7447,62 +7618,9 @@ function render(): void {
   saveScrollPosition(sameModal);
 
   const focusedInput = document.activeElement;
-  const preservedInputIds = new Set([
-    "modal-alias-input",
-    "modal-proxy-input",
-    "modal-timezone-input",
-    "modal-shortcut-input",
-    "modal-max-warm-input",
-    "modal-idle-reclaim-input",
-    "modal-sync-interval-input",
-    "modal-im-name-input",
-    "modal-im-whitelist-input",
-    "modal-im-wx-url-input",
-    "modal-im-qq-appid-input",
-    "modal-im-qq-secret-input",
-    "modal-group-name-input",
-    "modal-group-context-input",
-    "modal-skill-name-input",
-    "modal-skill-desc-input",
-    "modal-skill-content-input",
-    "modal-adapters-json-input",
-    "note-title-input",
-    "note-tags-input",
-    "note-content-input",
-    "note-picker-search-input",
-    "notes-mobile-search-input",
-    "ext-agent-name-input",
-    "ext-agent-url-input",
-    "ext-agent-key-input",
-    "ext-agent-model-input",
-    "ext-agent-cmd-input",
-    "ext-agent-args-input",
-    "ext-agent-workdir-input",
-    "group-chat-input",
-    "group-search-input",
-    "cue-direct-input",
-    "direct-search-input",
-    "cue-token-input",
-    "mobile-messages-search",
-    "mobile-contact-search",
-    "desktop-search-input",
-    "custom-site-name",
-    "custom-site-short",
-    "custom-site-url",
-    "custom-site-hosts",
-    "tpl-shortcut-input",
-    "tpl-title-input",
-    "tpl-content-input",
-    "pool-name-input",
-    "pool-proxies-input",
-    "pool-timezone-input",
-    "pool-sub-url-input",
-    "pool-sub-filter-input",
-    "bb-url-input",
-  ]);
   const accountInputSelection =
     (focusedInput instanceof HTMLInputElement || focusedInput instanceof HTMLTextAreaElement) &&
-    (preservedInputIds.has(focusedInput.id) || focusedInput.id.startsWith("group-approval-input-"))
+    (PRESERVED_INPUT_IDS.has(focusedInput.id) || focusedInput.id.startsWith("group-approval-input-"))
       ? {
           id: focusedInput.id,
           start: focusedInput.selectionStart,
@@ -8467,6 +8585,13 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           const boundKeys = state.accounts
             .filter((a) => a.proxyPoolId === pool.id)
             .map((a) => ({ providerId: a.providerId, uuid: a.uuid }));
+          const prevEnabledMap = new Map(
+            (pool.subscriptionNodes ?? []).map((n) => [n.id, n.enabled])
+          );
+          const mergedNodes = fetched.map((n) => {
+            const prev = prevEnabledMap.get(n.id);
+            return { ...n, enabled: prev !== undefined ? prev : true };
+          });
           snapshot = await invoke<ManagerSnapshot>("save_proxy_pool", {
             id: pool.id,
             name: pool.name,
@@ -8475,7 +8600,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
             accountKeys: boundKeys,
             subscriptionUrl: pool.subscriptionUrl,
             nodeFilter: pool.nodeFilter ?? null,
-            subscriptionNodes: fetched.map((n) => ({ ...n, enabled: true })),
+            subscriptionNodes: mergedNodes,
             bypassTun: pool.bypassTun ?? true,
             dynamicRotating: pool.dynamicRotating ?? false,
           });
@@ -11649,13 +11774,21 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           .split(/[|,，\s]+/)
           .map((s) => s.trim().toLowerCase())
           .filter(Boolean);
-        const mapped = fetched.map((n, idx) => ({
-          ...n,
-          enabled:
-            terms.length > 0
-              ? terms.some((t) => n.name.toLowerCase().includes(t))
-              : idx < 40,
-        }));
+        const prevEnabledMap = new Map(
+          (cur.subNodes ?? []).map((n) => [n.id, n.enabled])
+        );
+        const mapped = fetched.map((n, idx) => {
+          const prev = prevEnabledMap.get(n.id);
+          return {
+            ...n,
+            enabled:
+              prev !== undefined
+                ? prev
+                : terms.length > 0
+                  ? terms.some((t) => n.name.toLowerCase().includes(t))
+                  : idx < 40,
+          };
+        });
         if (modal === cur) {
           cur.subNodes = mapped;
           cur.subTestMap = undefined;
@@ -13101,6 +13234,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           timezoneDraft: acc.timezone ?? "",
           cookieDraft: "",
           lightweightChat: Boolean(acc.lightweightChat),
+          keepReady: Boolean(acc.keepReady),
         });
       }
     });
@@ -14600,6 +14734,17 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     });
 
   document
+    .querySelector<HTMLInputElement>("#modal-keep-ready-toggle")
+    ?.addEventListener("change", (ev) => {
+      if (modal.kind !== "rename") return;
+      modal.keepReady = (ev.target as HTMLInputElement).checked;
+      if (modal.error) {
+        modal.error = undefined;
+        document.querySelector("#modal-error-box")?.remove();
+      }
+    });
+
+  document
     .querySelectorAll<HTMLInputElement>(
       "#ext-agent-name-input, #ext-agent-url-input, #ext-agent-key-input, #ext-agent-model-input, #ext-agent-cmd-input, #ext-agent-args-input, #ext-agent-workdir-input"
     )
@@ -14762,21 +14907,16 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
             proxyPoolId: supportsProxy ? proxyPoolId ?? "" : undefined,
             proxyPoolNodeId: supportsProxy ? proxyPoolNodeId ?? "" : undefined,
             proxyViaRelay,
+            lightweightChat:
+              currentModal.account.providerId === "hark" ||
+              currentModal.account.providerId === "muse" ||
+              currentModal.account.providerId === "dot"
+                ? Boolean(currentModal.lightweightChat)
+                : null,
+            keepReady: !isMobilePlatform(state.platform)
+              ? Boolean(currentModal.keepReady)
+              : null,
           });
-        if (
-          saved &&
-          currentModal.kind === "rename" &&
-          (currentModal.account.providerId === "hark" ||
-            currentModal.account.providerId === "muse" ||
-            currentModal.account.providerId === "dot") &&
-          Boolean(currentModal.lightweightChat) !== Boolean(currentModal.account.lightweightChat)
-        ) {
-          saved = await callCommand("set_account_lightweight_chat", {
-            providerId: currentModal.account.providerId,
-            uuid: currentModal.account.uuid,
-            enabled: Boolean(currentModal.lightweightChat),
-          });
-        }
       } finally {
         currentModal.saving = false;
         if (modal === currentModal && !saved) {

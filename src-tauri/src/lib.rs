@@ -71,19 +71,43 @@ pub(crate) fn cleanup_tray_before_exit(app: &AppHandle) {
 pub(crate) struct SingleInstanceGuard {
   port: u16,
   wake_path: std::path::PathBuf,
+  wake_payload: String,
   stop_flag: Arc<AtomicBool>,
-  #[cfg(windows)]
+  released: AtomicBool,
   lock_file: std::sync::Mutex<Option<std::fs::File>>,
+}
+
+#[cfg(unix)]
+fn try_acquire_unix_exclusive_flock(file: &std::fs::File) -> Result<(), std::io::Error> {
+  use std::os::unix::io::AsRawFd;
+  const LOCK_EX: std::ffi::c_int = 2;
+  const LOCK_NB: std::ffi::c_int = 4;
+  extern "C" {
+    fn flock(fd: std::ffi::c_int, operation: std::ffi::c_int) -> std::ffi::c_int;
+  }
+  let rc = unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) };
+  if rc == 0 {
+    Ok(())
+  } else {
+    Err(std::io::Error::last_os_error())
+  }
 }
 
 #[cfg(desktop)]
 impl SingleInstanceGuard {
   pub(crate) fn release(&self) {
+    if self.released.swap(true, Ordering::AcqRel) {
+      return;
+    }
     self.stop_flag.store(true, Ordering::Release);
-    let _ = std::fs::remove_file(&self.wake_path);
+    let owned_wake = std::fs::read_to_string(&self.wake_path)
+      .ok()
+      .is_some_and(|raw| raw.trim() == self.wake_payload);
+    if owned_wake {
+      let _ = std::fs::remove_file(&self.wake_path);
+    }
     let addr = std::net::SocketAddr::from(([127, 0, 0, 1], self.port));
     let _ = std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(80));
-    #[cfg(windows)]
     if let Ok(mut guard) = self.lock_file.lock() {
       drop(guard.take());
     }
@@ -139,9 +163,7 @@ pub(crate) fn try_acquire_single_instance(
 
   let _ = std::fs::create_dir_all(app_data_dir);
   let wake_path = app_data_dir.join("single_instance.wake");
-  #[cfg(windows)]
   let lock_path = app_data_dir.join("single_instance.lock");
-  #[cfg(windows)]
   let mut acquired_lock: Option<std::fs::File> = None;
 
   for attempt in 0..6 {
@@ -173,11 +195,40 @@ pub(crate) fn try_acquire_single_instance(
       }
     }
 
-    #[cfg(not(windows))]
+    #[cfg(unix)]
     {
-      let _ = attempt;
+      match std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .open(&lock_path)
+      {
+        Ok(file) => {
+          if try_acquire_unix_exclusive_flock(&file).is_ok() {
+            acquired_lock = Some(file);
+          } else {
+            if attempt < 5 {
+              std::thread::sleep(std::time::Duration::from_millis(80));
+              continue;
+            }
+            let _ = try_wake_existing_instance(&wake_path);
+            return None;
+          }
+        }
+        Err(_) => {
+          if attempt < 5 {
+            std::thread::sleep(std::time::Duration::from_millis(80));
+            continue;
+          }
+          return None;
+        }
+      }
     }
     break;
+  }
+  #[cfg(any(windows, unix))]
+  if acquired_lock.is_none() {
+    return None;
   }
 
   let Ok(listener) = std::net::TcpListener::bind("127.0.0.1:0") else {
@@ -223,8 +274,9 @@ pub(crate) fn try_acquire_single_instance(
   Some(SingleInstanceGuard {
     port,
     wake_path,
+    wake_payload: payload,
     stop_flag,
-    #[cfg(windows)]
+    released: AtomicBool::new(false),
     lock_file: std::sync::Mutex::new(acquired_lock),
   })
 }
@@ -550,6 +602,8 @@ async fn rename_account(
   proxy_pool_id: Option<String>,
   proxy_pool_node_id: Option<String>,
   proxy_via_relay: Option<bool>,
+  lightweight_chat: Option<bool>,
+  keep_ready: Option<bool>,
 ) -> Result<ManagerSnapshot, String> {
   mgr
     .update_account_settings(
@@ -562,6 +616,8 @@ async fn rename_account(
       proxy_pool_id.as_deref(),
       proxy_pool_node_id.as_deref(),
       proxy_via_relay,
+      lightweight_chat,
+      keep_ready,
     )
     .await
 }
@@ -919,6 +975,23 @@ async fn set_account_lightweight_chat(
   }
   mgr
     .set_account_lightweight_chat(&app, &provider_id, &uuid, enabled)
+    .await
+}
+
+#[tauri::command]
+async fn set_account_keep_ready(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  provider_id: String,
+  uuid: String,
+  enabled: bool,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以设置保持就绪".to_string());
+  }
+  mgr
+    .set_account_keep_ready(&app, &provider_id, &uuid, enabled)
     .await
 }
 
@@ -3454,6 +3527,8 @@ pub fn run() {
               tauri::async_runtime::spawn(async move {
                 #[cfg(windows)]
                 mgr_inner.reapply_desktop_layout_on_focus(&app_inner).await;
+                #[cfg(not(windows))]
+                mgr_inner.recompute_desktop_bounds(&app_inner).await;
                 mgr_inner.trigger_silent_sync(&app_inner, false).await;
                 mgr_inner.trigger_cloud_pull_on_resume(&app_inner, 60_000);
               });
@@ -3473,6 +3548,11 @@ pub fn run() {
               if let Some(win) = app_for_resize.get_window("main") {
                 let _ = win.hide();
               }
+              let mgr_hide = Arc::clone(&mgr_for_resize);
+              let app_hide = app_for_resize.clone();
+              tauri::async_runtime::spawn(async move {
+                mgr_hide.suspend_all_desktop_webviews_for_tray_hide(&app_hide).await;
+              });
             } else {
               mark_quit_requested();
               cleanup_tray_before_exit(&app_for_resize);
@@ -3539,7 +3619,7 @@ pub fn run() {
         });
       }
       tauri::async_runtime::spawn(async move {
-        mgr_for_boot.start_debounced_store_writer();
+        mgr_for_boot.start_debounced_store_writer(app_for_boot.clone());
         mgr_for_boot.run_startup_tasks(&app_for_boot).await;
         #[cfg(desktop)]
         {
@@ -3593,6 +3673,7 @@ pub fn run() {
       send_cue_direct_message,
       clear_cue_direct_chat,
       set_account_lightweight_chat,
+      set_account_keep_ready,
       prewarm_account,
       batch_set_lightweight_chat,
       send_direct_message,
@@ -3771,10 +3852,46 @@ mod single_instance_tests {
 
     first.release();
 
-    let third = try_acquire_single_instance(&dir, || {});
-    assert!(third.is_some(), "new instance should acquire immediately after release");
+    let third = try_acquire_single_instance(&dir, || {}).expect("third instance must acquire after release");
+    let third_wake = std::fs::read_to_string(dir.join("single_instance.wake")).unwrap();
     drop(first);
+    assert!(dir.join("single_instance.wake").exists(), "dropping released predecessor must not delete successor wake file");
+    assert_eq!(
+      std::fs::read_to_string(dir.join("single_instance.wake")).unwrap(),
+      third_wake
+    );
     drop(third);
     let _ = std::fs::remove_dir_all(&dir);
+  }
+
+  #[cfg(unix)]
+  #[test]
+  fn concurrent_single_instance_acquire_yields_exactly_one_primary() {
+    let dir = std::env::temp_dir().join(format!(
+      "maam-single-conc-{}",
+      uuid::Uuid::new_v4().simple()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let barrier = Arc::new(std::sync::Barrier::new(8));
+    let mut handles = Vec::new();
+    for _ in 0..8 {
+      let b = Arc::clone(&barrier);
+      let d = dir.clone();
+      handles.push(std::thread::spawn(move || {
+        b.wait();
+        let g = try_acquire_single_instance(&d, || {});
+        let won = g.is_some();
+        std::thread::sleep(std::time::Duration::from_millis(600));
+        drop(g);
+        won
+      }));
+    }
+    let winners = handles
+      .into_iter()
+      .filter_map(|h| h.join().ok())
+      .filter(|&won| won)
+      .count();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(winners, 1, "exactly one thread should become primary under concurrent startup");
   }
 }

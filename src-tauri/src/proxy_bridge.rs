@@ -39,6 +39,7 @@ pub struct PoolRouteState {
   pub rr_cursor: usize,
   pub fail_counts: Vec<u8>,
   pub cooldown_until: Vec<Option<Instant>>,
+  pub last_active_url: Option<url::Url>,
 }
 
 impl PoolRouteState {
@@ -63,6 +64,7 @@ impl PoolRouteState {
       manual_pinned,
       dynamic_rotating,
       rr_cursor: pinned_index,
+      last_active_url: None,
     }
   }
 
@@ -75,6 +77,23 @@ impl PoolRouteState {
     dynamic_rotating: bool,
   ) {
     let pool_changed = self.pool_id != pool_id;
+    let same_urls = self.proxies.len() == new_proxies.len()
+      && self
+        .proxies
+        .iter()
+        .zip(new_proxies.iter())
+        .all(|(a, b)| a.as_str() == b.as_str());
+    if !pool_changed && self.dynamic_rotating == dynamic_rotating && same_urls {
+      let pref_unchanged = match preferred_index {
+        None => true,
+        Some(None) => !self.manual_pinned,
+        Some(Some(idx)) => self.manual_pinned && self.pinned_index == idx,
+      };
+      if pref_unchanged {
+        return;
+      }
+    }
+
     self.pool_id = pool_id.to_string();
     self.dynamic_rotating = dynamic_rotating;
     let prev_pinned_url = self.proxies.get(self.pinned_index).map(|u| u.as_str().to_string());
@@ -110,8 +129,42 @@ impl PoolRouteState {
         (kept, self.manual_pinned)
       }
     };
-    self.fail_counts = vec![0; new_proxies.len()];
-    self.cooldown_until = vec![None; new_proxies.len()];
+
+    let now = Instant::now();
+    let mut prev_health: HashMap<&str, (u8, Option<Instant>)> =
+      HashMap::with_capacity(self.proxies.len());
+    for (idx, prev_url) in self.proxies.iter().enumerate() {
+      let until = self.cooldown_until.get(idx).copied().flatten().filter(|u| *u > now);
+      let fails = if self.cooldown_until.get(idx).copied().flatten().is_some_and(|u| u <= now) {
+        0
+      } else {
+        self.fail_counts.get(idx).copied().unwrap_or(0)
+      };
+      prev_health.insert(prev_url.as_str(), (fails, until));
+    }
+
+    let mut next_fail_counts = Vec::with_capacity(new_proxies.len());
+    let mut next_cooldown_until = Vec::with_capacity(new_proxies.len());
+    for next_url in &new_proxies {
+      if let Some((fails, until)) = prev_health.get(next_url.as_str()).copied() {
+        next_fail_counts.push(fails);
+        next_cooldown_until.push(until);
+      } else {
+        next_fail_counts.push(0);
+        next_cooldown_until.push(None);
+      }
+    }
+
+    if pool_changed || next_manual {
+      self.last_active_url = new_proxies.get(new_pinned).cloned();
+    } else if let Some(ref prev_active) = self.last_active_url {
+      if !new_proxies.iter().any(|u| u.as_str() == prev_active.as_str()) {
+        self.last_active_url = None;
+      }
+    }
+
+    self.fail_counts = next_fail_counts;
+    self.cooldown_until = next_cooldown_until;
     self.proxies = new_proxies;
     self.pinned_index = new_pinned;
     self.manual_pinned = next_manual;
@@ -152,6 +205,7 @@ impl PoolRouteState {
     if idx < self.proxies.len() {
       self.fail_counts[idx] = 0;
       self.cooldown_until[idx] = None;
+      self.last_active_url = Some(self.proxies[idx].clone());
       if !self.dynamic_rotating && !self.manual_pinned {
         self.pinned_index = idx;
       }
@@ -170,6 +224,109 @@ impl PoolRouteState {
 
 type PoolListenerEntry = (url::Url, Arc<RwLock<PoolRouteState>>, Arc<AtomicBool>);
 static POOL_ACCOUNT_MAP: OnceLock<Mutex<HashMap<String, PoolListenerEntry>>> = OnceLock::new();
+type ChainedListenerEntry = (url::Url, Arc<RwLock<Option<url::Url>>>);
+static CHAINED_ACCOUNT_MAP: OnceLock<Mutex<HashMap<String, ChainedListenerEntry>>> = OnceLock::new();
+
+pub fn get_account_active_pool_proxy(account_uuid: &str) -> Option<url::Url> {
+  let map = POOL_ACCOUNT_MAP.get()?;
+  let state_arc = {
+    let guard = map.lock().ok()?;
+    guard.get(account_uuid).map(|(_, st, _)| Arc::clone(st))?
+  };
+  let guard = state_arc.try_read().ok()?;
+  if let Some(ref active) = guard.last_active_url {
+    if guard.proxies.iter().any(|u| u.as_str() == active.as_str()) {
+      return Some(active.clone());
+    }
+  }
+  guard.proxies.get(guard.pinned_index).cloned()
+}
+
+pub fn resolve_chained_account_http_proxy(
+  account_uuid: &str,
+  upstream: url::Url,
+) -> Result<url::Url, String> {
+  let map = CHAINED_ACCOUNT_MAP.get_or_init(|| Mutex::new(HashMap::new()));
+  let mut guard = map.lock().map_err(|_| "前置链式代理映射锁异常".to_string())?;
+  if let Some((local_url, upstream_lock)) = guard.get(account_uuid) {
+    let url_clone = local_url.clone();
+    let lock_clone = Arc::clone(upstream_lock);
+    let wrote = if let Ok(mut w) = lock_clone.try_write() {
+      *w = Some(upstream.clone());
+      true
+    } else {
+      false
+    };
+    if !wrote {
+      tauri::async_runtime::spawn(async move {
+        let mut w = lock_clone.write().await;
+        *w = Some(upstream);
+      });
+    }
+    return Ok(url_clone);
+  }
+
+  let std_listener = std::net::TcpListener::bind("127.0.0.1:0")
+    .map_err(|e| format!("启动链式代理本地监听失败: {e}"))?;
+  std_listener
+    .set_nonblocking(true)
+    .map_err(|e| format!("配置链式代理监听失败: {e}"))?;
+  let local_addr = std_listener
+    .local_addr()
+    .map_err(|e| format!("获取链式代理端口失败: {e}"))?;
+  let local_url = url::Url::parse(&format!("http://127.0.0.1:{}", local_addr.port()))
+    .map_err(|e| format!("生成链式代理地址失败: {e}"))?;
+
+  let upstream_lock = Arc::new(RwLock::new(Some(upstream)));
+  let upstream_for_task = Arc::clone(&upstream_lock);
+  tauri::async_runtime::spawn(async move {
+    let Ok(listener) = TcpListener::from_std(std_listener) else {
+      return;
+    };
+    loop {
+      let Ok((stream, _)) = listener.accept().await else {
+        break;
+      };
+      let ul = Arc::clone(&upstream_for_task);
+      tauri::async_runtime::spawn(async move {
+        let _ = handle_chained_client(stream, ul).await;
+      });
+    }
+  });
+
+  guard.insert(account_uuid.to_string(), (local_url.clone(), upstream_lock));
+  Ok(local_url)
+}
+
+pub fn sync_all_chained_account_upstreams(next_upstreams: &HashMap<String, url::Url>) {
+  let Some(map) = CHAINED_ACCOUNT_MAP.get() else {
+    return;
+  };
+  let entries: Vec<(String, Arc<RwLock<Option<url::Url>>>)> = {
+    let Ok(guard) = map.lock() else {
+      return;
+    };
+    guard
+      .iter()
+      .map(|(uuid, (_, lock))| (uuid.clone(), Arc::clone(lock)))
+      .collect()
+  };
+  for (uuid, lock) in entries {
+    let next_val = next_upstreams.get(&uuid).cloned();
+    let wrote = if let Ok(mut w) = lock.try_write() {
+      *w = next_val.clone();
+      true
+    } else {
+      false
+    };
+    if !wrote {
+      tauri::async_runtime::spawn(async move {
+        let mut w = lock.write().await;
+        *w = next_val;
+      });
+    }
+  }
+}
 
 pub fn is_dynamic_rotating_proxy(proxy_url: &url::Url) -> bool {
   if crate::platform::proxy_url_has_rand_template(proxy_url.as_str()) {
@@ -692,89 +849,93 @@ async fn connect_upstream_for_request_with_timeout(
 ) -> Result<(TcpStream, bool, Vec<u8>), String> {
   let effective_upstream = expand_per_connection_rand_placeholder(upstream);
   let upstream = effective_upstream.as_ref();
-  if method.eq_ignore_ascii_case("CONNECT") {
-    let (target_host, target_port) = split_host_port(target, 443)?;
+  tokio::time::timeout(connect_timeout, async move {
+    if method.eq_ignore_ascii_case("CONNECT") {
+      let (target_host, target_port) = split_host_port(target, 443)?;
+      let mut remote = connect_upstream_tcp_with_timeout(upstream, connect_timeout).await?;
+      if upstream.scheme() == "http" {
+        let mut req = format!("CONNECT {target_host}:{target_port} HTTP/1.1\r\nHost: {target_host}:{target_port}\r\n");
+        if let Some(auth) = build_basic_auth_header(upstream) {
+          req.push_str(&format!("Proxy-Authorization: {auth}\r\n"));
+        }
+        req.push_str("\r\n");
+        remote
+          .write_all(req.as_bytes())
+          .await
+          .map_err(|e| format!("发送上游 CONNECT 失败: {e}"))?;
+        let (resp_buf, resp_end) = read_http_head(&mut remote).await?;
+        let status_line = std::str::from_utf8(&resp_buf[..resp_end])
+          .unwrap_or_default()
+          .lines()
+          .next()
+          .unwrap_or_default();
+        let code = status_line
+          .split_whitespace()
+          .nth(1)
+          .and_then(|s| s.parse::<u16>().ok())
+          .unwrap_or(0);
+        if !(200..300).contains(&code) {
+          return Err(format!("上游 HTTP 代理拒绝 CONNECT: {status_line}"));
+        }
+        return Ok((remote, true, resp_buf[resp_end..].to_vec()));
+      } else {
+        socks5_handshake_connect(&mut remote, upstream, &target_host, target_port).await?;
+        return Ok((remote, true, Vec::new()));
+      }
+    }
+
+    let parsed_target = url::Url::parse(target).map_err(|_| "不支持的明文代理请求目标".to_string())?;
+    let target_host = parsed_target
+      .host_str()
+      .ok_or_else(|| "明文请求缺少目标主机".to_string())?
+      .to_string();
+    let target_port = parsed_target.port_or_known_default().unwrap_or(80);
     let mut remote = connect_upstream_tcp_with_timeout(upstream, connect_timeout).await?;
+    let mut lines = head_str.split("\r\n");
+    let _ = lines.next();
+
     if upstream.scheme() == "http" {
-      let mut req = format!("CONNECT {target_host}:{target_port} HTTP/1.1\r\nHost: {target_host}:{target_port}\r\n");
+      let mut rebuilt = format!("{method} {target} {version}\r\n");
+      for line in lines {
+        if line.is_empty() {
+          break;
+        }
+        if line.to_ascii_lowercase().starts_with("proxy-authorization:") {
+          continue;
+        }
+        rebuilt.push_str(line);
+        rebuilt.push_str("\r\n");
+      }
       if let Some(auth) = build_basic_auth_header(upstream) {
-        req.push_str(&format!("Proxy-Authorization: {auth}\r\n"));
+        rebuilt.push_str(&format!("Proxy-Authorization: {auth}\r\n"));
       }
-      req.push_str("\r\n");
-      remote
-        .write_all(req.as_bytes())
-        .await
-        .map_err(|e| format!("发送上游 CONNECT 失败: {e}"))?;
-      let (resp_buf, resp_end) = read_http_head(&mut remote).await?;
-      let status_line = std::str::from_utf8(&resp_buf[..resp_end])
-        .unwrap_or_default()
-        .lines()
-        .next()
-        .unwrap_or_default();
-      let code = status_line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|s| s.parse::<u16>().ok())
-        .unwrap_or(0);
-      if !(200..300).contains(&code) {
-        return Err(format!("上游 HTTP 代理拒绝 CONNECT: {status_line}"));
-      }
-      return Ok((remote, true, resp_buf[resp_end..].to_vec()));
+      rebuilt.push_str("\r\n");
+      remote.write_all(rebuilt.as_bytes()).await.map_err(|e| e.to_string())?;
     } else {
       socks5_handshake_connect(&mut remote, upstream, &target_host, target_port).await?;
-      return Ok((remote, true, Vec::new()));
-    }
-  }
-
-  let parsed_target = url::Url::parse(target).map_err(|_| "不支持的明文代理请求目标".to_string())?;
-  let target_host = parsed_target
-    .host_str()
-    .ok_or_else(|| "明文请求缺少目标主机".to_string())?
-    .to_string();
-  let target_port = parsed_target.port_or_known_default().unwrap_or(80);
-  let mut remote = connect_upstream_tcp_with_timeout(upstream, connect_timeout).await?;
-  let mut lines = head_str.split("\r\n");
-  let _ = lines.next();
-
-  if upstream.scheme() == "http" {
-    let mut rebuilt = format!("{method} {target} {version}\r\n");
-    for line in lines {
-      if line.is_empty() {
-        break;
+      let path_and_query = match parsed_target.query() {
+        Some(q) => format!("{}?{q}", parsed_target.path()),
+        None => parsed_target.path().to_string(),
+      };
+      let mut rebuilt = format!("{method} {path_and_query} {version}\r\n");
+      for line in lines {
+        if line.is_empty() {
+          break;
+        }
+        if line.to_ascii_lowercase().starts_with("proxy-connection:") {
+          continue;
+        }
+        rebuilt.push_str(line);
+        rebuilt.push_str("\r\n");
       }
-      if line.to_ascii_lowercase().starts_with("proxy-authorization:") {
-        continue;
-      }
-      rebuilt.push_str(line);
       rebuilt.push_str("\r\n");
+      remote.write_all(rebuilt.as_bytes()).await.map_err(|e| e.to_string())?;
     }
-    if let Some(auth) = build_basic_auth_header(upstream) {
-      rebuilt.push_str(&format!("Proxy-Authorization: {auth}\r\n"));
-    }
-    rebuilt.push_str("\r\n");
-    remote.write_all(rebuilt.as_bytes()).await.map_err(|e| e.to_string())?;
-  } else {
-    socks5_handshake_connect(&mut remote, upstream, &target_host, target_port).await?;
-    let path_and_query = match parsed_target.query() {
-      Some(q) => format!("{}?{q}", parsed_target.path()),
-      None => parsed_target.path().to_string(),
-    };
-    let mut rebuilt = format!("{method} {path_and_query} {version}\r\n");
-    for line in lines {
-      if line.is_empty() {
-        break;
-      }
-      if line.to_ascii_lowercase().starts_with("proxy-connection:") {
-        continue;
-      }
-      rebuilt.push_str(line);
-      rebuilt.push_str("\r\n");
-    }
-    rebuilt.push_str("\r\n");
-    remote.write_all(rebuilt.as_bytes()).await.map_err(|e| e.to_string())?;
-  }
 
-  Ok((remote, false, Vec::new()))
+    Ok((remote, false, Vec::new()))
+  })
+  .await
+  .map_err(|_| "代理节点连接或握手超时".to_string())?
 }
 
 async fn finish_tunnel(
@@ -810,6 +971,41 @@ async fn handle_client(mut client: TcpStream, upstream: url::Url) -> Result<(), 
   let target = parts.next().ok_or_else(|| "缺少请求目标".to_string())?;
   let version = parts.next().unwrap_or("HTTP/1.1");
   let extra_bytes = &buf[head_end..];
+
+  match connect_upstream_for_request(&upstream, head_str, method, target, version).await {
+    Ok((remote, send_200, extra_downstream)) => {
+      finish_tunnel(client, remote, send_200, extra_downstream, extra_bytes).await
+    }
+    Err(err) => {
+      if method.eq_ignore_ascii_case("CONNECT") {
+        let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n").await;
+      }
+      Err(err)
+    }
+  }
+}
+
+async fn handle_chained_client(
+  mut client: TcpStream,
+  upstream_lock: Arc<RwLock<Option<url::Url>>>,
+) -> Result<(), String> {
+  let _ = client.set_nodelay(true);
+  let (buf, head_end) = read_http_head(&mut client).await?;
+  let head_str = std::str::from_utf8(&buf[..head_end]).map_err(|_| "HTTP 请求头非 UTF-8".to_string())?;
+  let request_line = head_str.split("\r\n").next().ok_or_else(|| "缺少 HTTP 请求行".to_string())?;
+  let mut parts = request_line.split_whitespace();
+  let method = parts.next().ok_or_else(|| "缺少 HTTP 方法".to_string())?;
+  let target = parts.next().ok_or_else(|| "缺少请求目标".to_string())?;
+  let version = parts.next().unwrap_or("HTTP/1.1");
+  let extra_bytes = &buf[head_end..];
+
+  let upstream = { upstream_lock.read().await.clone() };
+  let Some(upstream) = upstream else {
+    let _ = client
+      .write_all(b"HTTP/1.1 502 Bad Gateway\r\nX-Proxy-Chain-Error: upstream-unready\r\n\r\n")
+      .await;
+    return Err("链式前置上游尚未就绪，已阻止直连".to_string());
+  };
 
   match connect_upstream_for_request(&upstream, head_str, method, target, version).await {
     Ok((remote, send_200, extra_downstream)) => {
@@ -1055,5 +1251,129 @@ mod tests {
     }
     // Even after repeated failures, a manually pinned node must NOT drift to another node/region.
     assert_eq!(st.candidate_indices(), vec![1]);
+  }
+
+  #[tokio::test]
+  async fn pool_failover_timeout_covers_http_connect_handshake_stall() {
+    let stall_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let stall_addr = stall_listener.local_addr().unwrap();
+    let stall_task = tokio::spawn(async move {
+      let mut held = Vec::new();
+      while let Ok((sock, _)) = stall_listener.accept().await {
+        held.push(sock);
+      }
+    });
+
+    let live_addr = spawn_mock_socks5(None).await;
+    let stall_url = url::Url::parse(&format!("http://{stall_addr}")).unwrap();
+    let live_url = url::Url::parse(&format!("socks5://{live_addr}")).unwrap();
+
+    let mut st = PoolRouteState::new("acc-stall", "pool-stall", vec![stall_url.clone(), live_url.clone()], None, false);
+    st.pinned_index = 0;
+    assert_eq!(st.candidate_indices(), vec![0, 1]);
+
+    // Direct call to connect_upstream_for_request_with_timeout must enforce handshake timeout.
+    let err = connect_upstream_for_request_with_timeout(
+      &stall_url,
+      "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n",
+      "CONNECT",
+      "example.com:443",
+      "HTTP/1.1",
+      Duration::from_millis(250),
+    )
+    .await;
+    assert!(err.is_err());
+
+    // Simulate pool router marking stalled node failed and falling back to live node.
+    let local_pool = resolve_pool_http_proxy(
+      "acc-stall-pool",
+      "pool-stall",
+      vec![stall_url, live_url.clone()],
+      None,
+      false,
+    )
+    .unwrap();
+    {
+      let map = POOL_ACCOUNT_MAP.get().unwrap().lock().unwrap();
+      let (_, st_arc, _) = map.get("acc-stall-pool").unwrap();
+      let mut w = st_arc.try_write().unwrap();
+      w.pinned_index = 0;
+    }
+
+    let start = Instant::now();
+    let mut stream = TcpStream::connect(format!("127.0.0.1:{}", local_pool.port().unwrap()))
+      .await
+      .unwrap();
+    stream
+      .write_all(b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
+      .await
+      .unwrap();
+    let (resp, end) = read_http_head(&mut stream).await.unwrap();
+    assert!(std::str::from_utf8(&resp[..end]).unwrap().contains("200"));
+    assert!(start.elapsed() < Duration::from_secs(5));
+    assert_eq!(get_account_active_pool_proxy("acc-stall-pool"), Some(live_url));
+    stall_task.abort();
+  }
+
+  #[test]
+  fn update_proxies_preserves_fail_counts_and_cooldowns_when_unchanged_or_reordered() {
+    let u1 = url::Url::parse("http://127.0.0.1:21001").unwrap();
+    let u2 = url::Url::parse("http://127.0.0.1:21002").unwrap();
+    let u3 = url::Url::parse("http://127.0.0.1:21003").unwrap();
+    let mut st = PoolRouteState::new("acc-cool", "pool-cool", vec![u1.clone(), u2.clone()], None, false);
+    st.mark_failure(0);
+    st.mark_failure(0);
+    assert!(st.cooldown_until[0].is_some());
+
+    // Repeating exact same config must preserve fail count & cooldown.
+    st.update_proxies(Some("acc-cool"), "pool-cool", vec![u1.clone(), u2.clone()], Some(None), false);
+    assert_eq!(st.fail_counts[0], 2);
+    assert!(st.cooldown_until[0].is_some());
+
+    // Adding a new node keeps existing node cooldown by URL.
+    st.update_proxies(Some("acc-cool"), "pool-cool", vec![u2, u1, u3], Some(None), false);
+    assert_eq!(st.fail_counts[1], 2);
+    assert!(st.cooldown_until[1].is_some());
+    assert_eq!(st.fail_counts[2], 0);
+    assert!(st.cooldown_until[2].is_none());
+  }
+
+  #[tokio::test]
+  async fn chained_account_listener_stays_stable_across_upstream_port_rotations() {
+    let first_addr = spawn_mock_socks5(None).await;
+    let first_bridge = resolve_local_http_proxy(&url::Url::parse(&format!("socks5://{first_addr}")).unwrap()).unwrap();
+    let stable_url = resolve_chained_account_http_proxy("acc-chain-stable", first_bridge).unwrap();
+
+    let mut s1 = TcpStream::connect(format!("127.0.0.1:{}", stable_url.port().unwrap())).await.unwrap();
+    s1.write_all(b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n").await.unwrap();
+    let (r1, e1) = read_http_head(&mut s1).await.unwrap();
+    assert!(std::str::from_utf8(&r1[..e1]).unwrap().contains("200"));
+    s1.write_all(b"PING").await.unwrap();
+    let mut p1 = [0u8; 4];
+    s1.read_exact(&mut p1).await.unwrap();
+    assert_eq!(&p1, b"PONG");
+
+    // Rotate upstream to a second port, verify stable_url stays identical and forwards cleanly.
+    let second_addr = spawn_mock_socks5(None).await;
+    let second_bridge = resolve_local_http_proxy(&url::Url::parse(&format!("socks5://{second_addr}")).unwrap()).unwrap();
+    let mut next_map = HashMap::new();
+    next_map.insert("acc-chain-stable".to_string(), second_bridge);
+    sync_all_chained_account_upstreams(&next_map);
+
+    let stable_url_after = resolve_chained_account_http_proxy(
+      "acc-chain-stable",
+      next_map.get("acc-chain-stable").unwrap().clone(),
+    )
+    .unwrap();
+    assert_eq!(stable_url, stable_url_after);
+
+    let mut s2 = TcpStream::connect(format!("127.0.0.1:{}", stable_url.port().unwrap())).await.unwrap();
+    s2.write_all(b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n").await.unwrap();
+    let (r2, e2) = read_http_head(&mut s2).await.unwrap();
+    assert!(std::str::from_utf8(&r2[..e2]).unwrap().contains("200"));
+    s2.write_all(b"PING").await.unwrap();
+    let mut p2 = [0u8; 4];
+    s2.read_exact(&mut p2).await.unwrap();
+    assert_eq!(&p2, b"PONG");
   }
 }

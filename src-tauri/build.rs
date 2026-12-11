@@ -41,6 +41,7 @@ const APP_COMMANDS: &[&str] = &[
   "send_cue_direct_message",
   "clear_cue_direct_chat",
   "set_account_lightweight_chat",
+  "set_account_keep_ready",
   "prewarm_account",
   "batch_set_lightweight_chat",
   "send_direct_message",
@@ -143,6 +144,7 @@ const APP_COMMANDS: &[&str] = &[
   "builtin_browser_control",
   "builtin_browser_get_state",
   "run_builtin_browser_chat",
+  "builtin_browser_set_paused",
   "stop_builtin_browser_task",
   "builtin_browser_tabs_action",
   "builtin_browser_set_proxy",
@@ -156,6 +158,7 @@ const APP_COMMANDS: &[&str] = &[
   "delete_scheduled_task",
   "run_scheduled_task_now",
   "get_account_usage_metrics",
+  "get_custom_reply_sound_data_url",
 ];
 
 fn main() {

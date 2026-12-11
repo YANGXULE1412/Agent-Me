@@ -57,6 +57,25 @@ pub struct KeepAliveReport {
   pub last_run_ms: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum KeepAliveScope {
+  AllAuthenticated,
+  KeepReadyOnly,
+  SingleAccount(AccountKey),
+}
+
+pub(super) fn scope_matches_account(
+  scope: &KeepAliveScope,
+  key: &AccountKey,
+  keep_ready: bool,
+) -> bool {
+  match scope {
+    KeepAliveScope::AllAuthenticated => true,
+    KeepAliveScope::KeepReadyOnly => keep_ready,
+    KeepAliveScope::SingleAccount(target) => target == key,
+  }
+}
+
 pub(super) fn keep_alive_interval_for_account(acc: &AccountRecord, now: u64) -> u64 {
   if acc.cookie_session_only {
     return KEEP_ALIVE_URGENT_INTERVAL_MS;
@@ -76,11 +95,70 @@ pub(super) fn should_attempt_self_heal(last_heal_at: Option<u64>, now: u64) -> b
   }
 }
 
+#[cfg(test)]
 pub(super) fn should_run_muse_vm_keep_alive(last_at: Option<u64>, now: u64) -> bool {
   match last_at {
     Some(prev) => now.saturating_sub(prev) >= MUSE_VM_KEEP_ALIVE_INTERVAL_MS,
     None => true,
   }
+}
+
+pub(super) fn should_run_muse_vm_keep_alive_state(
+  state: Option<&MuseVmKeepAliveState>,
+  now: u64,
+) -> bool {
+  match state {
+    None => true,
+    Some(st) => {
+      if now < st.next_retry_after_ms {
+        return false;
+      }
+      st.last_success_ms == 0 || now.saturating_sub(st.last_success_ms) >= MUSE_VM_KEEP_ALIVE_INTERVAL_MS
+    }
+  }
+}
+
+pub(super) fn record_muse_vm_keep_alive_outcome(
+  state: &mut MuseVmKeepAliveState,
+  now: u64,
+  ok: bool,
+) {
+  if ok {
+    state.last_success_ms = now;
+    state.consecutive_failures = 0;
+    state.next_retry_after_ms = now.saturating_add(MUSE_VM_KEEP_ALIVE_INTERVAL_MS);
+  } else {
+    state.consecutive_failures = state.consecutive_failures.saturating_add(1);
+    const BACKOFF_MS: [u64; 4] = [15_000, 30_000, 60_000, 120_000];
+    let idx = (state.consecutive_failures as usize).saturating_sub(1).min(BACKOFF_MS.len() - 1);
+    state.next_retry_after_ms = now.saturating_add(BACKOFF_MS[idx]);
+  }
+}
+
+fn summarize_imported_cookies_expiry(
+  specs: &[platform::ImportedCookieSpec],
+  now: u64,
+) -> platform::CookieExpirySummary {
+  let metas: Vec<platform::CookieMeta> = specs
+    .iter()
+    .map(|s| {
+      let session_only = s.max_age_secs.is_none();
+      let expires_at_ms = s.max_age_secs.and_then(|secs| {
+        if secs <= 0 {
+          None
+        } else {
+          Some(now.saturating_add((secs as u64).saturating_mul(1000)))
+        }
+      });
+      platform::CookieMeta {
+        name: s.name.clone(),
+        http_only: s.http_only,
+        session_only,
+        expires_at_ms,
+      }
+    })
+    .collect();
+  platform::summarize_cookie_expiry(&metas, now)
 }
 
 fn keep_alive_probe_target(provider_id: &ProviderId) -> Option<(&'static str, &'static str)> {
@@ -251,22 +329,56 @@ impl SessionManager {
     self: &Arc<Self>,
     app: &AppHandle,
   ) -> Result<KeepAliveReport, String> {
-    let report = self.run_background_keep_alive_tick_with_mode(app, true).await;
-    let _ = self.run_muse_vm_keep_alive_tick(app, true).await;
+    let report = self
+      .run_background_keep_alive_tick_with_scope(app, KeepAliveScope::AllAuthenticated, true)
+      .await;
+    let _ = self
+      .run_muse_vm_keep_alive_tick_with_scope(app, KeepAliveScope::AllAuthenticated, true, true)
+      .await;
     Ok(report)
   }
 
+  #[allow(dead_code)]
   pub(super) async fn run_muse_vm_keep_alive_tick(
     self: &Arc<Self>,
     app: &AppHandle,
     force_all: bool,
   ) -> usize {
+    self
+      .run_muse_vm_keep_alive_tick_with_scope(
+        app,
+        KeepAliveScope::AllAuthenticated,
+        force_all,
+        force_all,
+      )
+      .await
+  }
+
+  pub(super) async fn run_muse_vm_keep_alive_tick_with_scope(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    scope: KeepAliveScope,
+    force_channel_reverify: bool,
+    force_vm_all: bool,
+  ) -> usize {
     use futures_util::stream::{self, StreamExt};
 
     let now = now_ms();
-    let targets: Vec<(AccountKey, Option<Url>, PathBuf, Vec<String>, Url, Option<String>)> = {
+    struct MuseVmTarget {
+      key: AccountKey,
+      proxy_url: Option<Url>,
+      app_data_dir: PathBuf,
+      allowed_hosts: Vec<String>,
+      entry_url: Url,
+      warm_label: Option<String>,
+      keep_ready: bool,
+      keep_ready_gen: u64,
+      vm_due: bool,
+    }
+    let (targets, proxy_failed_keys): (Vec<MuseVmTarget>, Vec<(AccountKey, bool, String)>) = {
       let mut locked = self.inner.lock().await;
       let mut out = Vec::new();
+      let mut proxy_failed = Vec::new();
       for acc in &locked.store.accounts {
         if !acc.provider_id.is_muse() || acc.auth_state != AuthState::Authenticated {
           continue;
@@ -275,12 +387,13 @@ impl SessionManager {
           provider_id: acc.provider_id.clone(),
           uuid: acc.uuid.clone(),
         };
-        if !force_all
-          && !should_run_muse_vm_keep_alive(
-            locked.muse_vm_keep_alive_last_at.get(&key).copied(),
-            now,
-          )
-        {
+        if !scope_matches_account(&scope, &key, acc.keep_ready) {
+          continue;
+        }
+        let state_opt = locked.muse_vm_keep_alive_state.get(&key);
+        let vm_due = force_vm_all || should_run_muse_vm_keep_alive_state(state_opt, now);
+        // For keep_ready Muse accounts, maintain their active send WebSocket/Noise channel even between VM lease checks.
+        if !vm_due && !acc.keep_ready {
           continue;
         }
         let Some(spec) = resolve_provider(&key.provider_id) else {
@@ -292,9 +405,19 @@ impl SessionManager {
         let Ok(entry_url) = Url::parse(&spec.info.entry_url) else {
           continue;
         };
-        let proxy_url = Self::resolve_account_effective_proxy(&locked.store, acc)
-          .ok()
-          .flatten();
+        let proxy_url = match Self::resolve_account_effective_proxy_strict(&locked.store, acc) {
+          Ok(p) => p,
+          Err(err) => {
+            eprintln!(
+              "[muse-vm-keep-alive] 跳过账号 {}:{}（代理未就绪）: {}",
+              key.provider_id.as_str(),
+              key.uuid,
+              err
+            );
+            proxy_failed.push((key, acc.keep_ready, err));
+            continue;
+          }
+        };
         #[cfg(desktop)]
         let warm_label = locked
           .warm_pool
@@ -302,63 +425,182 @@ impl SessionManager {
           .map(|e| e.webview_label.clone());
         #[cfg(not(desktop))]
         let warm_label: Option<String> = None;
-        out.push((
+        let keep_ready_gen = locked.account_keep_ready_gen.get(&key).copied().unwrap_or(0);
+        out.push(MuseVmTarget {
           key,
           proxy_url,
-          locked.app_data_dir.clone(),
-          spec.allowed_hosts,
+          app_data_dir: locked.app_data_dir.clone(),
+          allowed_hosts: spec.allowed_hosts,
           entry_url,
           warm_label,
-        ));
+          keep_ready: acc.keep_ready,
+          keep_ready_gen,
+          vm_due,
+        });
       }
-      for (key, _, _, _, _, _) in &out {
-        locked.muse_vm_keep_alive_last_at.insert(key.clone(), now);
+      for (k, is_kr, err) in &proxy_failed {
+        let entry = locked.muse_vm_keep_alive_state.entry(k.clone()).or_default();
+        entry.last_attempt_ms = now;
+        record_muse_vm_keep_alive_outcome(entry, now, false);
+        if *is_kr {
+          locked.keep_ready_errors.insert(k.clone(), err.clone());
+        }
       }
-      out
+      for t in &out {
+        if t.vm_due {
+          let entry = locked.muse_vm_keep_alive_state.entry(t.key.clone()).or_default();
+          entry.last_attempt_ms = now;
+        }
+      }
+      (out, proxy_failed)
     };
 
     if targets.is_empty() {
+      if !proxy_failed_keys.is_empty() {
+        let snap = self.get_snapshot().await;
+        self.emit_snapshot(app, &snap);
+      }
       return 0;
     }
 
-    let results: Vec<usize> = stream::iter(targets)
-      .map(|(key, proxy_url, app_data_dir, allowed_hosts, entry_url, warm_label)| async move {
+    let results: Vec<(AccountKey, bool, bool, bool, Option<String>)> = stream::iter(targets)
+      .map(|t| async move {
         let base_specs = match self
-          .read_cookie_specs_for_vault(app, &key, &allowed_hosts, &entry_url)
+          .read_cookie_specs_for_vault(app, &t.key, &t.allowed_hosts, &t.entry_url)
           .await
         {
           Some(specs) => specs,
-          None => match cookie_vault::load_account_cookies(&app_data_dir, &key) {
+          None => match cookie_vault::load_account_cookies(&t.app_data_dir, &t.key) {
             Some(entry) => entry.cookies,
-            None => return 0,
+            None => return (t.key, t.vm_due, false, t.keep_ready, Some("缺少 Muse 登录 Cookie".to_string())),
           },
         };
         let cookie_header = cookie_vault::cookie_specs_to_header(&base_specs, "muse.ai");
         if cookie_header.is_empty() {
-          return 0;
+          return (t.key, t.vm_due, false, t.keep_ready, Some("缺少 Muse 登录 Cookie".to_string()));
         }
-        let bucket = format!("{}:{}", key.provider_id.as_str(), key.uuid);
-        let warmed = matches!(
-          crate::protocol_muse::keep_muse_vm_warm(&bucket, proxy_url.as_ref(), &cookie_header).await,
-          Ok(true)
-        );
+        let still_keep_ready = if t.keep_ready {
+          let locked = self.inner.lock().await;
+          let gen_ok = locked.account_keep_ready_gen.get(&t.key).copied().unwrap_or(0) == t.keep_ready_gen;
+          let flag_ok = locked
+            .store
+            .accounts
+            .iter()
+            .any(|a| a.provider_id == t.key.provider_id && a.uuid == t.key.uuid && a.keep_ready);
+          gen_ok && flag_ok
+        } else {
+          false
+        };
+        if still_keep_ready {
+          crate::protocol_muse::sync_muse_priority_account_pool_key(
+            &t.key.uuid,
+            Some(&cookie_header),
+            t.proxy_url.as_ref(),
+          );
+        }
+        let bucket = format!("{}:{}", t.key.provider_id.as_str(), t.key.uuid);
+        let mut vm_ok = true;
+        let mut last_err: Option<String> = None;
+        if t.vm_due {
+          match crate::protocol_muse::keep_muse_vm_warm(&bucket, t.proxy_url.as_ref(), &cookie_header).await {
+            Ok(true) => vm_ok = true,
+            Ok(false) => {
+              vm_ok = false;
+              last_err = Some("Muse 登录态已失效，请重新登录".to_string());
+            }
+            Err(err) => {
+              vm_ok = false;
+              last_err = Some(err);
+            }
+          }
+        }
+        let channel_ok = if still_keep_ready {
+          match crate::protocol_muse::ensure_muse_channel_ready(
+            t.proxy_url.as_ref(),
+            &cookie_header,
+            force_channel_reverify || t.vm_due,
+          )
+          .await
+          {
+            Ok(true) => true,
+            Ok(false) => {
+              if last_err.is_none() {
+                last_err = Some("Muse 登录态或发送通道未就绪".to_string());
+              }
+              false
+            }
+            Err(err) => {
+              if last_err.is_none() {
+                last_err = Some(err);
+              }
+              false
+            }
+          }
+        } else {
+          true
+        };
+        let overall_ok = vm_ok && channel_ok;
         #[cfg(desktop)]
-        if warmed {
-          if let Some(label) = warm_label {
+        if overall_ok {
+          if let Some(label) = t.warm_label {
             if let Some(wv) = app.get_webview(&label) {
               let _ = wv.eval(MUSE_WEBVIEW_RECONNECT_NUDGE_JS);
             }
           }
         }
         #[cfg(not(desktop))]
-        let _ = warm_label;
-        if warmed { 1 } else { 0 }
+        let _ = t.warm_label;
+        (t.key, t.vm_due, overall_ok, still_keep_ready, last_err)
       })
       .buffer_unordered(4)
       .collect()
       .await;
 
-    results.into_iter().sum()
+    let done_at = now_ms();
+    let mut warmed_count = 0usize;
+    let snap_opt = {
+      let mut locked = self.inner.lock().await;
+      let mut status_changed = !proxy_failed_keys.is_empty();
+      for (key, vm_due, ok, still_kr, err_opt) in results {
+        if vm_due || !ok {
+          let entry = locked.muse_vm_keep_alive_state.entry(key.clone()).or_default();
+          record_muse_vm_keep_alive_outcome(entry, done_at, ok);
+        }
+        if still_kr {
+          let is_still_current = locked
+            .store
+            .accounts
+            .iter()
+            .any(|a| a.provider_id == key.provider_id && a.uuid == key.uuid && a.keep_ready);
+          if is_still_current {
+            if ok {
+              if locked.keep_ready_errors.remove(&key).is_some() {
+                status_changed = true;
+              }
+              locked.keep_ready_waiting_reasons.remove(&key);
+            } else if let Some(err) = err_opt {
+              if locked.keep_ready_errors.get(&key) != Some(&err) {
+                locked.keep_ready_errors.insert(key.clone(), err);
+                status_changed = true;
+              }
+            }
+          }
+        }
+        if ok {
+          warmed_count += 1;
+        }
+      }
+      if status_changed {
+        Some(Self::snapshot_from_locked(&locked))
+      } else {
+        None
+      }
+    };
+    if let Some(snap) = snap_opt {
+      self.emit_snapshot(app, &snap);
+    }
+
+    warmed_count
   }
 
   pub(crate) async fn backup_all_authenticated_cookies_to_vault(
@@ -402,18 +644,40 @@ impl SessionManager {
       .await;
   }
 
+  #[allow(dead_code)]
   pub(super) async fn run_background_keep_alive_tick_with_mode(
     self: &Arc<Self>,
     app: &AppHandle,
     force_all: bool,
   ) -> KeepAliveReport {
+    self
+      .run_background_keep_alive_tick_with_scope(app, KeepAliveScope::AllAuthenticated, force_all)
+      .await
+  }
+
+  pub(super) async fn run_background_keep_alive_tick_with_scope(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    scope: KeepAliveScope,
+    force_all: bool,
+  ) -> KeepAliveReport {
     use futures_util::stream::{self, StreamExt};
 
     let now = now_ms();
-    let (total_auth, selected): (usize, Vec<(AccountKey, Option<Url>, PathBuf, ProviderSpec, Url)>) = {
+    struct KeepAliveCandidate {
+      key: AccountKey,
+      proxy_url: Option<Url>,
+      proxy_raw: String,
+      app_data_dir: PathBuf,
+      profile_dir: PathBuf,
+      spec: ProviderSpec,
+      entry_url: Url,
+    }
+    let (total_auth, selected): (usize, Vec<KeepAliveCandidate>) = {
       let mut locked = self.inner.lock().await;
       let mut total_auth = 0usize;
       let mut candidates = Vec::new();
+      let mut skipped_proxy_err: Vec<(AccountKey, u64)> = Vec::new();
       for acc in &locked.store.accounts {
         if acc.auth_state != AuthState::Authenticated {
           continue;
@@ -423,8 +687,11 @@ impl SessionManager {
           provider_id: acc.provider_id.clone(),
           uuid: acc.uuid.clone(),
         };
+        if !scope_matches_account(&scope, &key, acc.keep_ready) {
+          continue;
+        }
+        let min_interval = keep_alive_interval_for_account(acc, now);
         if !force_all {
-          let min_interval = keep_alive_interval_for_account(acc, now);
           if locked
             .keep_alive_last_at
             .get(&key)
@@ -442,22 +709,59 @@ impl SessionManager {
         let Ok(entry_url) = Url::parse(&spec.info.entry_url) else {
           continue;
         };
-        let proxy_url = Self::resolve_account_effective_proxy(&locked.store, acc)
-          .ok()
-          .flatten();
-        candidates.push((key, proxy_url, locked.app_data_dir.clone(), spec, entry_url));
+        let proxy_url = match Self::resolve_account_effective_proxy_strict(&locked.store, acc) {
+          Ok(p) => p,
+          Err(err) => {
+            eprintln!(
+              "[keep-alive] 跳过账号 {}:{}（代理配置未就绪，禁止直连退回）: {}",
+              key.provider_id.as_str(),
+              key.uuid,
+              err
+            );
+            skipped_proxy_err.push((key, min_interval));
+            continue;
+          }
+        };
+        let proxy_raw = proxy_url
+          .as_ref()
+          .map(platform::format_account_proxy)
+          .unwrap_or_default();
+        let profile_dir = locked.app_data_dir.join("profiles").join(&key.uuid);
+        candidates.push(KeepAliveCandidate {
+          key,
+          proxy_url,
+          proxy_raw,
+          app_data_dir: locked.app_data_dir.clone(),
+          profile_dir,
+          spec,
+          entry_url,
+        });
         if !force_all && candidates.len() >= KEEP_ALIVE_BATCH_LIMIT {
           break;
         }
       }
-      for (key, _, _, _, _) in &candidates {
-        locked.keep_alive_last_at.insert(key.clone(), now);
+      for (k, min_interval) in skipped_proxy_err {
+        // Retry in ~30s once proxy/relay finishes starting, rather than waiting a full cycle.
+        let retry_ts = now.saturating_sub(min_interval.saturating_sub(30_000));
+        locked.keep_alive_last_at.insert(k, retry_ts);
+      }
+      for cand in &candidates {
+        locked.keep_alive_last_at.insert(cand.key.clone(), now);
       }
       (total_auth, candidates)
     };
 
     let per_account_counts: Vec<(usize, usize)> = stream::iter(selected)
-      .map(|(key, proxy_url, app_data_dir, spec, entry_url)| async move {
+      .map(|cand| async move {
+        let KeepAliveCandidate {
+          key,
+          proxy_url,
+          proxy_raw,
+          app_data_dir,
+          profile_dir,
+          spec,
+          entry_url,
+        } = cand;
         let mut acct_vaulted = 0usize;
         let mut acct_refreshed = 0usize;
         let Some((probe_url, referer)) = keep_alive_probe_target(&key.provider_id) else {
@@ -533,14 +837,35 @@ impl SessionManager {
               &spec.allowed_hosts,
             );
             if changed {
-              let _ = cookie_vault::upsert_account_cookies(&app_data_dir, &key, merged.clone());
-              Self::invalidate_account_cookie_cache(&key);
-              #[cfg(target_os = "macos")]
-              if let Ok(parsed_uuid) = Uuid::parse_str(&key.uuid) {
-                let _ = platform::write_macos_cookies_to_store(app, parsed_uuid, &merged).await;
+              // Always sync rotated cookies into the webview store FIRST before updating vault/metadata
+              // so Windows WebView2 cannot later overwrite the vault with stale cookies.
+              match self
+                .write_imported_cookies_to_store(
+                  app,
+                  &key,
+                  &entry_url,
+                  &proxy_raw,
+                  &profile_dir,
+                  &merged,
+                )
+                .await
+              {
+                Ok(summary_opt) => {
+                  let _ = cookie_vault::upsert_account_cookies(&app_data_dir, &key, merged.clone());
+                  Self::invalidate_account_cookie_cache(&key);
+                  let summary = summary_opt
+                    .unwrap_or_else(|| summarize_imported_cookies_expiry(&merged, now_ms()));
+                  self.apply_cookie_expiry_summary(app, &key, summary).await;
+                }
+                Err(err) => {
+                  eprintln!(
+                    "[keep-alive] 写入轮换后 Cookie 到网页存储失败（{}:{}），保留既有会话避免覆盖: {}",
+                    key.provider_id.as_str(),
+                    key.uuid,
+                    err
+                  );
+                }
               }
-              #[cfg(desktop)]
-              self.refresh_account_cookie_expiry(app, key.clone(), true).await;
             }
           }
         }
@@ -594,6 +919,8 @@ mod keep_alive_tests {
       cookie_expires_at_ms: None,
       cookie_session_only: false,
       lightweight_chat: false,
+      keep_ready: false,
+      keep_ready_updated_at_ms: None,
       cue_agents: Vec::new(),
       active_cue_agent_uid: None,
     }

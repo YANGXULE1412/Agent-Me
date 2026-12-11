@@ -470,10 +470,14 @@ impl SessionManager {
       let new_id = record.id.clone();
       let group_payload = Self::group_metadata_event_payload(&record);
       locked.store.group_chats.push(record);
-      if let Err(err) = save_store_atomic(&locked.store_path, &locked.store) {
-        locked.store.group_chats.pop();
+      let save_rev = self.bump_store_disk_revision();
+      drop(locked);
+      if let Err(err) = self.persist_store_serialized(save_rev).await {
+        let mut locked = self.inner.lock().await;
+        locked.store.group_chats.retain(|g| g.id != new_id);
         return Err(err);
       }
+      let mut locked = self.inner.lock().await;
       self.mark_store_dirty();
       Self::spawn_self_hosted_event_push(
         app,
@@ -542,14 +546,23 @@ impl SessionManager {
       {
         locked.store.group_chats[idx].commander = valid_members.first().cloned();
       }
-      if let Err(err) = save_store_atomic(&locked.store_path, &locked.store) {
-        locked.store.group_chats[idx].name = prev_name;
-        locked.store.group_chats[idx].members = existing_members;
-        locked.store.group_chats[idx].member_roles = prev_roles;
-        locked.store.group_chats[idx].thread_bindings = prev_bindings;
-        locked.store.group_chats[idx].commander = prev_commander;
+      let save_rev = self.bump_store_disk_revision();
+      drop(locked);
+      if let Err(err) = self.persist_store_serialized(save_rev).await {
+        let mut locked = self.inner.lock().await;
+        if let Some(g) = locked.store.group_chats.iter_mut().find(|g| g.id == group_id) {
+          g.name = prev_name;
+          g.members = existing_members;
+          g.member_roles = prev_roles;
+          g.thread_bindings = prev_bindings;
+          g.commander = prev_commander;
+        }
         return Err(err);
       }
+      let mut locked = self.inner.lock().await;
+      let Some(idx) = locked.store.group_chats.iter().position(|g| g.id == group_id) else {
+        return Err("未找到对应的群聊".to_string());
+      };
 
       #[cfg(desktop)]
       locked
@@ -667,17 +680,25 @@ impl SessionManager {
     locked.store.group_chats[idx].shared_context = clean_context;
     locked.store.group_chats[idx].shared_skills = clean_skills;
     locked.store.group_chats[idx].member_roles = clean_roles;
+    let prev_bindings = locked.store.group_chats[idx].thread_bindings.clone();
     if !changed_cue_role_members.is_empty() {
       locked.store.group_chats[idx].thread_bindings.retain(|tb| {
         !changed_cue_role_members.contains(&(tb.member.provider_id.clone(), tb.member.uuid.clone()))
       });
     }
-    if let Err(err) = save_store_atomic(&locked.store_path, &locked.store) {
-      locked.store.group_chats[idx].shared_context = prev_ctx;
-      locked.store.group_chats[idx].shared_skills = prev_skills;
-      locked.store.group_chats[idx].member_roles = prev_roles;
+    let save_rev = self.bump_store_disk_revision();
+    drop(locked);
+    if let Err(err) = self.persist_store_serialized(save_rev).await {
+      let mut locked = self.inner.lock().await;
+      if let Some(g) = locked.store.group_chats.iter_mut().find(|g| g.id == group_id) {
+        g.shared_context = prev_ctx;
+        g.shared_skills = prev_skills;
+        g.member_roles = prev_roles;
+        g.thread_bindings = prev_bindings;
+      }
       return Err(err);
     }
+    let mut locked = self.inner.lock().await;
 
     #[cfg(desktop)]
     locked
@@ -719,10 +740,16 @@ impl SessionManager {
     };
 
     locked.store.group_chats[idx].shared_context = final_ctx;
-    if let Err(err) = save_store_atomic(&locked.store_path, &locked.store) {
-      locked.store.group_chats[idx].shared_context = prev;
+    let save_rev = self.bump_store_disk_revision();
+    drop(locked);
+    if let Err(err) = self.persist_store_serialized(save_rev).await {
+      let mut locked = self.inner.lock().await;
+      if let Some(g) = locked.store.group_chats.iter_mut().find(|g| g.id == group_id) {
+        g.shared_context = prev;
+      }
       return Err(err);
     }
+    let mut locked = self.inner.lock().await;
 
     #[cfg(desktop)]
     locked
@@ -746,10 +773,17 @@ impl SessionManager {
         .position(|g| g.id == group_id)
         .ok_or_else(|| "未找到对应的群聊".to_string())?;
       let removed = locked.store.group_chats.remove(idx);
-      if let Err(err) = save_store_atomic(&locked.store_path, &locked.store) {
-        locked.store.group_chats.insert(idx, removed);
+      let save_rev = self.bump_store_disk_revision();
+      drop(locked);
+      if let Err(err) = self.persist_store_serialized(save_rev).await {
+        let mut locked = self.inner.lock().await;
+        if !locked.store.group_chats.iter().any(|g| g.id == removed.id) {
+          let insert_idx = idx.min(locked.store.group_chats.len());
+          locked.store.group_chats.insert(insert_idx, removed);
+        }
         return Err(err);
       }
+      let mut locked = self.inner.lock().await;
       self.mark_store_dirty();
       Self::spawn_self_hosted_event_push(
         app,
@@ -818,13 +852,15 @@ impl SessionManager {
       created_at,
     )?;
 
-    let prev_agents = locked.store.external_agents.clone();
-    let prev_groups = locked.store.group_chats.clone();
+    let target_id = record.id.clone();
+    let prev_record = existing_pos.map(|pos| locked.store.external_agents[pos].clone());
+    let mut key_rename: Option<(AccountKey, AccountKey)> = None;
     if let Some(pos) = existing_pos {
       let old_key = locked.store.external_agents[pos].account_key();
       let new_key = record.account_key();
       locked.store.external_agents[pos] = record;
       if old_key != new_key {
+        key_rename = Some((old_key.clone(), new_key.clone()));
         for group in &mut locked.store.group_chats {
           for m in &mut group.members {
             if *m == old_key {
@@ -847,11 +883,39 @@ impl SessionManager {
       locked.store.external_agents.push(record);
     }
 
-    if let Err(err) = save_store_atomic(&locked.store_path, &locked.store) {
-      locked.store.external_agents = prev_agents;
-      locked.store.group_chats = prev_groups;
+    let save_rev = self.bump_store_disk_revision();
+    drop(locked);
+    if let Err(err) = self.persist_store_serialized(save_rev).await {
+      let mut locked = self.inner.lock().await;
+      if let Some(old_record) = prev_record {
+        if let Some(existing) = locked.store.external_agents.iter_mut().find(|e| e.id == target_id) {
+          *existing = old_record;
+        }
+        if let Some((old_key, new_key)) = key_rename {
+          for group in &mut locked.store.group_chats {
+            for m in &mut group.members {
+              if *m == new_key {
+                *m = old_key.clone();
+              }
+            }
+            for mr in &mut group.member_roles {
+              if mr.member == new_key {
+                mr.member = old_key.clone();
+              }
+            }
+            for tb in &mut group.thread_bindings {
+              if tb.member == new_key {
+                tb.member = old_key.clone();
+              }
+            }
+          }
+        }
+      } else {
+        locked.store.external_agents.retain(|e| e.id != target_id);
+      }
       return Err(err);
     }
+    let locked = self.inner.lock().await;
 
     Ok(Self::snapshot_from_locked(&locked))
   }
@@ -866,19 +930,18 @@ impl SessionManager {
       .position(|e| e.id == norm_id)
       .ok_or_else(|| "未找到对应的外部成员".to_string())?;
     let removed_key = locked.store.external_agents[pos].account_key();
-    let prev_agents = locked.store.external_agents.clone();
     let prev_groups = locked.store.group_chats.clone();
 
-    locked.store.external_agents.remove(pos);
+    let removed_agent = locked.store.external_agents.remove(pos);
     locked.store.cue_direct_chats.retain(|c| {
       !(c.provider_id.as_ref() == Some(&removed_key.provider_id)
         && c.account_uuid == removed_key.uuid)
     });
-    if locked
+    let had_active_slot = locked
       .active_slot
       .as_ref()
-      .is_some_and(|s| s.account_key == removed_key)
-    {
+      .is_some_and(|s| s.account_key == removed_key);
+    if had_active_slot {
       locked.active_slot = None;
     }
     for group in &mut locked.store.group_chats {
@@ -887,11 +950,18 @@ impl SessionManager {
       group.thread_bindings.retain(|tb| tb.member != removed_key);
     }
 
-    if let Err(err) = save_store_atomic(&locked.store_path, &locked.store) {
-      locked.store.external_agents = prev_agents;
+    let save_rev = self.bump_store_disk_revision();
+    drop(locked);
+    if let Err(err) = self.persist_store_serialized(save_rev).await {
+      let mut locked = self.inner.lock().await;
+      if !locked.store.external_agents.iter().any(|e| e.id == removed_agent.id) {
+        let insert_idx = pos.min(locked.store.external_agents.len());
+        locked.store.external_agents.insert(insert_idx, removed_agent);
+      }
       locked.store.group_chats = prev_groups;
       return Err(err);
     }
+    let mut locked = self.inner.lock().await;
 
     #[cfg(desktop)]
     locked
@@ -938,12 +1008,18 @@ impl SessionManager {
     locked.store.group_chats[idx].max_relay_hops = clamped_hops;
     locked.store.group_chats[idx].commander = next_commander;
 
-    if let Err(err) = save_store_atomic(&locked.store_path, &locked.store) {
-      locked.store.group_chats[idx].workflow_mode = prev_mode;
-      locked.store.group_chats[idx].max_relay_hops = prev_hops;
-      locked.store.group_chats[idx].commander = prev_commander;
+    let save_rev = self.bump_store_disk_revision();
+    drop(locked);
+    if let Err(err) = self.persist_store_serialized(save_rev).await {
+      let mut locked = self.inner.lock().await;
+      if let Some(g) = locked.store.group_chats.iter_mut().find(|g| g.id == group_id) {
+        g.workflow_mode = prev_mode;
+        g.max_relay_hops = prev_hops;
+        g.commander = prev_commander;
+      }
       return Err(err);
     }
+    let locked = self.inner.lock().await;
     self.mark_store_dirty();
 
     Ok(Self::snapshot_from_locked(&locked))
@@ -967,10 +1043,16 @@ impl SessionManager {
     locked.store.group_chats[idx]
       .thread_bindings
       .retain(|tb| tb.member != target_key);
-    if let Err(err) = save_store_atomic(&locked.store_path, &locked.store) {
-      locked.store.group_chats[idx].thread_bindings = prev_bindings;
+    let save_rev = self.bump_store_disk_revision();
+    drop(locked);
+    if let Err(err) = self.persist_store_serialized(save_rev).await {
+      let mut locked = self.inner.lock().await;
+      if let Some(g) = locked.store.group_chats.iter_mut().find(|g| g.id == group_id) {
+        g.thread_bindings = prev_bindings;
+      }
       return Err(err);
     }
+    let mut locked = self.inner.lock().await;
     #[cfg(desktop)]
     locked
       .group_context_synced
@@ -1017,10 +1099,16 @@ impl SessionManager {
       .position(|g| g.id == group_id)
       .ok_or_else(|| "未找到对应的群聊".to_string())?;
     let prev = std::mem::take(&mut locked.store.group_chats[idx].messages);
-    if let Err(err) = save_store_atomic(&locked.store_path, &locked.store) {
-      locked.store.group_chats[idx].messages = prev;
+    let save_rev = self.bump_store_disk_revision();
+    drop(locked);
+    if let Err(err) = self.persist_store_serialized(save_rev).await {
+      let mut locked = self.inner.lock().await;
+      if let Some(g) = locked.store.group_chats.iter_mut().find(|g| g.id == group_id) {
+        g.messages = prev;
+      }
       return Err(err);
     }
+    let mut locked = self.inner.lock().await;
     if let Ok(mut map) = self.group_webview_interactions.lock() {
       for m in &prev {
         map.remove(&m.id);
@@ -1062,13 +1150,18 @@ impl SessionManager {
     if !keep_shared_context {
       locked.store.group_chats[idx].shared_context.clear();
     }
-    if let Err(err) = save_store_atomic(&locked.store_path, &locked.store) {
-      let g = &mut locked.store.group_chats[idx];
-      g.messages = prev_msgs;
-      g.thread_bindings = prev_bindings;
-      g.shared_context = prev_ctx;
+    let save_rev = self.bump_store_disk_revision();
+    drop(locked);
+    if let Err(err) = self.persist_store_serialized(save_rev).await {
+      let mut locked = self.inner.lock().await;
+      if let Some(g) = locked.store.group_chats.iter_mut().find(|g| g.id == group_id) {
+        g.messages = prev_msgs;
+        g.thread_bindings = prev_bindings;
+        g.shared_context = prev_ctx;
+      }
       return Err(err);
     }
+    let mut locked = self.inner.lock().await;
     if let Ok(mut map) = self.group_webview_interactions.lock() {
       for m in &prev_msgs {
         map.remove(&m.id);
@@ -4101,7 +4194,7 @@ impl SessionManager {
       let Some(spec) = resolve_provider(&member_key.provider_id) else {
         return None;
       };
-      let proxy = Self::resolve_account_effective_proxy(&locked.store, acc).ok().flatten();
+      let proxy_res = Self::resolve_account_effective_proxy(&locked.store, acc);
       let group_opt = locked.store.group_chats.iter().find(|g| g.id == group_id);
       let bound = group_opt
         .and_then(|g| g.thread_bindings.iter().find(|tb| &tb.member == member_key))
@@ -4121,11 +4214,28 @@ impl SessionManager {
             .find(|p| p.agent_uid == aid)
             .map(|p| format!("https://cue.im/chat/{}", p.session_uid))
         });
-      (true, proxy, acc.timezone.clone(), spec.info.entry_url, bound)
+      (true, proxy_res, acc.timezone.clone(), spec.info.entry_url, bound)
     };
     if !enabled {
       return None;
     }
+    let proxy_url = match proxy_url {
+      Ok(p) => p,
+      Err(err) => {
+        self
+          .update_group_message_state(
+            app,
+            group_id,
+            msg_id,
+            GroupReplyStatus::Error,
+            None,
+            Some(Some(format!("固定代理不可用，已阻止发送请求：{err}"))),
+            true,
+          )
+          .await;
+        return Some(None);
+      }
+    };
 
     let inlined_stage = match attachment {
       Some(att) => {
@@ -4569,7 +4679,13 @@ impl SessionManager {
             }
         }) {
           if let Some(spec) = resolve_provider(&acc.provider_id) {
-            let proxy = Self::resolve_account_effective_proxy(&locked.store, acc).ok().flatten();
+            let proxy = match Self::resolve_account_effective_proxy(&locked.store, acc) {
+              Ok(p) => p,
+              Err(err) => {
+                eprintln!("[smoke] skipping {:?} '{}': bound proxy error: {err}", acc.provider_id, acc.alias);
+                continue;
+              }
+            };
             picked.push((
               acc.provider_id.clone(),
               acc.uuid.clone(),
@@ -5728,27 +5844,31 @@ impl SessionManager {
             }
             if !collected_media.is_empty() {
               let base_key = base_account_key(member_key);
-              let (app_data_dir, proxy_url) = {
+              let (app_data_dir, proxy_res) = {
                 let locked = self.inner.lock().await;
-                let proxy = Self::find_group_member_account_locked(&locked, member_key)
-                  .and_then(|acc| Self::resolve_account_effective_proxy(&locked.store, acc).ok().flatten());
+                let proxy = match Self::find_group_member_account_locked(&locked, member_key) {
+                  Some(acc) => Self::resolve_account_effective_proxy(&locked.store, acc),
+                  None => Ok(None),
+                };
                 (locked.app_data_dir.clone(), proxy)
               };
-              let cookie_header = self
-                .read_protocol_cookie_header_for_key(app, &base_key)
-                .await
-                .unwrap_or_default();
-              let cached_media = Self::cache_group_media_attachments(
-                &app_data_dir,
-                &base_key.provider_id,
-                proxy_url.as_ref(),
-                &cookie_header,
-                collected_media,
-              )
-              .await;
-              self
-                .update_group_message_media(app, group_id, msg_id, cached_media)
+              if let Ok(proxy_url) = proxy_res {
+                let cookie_header = self
+                  .read_protocol_cookie_header_for_key(app, &base_key)
+                  .await
+                  .unwrap_or_default();
+                let cached_media = Self::cache_group_media_attachments(
+                  &app_data_dir,
+                  &base_key.provider_id,
+                  proxy_url.as_ref(),
+                  &cookie_header,
+                  collected_media,
+                )
                 .await;
+                self
+                  .update_group_message_media(app, group_id, msg_id, cached_media)
+                  .await;
+              }
             }
             self
               .update_group_message_state(

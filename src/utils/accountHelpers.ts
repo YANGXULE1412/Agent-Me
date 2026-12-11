@@ -3,7 +3,7 @@ import {
   ICON_ME,
   PROVIDER_LOGOS,
 } from "../constants/ui";
-import { escapeHtml, t } from "../i18n";
+import { escapeHtml, t, tBackend } from "../i18n";
 import type {
   AccountKey,
   AccountRecord,
@@ -343,6 +343,55 @@ export function formatProgressSummary(evt: UpdateProgressEvent): string {
       : "";
   if (pct && transferred) return `${pct} · ${transferred}`;
   return pct || transferred;
+}
+
+export function sanitizeProxyDisplay(raw: string | null | undefined): string {
+  const trimmed = (raw ?? "").trim();
+  if (!trimmed) return "";
+  try {
+    const parsed = new URL(trimmed);
+    const host = parsed.hostname.includes(":") ? `[${parsed.hostname}]` : parsed.hostname;
+    if (parsed.port) {
+      return `${parsed.protocol}//${host}:${parsed.port}`;
+    }
+    return `${parsed.protocol}//${host}`;
+  } catch {
+    const atIdx = trimmed.lastIndexOf("@");
+    if (atIdx >= 0) {
+      const schemeMatch = /^([a-zA-Z0-9+.-]+:\/\/)/.exec(trimmed);
+      return `${schemeMatch ? schemeMatch[1] : ""}${trimmed.slice(atIdx + 1)}`;
+    }
+    return trimmed;
+  }
+}
+
+export function resolveAccountKeepReadyBadge(
+  state: ManagerSnapshot,
+  acc: AccountRecord
+): { label: string; title: string; className: string } | null {
+  if (!acc.keepReady) return null;
+  const st = (state.keepReadyStatuses ?? []).find(
+    (s) => s.providerId === acc.providerId && s.uuid === acc.uuid
+  );
+  if (st?.state === "failed") {
+    return {
+      label: t("常驻异常"),
+      title: st.detail ? t("常驻预热失败：{0}", tBackend(st.detail)) : t("常驻预热失败，请检查代理或手动点击账号"),
+      className: "proxy-badge keep-ready-failed",
+    };
+  }
+  if (st?.state === "waiting") {
+    return {
+      label: t("常驻待命"),
+      title: st.detail ? t("等待预热：{0}", tBackend(st.detail)) : t("已加入常驻名单，等待窗口或代理空闲后自动预热"),
+      className: "proxy-badge keep-ready-waiting",
+    };
+  }
+  return {
+    label: t("常驻"),
+    title: t("已开启「保持就绪」，切换免重载"),
+    className: "proxy-badge lightweight-pill",
+  };
 }
 
 export function supportsAccountProxy(platform: ManagerSnapshot["platform"]): boolean {

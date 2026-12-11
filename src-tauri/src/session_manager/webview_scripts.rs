@@ -1714,11 +1714,12 @@ __MAAM_AUTO_APPROVE_WATCHER__
               return true;
             }
           }
-          const btns = document.querySelectorAll('button, [role="button"]');
+          const btnScope = document.querySelector('main, [role="main"], form') || document.body;
+          const btns = btnScope ? btnScope.querySelectorAll('button, [role="button"]') : [];
           for (const b of btns) {
             if (b.closest && b.closest('nav, aside, header')) continue;
             if (b.disabled || b.getAttribute('aria-disabled') === 'true' || !isVisibleBox(b, 12, 12)) continue;
-            const lbl = normText(b.innerText || b.getAttribute('aria-label') || b.getAttribute('title') || '');
+            const lbl = normText(b.textContent || b.getAttribute('aria-label') || b.getAttribute('title') || '');
             if (/^(停止|停止生成|Stop|Stop generating)$/i.test(lbl)) return true;
             const formOrBar = b.closest && b.closest('form, [class*="composer" i], [class*="input" i]');
             if (formOrBar && formOrBar.querySelector('textarea, [contenteditable="true"], [role="textbox"]')) {
@@ -1947,73 +1948,109 @@ pub(super) const DOM_PAINT_READY_JS: &str = r#"(() => {
       return /spinner|skeleton|shimmer|loader|loading/i.test(`${cls} ${aria}`);
     };
     const isLoadingOnlyText = (t) => {
-      const s = (t || '').trim();
+      const s = (t || '').replace(/\s+/g, ' ').replace(/(?:\.{1,3}|…)+$/g, '').trim();
       if (!s) return true;
-      return /^(loading|加载中|正在加载|请稍候|please wait|\.{1,3}|meta|muse|hark)$/i.test(s);
+      return /^(?:loading|加载中|正在加载|请稍候|please wait|meta|muse|hark)$/i.test(s);
+    };
+    const makeResult = (paintReady, inputReady) =>
+      JSON.stringify({ paintReady: Boolean(paintReady), inputReady: Boolean(inputReady) });
+    const hasVisibleInteractive = (sel) => {
+      const els = body.querySelectorAll(sel);
+      for (let i = 0; i < els.length && i < 60; i++) {
+        const el = els[i];
+        if (el.disabled || el.getAttribute && el.getAttribute('aria-disabled') === 'true') continue;
+        if (isLoadingPlaceholderEl(el)) continue;
+        if (el.tagName === 'IFRAME') {
+          const r = el.getBoundingClientRect();
+          if (r.width < 100 || r.height < 100) continue;
+        }
+        if (isTrulyVisible(el)) return true;
+      }
+      return false;
+    };
+    const hasVisibleComposer = () => {
+      const els = body.querySelectorAll('textarea, [contenteditable="true"], [role="textbox"]');
+      for (let i = 0; i < els.length && i < 40; i++) {
+        const el = els[i];
+        if (el.disabled || el.readOnly || (el.getAttribute && el.getAttribute('aria-disabled') === 'true')) continue;
+        if (isLoadingPlaceholderEl(el)) continue;
+        const r = el.getBoundingClientRect();
+        if (r.width >= 60 && r.height >= 16 && isTrulyVisible(el)) return true;
+      }
+      return false;
+    };
+    const hasVisibleLoginControl = () => {
+      const loginInputs = body.querySelectorAll(
+        'input[type="email"], input[type="password"], input[type="tel"], input[autocomplete="one-time-code"], input[autocomplete*="email" i], input[inputmode="email"], input[name*="email" i], input[name*="phone" i], input[name*="code" i], input[name*="otp" i], input[placeholder*="邮箱"], input[placeholder*="手机"], input[placeholder*="验证码"], input[placeholder*="email" i], input[placeholder*="phone" i]'
+      );
+      for (let i = 0; i < loginInputs.length && i < 20; i++) {
+        const el = loginInputs[i];
+        if (el.disabled || el.readOnly || isLoadingPlaceholderEl(el)) continue;
+        const r = el.getBoundingClientRect();
+        if (r.width >= 40 && r.height >= 16 && isTrulyVisible(el)) return true;
+      }
+      const btns = body.querySelectorAll('button, a[href], [role="button"]');
+      for (let i = 0; i < btns.length && i < 40; i++) {
+        const el = btns[i];
+        if (el.disabled || isLoadingPlaceholderEl(el) || !isTrulyVisible(el)) continue;
+        const txt = ((el.innerText || el.textContent || (el.getAttribute && el.getAttribute('aria-label')) || '') + '').trim();
+        if (/log\s*in|sign\s*in|sign\s*up|continue\s*with|继续|登录|注册|验证/i.test(txt)) return true;
+      }
+      return false;
     };
 
+    const composerReady = hasVisibleComposer();
+    const loginReady = composerReady ? false : hasVisibleLoginControl();
     let domReady = false;
+    let inputReady = false;
     if (isHark) {
       const root = document.getElementById('root');
       const rootText = root ? (root.innerText || '').trim() : '';
-      if (!(rootText.length < 4 && (body.innerText || '').trim() === 'Unauthorized')) {
-        let ready = true;
-        if (root) {
-          let rootReady = rootText.length >= 2;
-          if (!rootReady) {
-            const uiEls = root.querySelectorAll('input, button, textarea, [contenteditable="true"], svg, img');
-            for (let i = 0; i < uiEls.length && i < 30; i++) {
-              if (isTrulyVisible(uiEls[i])) {
-                rootReady = true;
-                break;
-              }
-            }
-          }
-          if (!rootReady) ready = false;
-        }
-        if (ready && window.__harkSky && !window.__harkSky.painted) {
+      const bodyTextRendered = (body.innerText || '').trim();
+      const effectiveText = rootText || bodyTextRendered;
+      if (!(rootText.length < 4 && bodyTextRendered === 'Unauthorized')) {
+        let skyReady = true;
+        if (window.__harkSky && !window.__harkSky.painted) {
           const gl = document.getElementById('gl');
           if (gl) {
             try {
-              if (getComputedStyle(gl).visibility === 'hidden') ready = false;
+              if (getComputedStyle(gl).visibility === 'hidden') skyReady = false;
             } catch (_) {}
           }
         }
-        domReady = ready;
+        if (skyReady) {
+          if (composerReady || loginReady) {
+            domReady = true;
+            inputReady = true;
+          } else if (!isLoadingOnlyText(effectiveText)) {
+            const hasUi = hasVisibleInteractive('input:not([type="hidden"]), button, textarea, [contenteditable="true"], [role="button"], a[href]');
+            domReady = hasUi || effectiveText.length >= 20;
+            inputReady = false;
+          }
+        }
       }
     } else {
       const bodyText = (body.innerText || '').trim();
       const interactiveSel = 'input:not([type="hidden"]), textarea, [contenteditable="true"], button, [role="button"], a[href]';
-      const hasVisibleInteractive = (sel) => {
-        const els = body.querySelectorAll(sel);
-        for (let i = 0; i < els.length && i < 60; i++) {
-          const el = els[i];
-          if (isLoadingPlaceholderEl(el)) continue;
-          if (el.tagName === 'IFRAME') {
-            const r = el.getBoundingClientRect();
-            if (r.width < 100 || r.height < 100) continue;
-          }
-          if (isTrulyVisible(el)) return true;
-        }
-        return false;
-      };
       if (isMuse) {
         const hasControl = hasVisibleInteractive(interactiveSel);
         const hasInput = hasVisibleInteractive('input:not([type="hidden"]), textarea, [contenteditable="true"]');
         const hasText = bodyText.length >= 12 && !isLoadingOnlyText(bodyText);
-        domReady = hasControl && (hasText || hasInput);
+        domReady = (composerReady || loginReady) || (hasControl && (hasText || hasInput));
+        inputReady = domReady && (composerReady || loginReady);
       } else {
         const hasContentText = bodyText.length >= 20 && !isLoadingOnlyText(bodyText);
         const hasLayoutOrContent = hasVisibleInteractive('main, article, section, form, nav, header, input:not([type="hidden"]), textarea, [contenteditable="true"], button, [role="button"], a[href], img, canvas, video, iframe');
         const hasDirectControl = hasVisibleInteractive('input:not([type="hidden"]), textarea, [contenteditable="true"], button, [role="button"], iframe');
-        domReady = (hasContentText && hasLayoutOrContent) || hasDirectControl;
+        domReady = (composerReady || loginReady) || (hasContentText && hasLayoutOrContent) || hasDirectControl;
+        inputReady = domReady && (composerReady || loginReady);
       }
     }
 
     if (!domReady) {
       window.__maamReadySince = 0;
       window.__maamReadyFrames = 0;
-      return false;
+      return makeResult(false, false);
     }
 
     if (!window.__maamReadySince) {
@@ -2028,15 +2065,18 @@ pub(super) const DOM_PAINT_READY_JS: &str = r#"(() => {
         };
         requestAnimationFrame(step);
       }
-      return false;
+      return makeResult(false, false);
     }
 
-    if (document.visibilityState === 'hidden') {
-      return (Date.now() - window.__maamReadySince) >= 80;
+    const painted = document.visibilityState === 'hidden'
+      ? (Date.now() - window.__maamReadySince) >= 80
+      : (window.__maamReadyFrames || 0) >= 2 || (Date.now() - window.__maamReadySince) >= 400;
+    if (!painted) {
+      return makeResult(false, false);
     }
-    return (window.__maamReadyFrames || 0) >= 2 || (Date.now() - window.__maamReadySince) >= 400;
+    return makeResult(true, inputReady);
   } catch (_) {
-    return false;
+    return JSON.stringify({ paintReady: false, inputReady: false });
   }
 })()"#;
 
@@ -2216,10 +2256,68 @@ pub(super) const IDENTITY_PROBE_JS: &str = r#"(() => {
     if (/^\/(login|signin|signup|auth|sso|verify-phone)(?:\/|$)/.test(path)) {
       return makeLoggedOut(false);
     }
-    const bodyText = (document.body && document.body.innerText) || '';
+    const isElVisible = (el) => {
+      if (!el || !el.isConnected) return false;
+      if (el.hidden || (el.getAttribute && el.getAttribute('aria-hidden') === 'true')) return false;
+      const r = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+      if (!r || r.width < 2 || r.height < 2) return false;
+      let cur = el;
+      for (let d = 0; cur && cur.nodeType === 1 && d < 8; d++) {
+        try {
+          if (cur.hidden || (cur.getAttribute && cur.getAttribute('aria-hidden') === 'true')) return false;
+          const st = getComputedStyle(cur);
+          if (st.display === 'none' || st.visibility === 'hidden') return false;
+          const op = parseFloat(st.opacity);
+          if (!Number.isNaN(op) && op < 0.05) return false;
+        } catch (_) {}
+        cur = cur.parentElement;
+      }
+      return true;
+    };
+    const LOGIN_PHRASE_RE = /登录或创建账户|登录\s*Muse|Log in to Muse|使用其他账户|Use another account|Log in or sign up|Sign in to|登录以继续|通过 Google 继续|Continue with Google|通过 Apple 继续|Continue with Apple|Continue with email|使用邮箱继续|输入验证码|验证码|verification code|enter the code|enter code|check your email|检查你的邮箱|手机号或邮箱/i;
+    const hasVisibleLoginPrompt = () => {
+      const els = document.querySelectorAll('button, a, [role="button"], form, h1, h2, h3, label, [role="dialog"]');
+      for (let i = 0; i < els.length && i < 80; i++) {
+        const el = els[i];
+        if (!isElVisible(el)) continue;
+        const txt = ((el.innerText || el.textContent || (el.getAttribute && el.getAttribute('aria-label')) || '') + '').trim();
+        if (txt && LOGIN_PHRASE_RE.test(txt)) return true;
+      }
+      return false;
+    };
+    let _cachedVisibleBodyText = null;
+    const getVisibleBodyText = () => {
+      if (_cachedVisibleBodyText === null) {
+        if (document.body && typeof document.body.innerText === 'string') {
+          _cachedVisibleBodyText = document.body.innerText;
+        } else {
+          let buf = '';
+          const walk = (node) => {
+            if (!node) return;
+            if (node.nodeType === 3) {
+              buf += (node.nodeValue || '') + ' ';
+              return;
+            }
+            if (node.nodeType === 1) {
+              if (node.hidden || (node.getAttribute && node.getAttribute('aria-hidden') === 'true')) return;
+              try {
+                const st = getComputedStyle(node);
+                if (st.display === 'none' || st.visibility === 'hidden') return;
+                const op = parseFloat(st.opacity);
+                if (!Number.isNaN(op) && op < 0.05) return;
+              } catch (_) {}
+              for (let c = node.firstChild; c; c = c.nextSibling) walk(c);
+            }
+          };
+          walk(document.body);
+          _cachedVisibleBodyText = buf;
+        }
+      }
+      return _cachedVisibleBodyText;
+    };
     const isDomLoginSuspected =
       (!hasChatComposer && !/^\/(settings|profile|account)\b/.test(path) && (hasVisibleLoginInput() || hasFocusedInput)) ||
-      (!hasChatComposer && /登录或创建账户|登录\s*Muse|Log in to Muse|使用其他账户|Use another account|Log in or sign up|Sign in to|登录以继续|通过 Google 继续|Continue with Google|通过 Apple 继续|Continue with Apple|Continue with email|使用邮箱继续|输入验证码|验证码|verification code|enter the code|enter code|check your email|检查你的邮箱|手机号或邮箱/i.test(bodyText));
+      (!hasChatComposer && (hasVisibleLoginPrompt() || LOGIN_PHRASE_RE.test(getVisibleBodyText())));
     if (isDomLoginSuspected) {
       if (host.endsWith('muse.ai')) {
         const acMuse = window.__maamAuthCheck;
@@ -2232,11 +2330,11 @@ pub(super) const IDENTITY_PROBE_JS: &str = r#"(() => {
           }
           return makeLoading();
         }
-      } else if (!(window.__maamAuthCheck && window.__maamAuthCheck.status === 'ok' && hasFocusedInput && !hasVisibleLoginInput())) {
+      } else if (!(window.__maamAuthCheck && window.__maamAuthCheck.status === 'ok' && !hasVisibleLoginInput())) {
         return makeLoggedOut(false);
       }
     }
-    if (host.endsWith('hark.com') && bodyText.trim() === 'Unauthorized') {
+    if (host.endsWith('hark.com') && getVisibleBodyText().trim() === 'Unauthorized') {
       return makeLoggedOut(true);
     }
     if (document.readyState !== 'complete') {
@@ -2265,18 +2363,19 @@ pub(super) const IDENTITY_PROBE_JS: &str = r#"(() => {
           const st = getComputedStyle(el);
           if (st.display === 'none' || st.visibility === 'hidden') return false;
         } catch (_) {}
-        const label = ((el.innerText || el.getAttribute('aria-label') || '') + '').trim();
+        const label = ((el.textContent || el.getAttribute('aria-label') || '') + '').trim();
         return /^(?:重试|Try again|退出|Log out)$/i.test(label);
       });
+      const bodyTxt = getVisibleBodyText();
       const isErrorScreen =
-        /(?:^|\n)\s*(?:出错了|Something went wrong|Application Error|应用出错)\s*(?:\n|$)/.test(bodyText) &&
+        /(?:^|\n|\s)(?:出错了|Something went wrong|Application Error|应用出错)\s*(?:\n|$)/.test(bodyTxt) &&
         hasErrorActionBtn;
       const isDegradedMuseSettings =
         host.endsWith('muse.ai') &&
-        /(?:Meta\s*账户|Meta\s*Account)/i.test(bodyText) &&
-        /(?:帮助与支持|Help\s*&\s*support)/i.test(bodyText) &&
-        /(?:^|\n)\s*(?:退出|Log out)\s*(?:\n|$)/i.test(bodyText) &&
-        !/订阅|使用量|用量|Subscription|Usage|Billing/i.test(bodyText);
+        /(?:Meta\s*账户|Meta\s*Account)/i.test(bodyTxt) &&
+        /(?:帮助与支持|Help\s*&\s*support)/i.test(bodyTxt) &&
+        /(?:退出|Log out)/i.test(bodyTxt) &&
+        !/订阅|使用量|用量|Subscription|Usage|Billing/i.test(bodyTxt);
       if (typeof window.__maamVerifySession === 'function') {
         window.__maamVerifySession(false);
       }
@@ -5705,7 +5804,18 @@ pub(super) const WEBVIEW_BROWSER_DIRECT_CONTROL_JS: &str = r#"(() => {
 
     const cleanBrowserControlBubbles = () => {
       try {
-        const bodyTxt = (document.body && document.body.textContent) || '';
+        const scanRoot = document.querySelector('main, [role="main"]') || document.body;
+        if (!scanRoot) return;
+        const bodyTxt = scanRoot.textContent || '';
+        const divCount = scanRoot.getElementsByTagName('div').length;
+        if (
+          window.__maamBbLastBodyLen === bodyTxt.length &&
+          window.__maamBbLastDivCount === divCount
+        ) {
+          return;
+        }
+        window.__maamBbLastBodyLen = bodyTxt.length;
+        window.__maamBbLastDivCount = divCount;
         if (
           !bodyTxt.includes('[内置浏览器') &&
           !bodyTxt.includes('{"type":"') &&
@@ -5714,7 +5824,7 @@ pub(super) const WEBVIEW_BROWSER_DIRECT_CONTROL_JS: &str = r#"(() => {
           return;
         }
         ensureCleanCss();
-        for (const stale of document.querySelectorAll('[data-maam-bb-sub-host="1"]')) {
+        for (const stale of scanRoot.querySelectorAll('[data-maam-bb-sub-host="1"]')) {
           if (!stale.querySelector('[data-maam-bb-kind="sub"]')) {
             stale.removeAttribute('data-maam-bb-sub-host');
           }
@@ -5741,7 +5851,7 @@ pub(super) const WEBVIEW_BROWSER_DIRECT_CONTROL_JS: &str = r#"(() => {
             return normTxt(rootEl.textContent || '');
           }
         };
-        const nodes = document.querySelectorAll('div, p, li, article');
+        const nodes = scanRoot.querySelectorAll('div, p, li, article');
         for (const el of nodes) {
           if (
             !el ||
@@ -5757,11 +5867,13 @@ pub(super) const WEBVIEW_BROWSER_DIRECT_CONTROL_JS: &str = r#"(() => {
           const meta = extractBubbleMeta(raw);
           if (!meta) continue;
           let childHasSame = false;
-          for (const child of el.querySelectorAll('div, p, li, article')) {
-            const ct = child !== el ? (child.textContent || '') : '';
-            if (ct && extractBubbleMeta(ct)) {
-              childHasSame = true;
-              break;
+          if (el.children.length > 0) {
+            for (const child of el.querySelectorAll('div, p, li, article')) {
+              const ct = child !== el ? (child.textContent || '') : '';
+              if (ct && extractBubbleMeta(ct)) {
+                childHasSame = true;
+                break;
+              }
             }
           }
           if (childHasSame) continue;

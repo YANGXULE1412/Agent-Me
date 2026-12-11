@@ -39,6 +39,7 @@ export type AccountDraft = {
   proxyTestResult?: ProxyTestResult | null;
   confirmClear?: boolean;
   lightweightChat?: boolean;
+  keepReady?: boolean;
 };
 
 export type ProxyPoolNodeTestResult = {

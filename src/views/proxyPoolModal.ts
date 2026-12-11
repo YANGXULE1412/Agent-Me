@@ -14,6 +14,7 @@ import {
   isSameKey,
   localizeAccountAlias,
   localizeProviderShortName,
+  sanitizeProxyDisplay,
 } from "../utils/accountHelpers";
 
 export interface ProxyPoolModalRenderDeps {
@@ -219,6 +220,7 @@ export function renderProxyPoolModalHtml(
                               <button id="pool-sub-clear-btn" class="mini-link-btn" type="button" ${busyPool ? "disabled" : ""}>${tHtml("清空")}</button>
                               ${hasSubLatencies ? `<button id="pool-sub-keep-ok-btn" class="mini-link-btn" type="button" ${busyPool ? "disabled" : ""}>${tHtml("仅留可用")}</button><button id="pool-sub-sort-btn" class="mini-link-btn" type="button" ${busyPool ? "disabled" : ""}>${tHtml("按延迟")}</button>` : ""}
                             </div>
+                            <div class="modal-hint">${tHtml("已启用 {0}/{1} 个订阅节点（单池最多同时运行 40 个节点，固定节点优先启动）", enabledSubCount, ppModal.subNodes.length)}</div>
                             <div class="pool-sub-list">
                               ${
                                 visibleSubNodes.length === 0
@@ -250,7 +252,7 @@ export function renderProxyPoolModalHtml(
                               ${ppModal.testResults
                                 .map(
                                   (r) =>
-                                    `<div class="pool-test-item ${r.ok ? "ok" : "err"}"><span class="pool-test-url">${escapeHtml(r.proxy)}</span><span>${r.ok ? `${r.latencyMs}ms` : escapeHtml(r.message)}</span></div>`
+                                    `<div class="pool-test-item ${r.ok ? "ok" : "err"}"><span class="pool-test-url">${escapeHtml(sanitizeProxyDisplay(r.proxy))}</span><span>${r.ok ? `${r.latencyMs}ms` : escapeHtml(r.message)}</span></div>`
                                 )
                                 .join("")}
                             </div>`

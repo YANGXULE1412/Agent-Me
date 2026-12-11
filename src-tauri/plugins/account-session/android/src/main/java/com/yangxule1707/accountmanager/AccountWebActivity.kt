@@ -1681,22 +1681,38 @@ class AccountWebActivity : AppCompatActivity() {
                 ),
             )
             val restoredUrl = cached?.url
-            applyAndroidProxyIfNeeded(spec.proxyUrl) {
-                if (isDestroyed || isFinishing || currentSpec !== spec) return@applyAndroidProxyIfNeeded
-                if (restoredUrl == null) {
-                    created.loadUrl(spec.entryUrl)
-                } else {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                        created.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
+            applyAndroidProxyIfNeeded(
+                proxyUrl = spec.proxyUrl,
+                onReady = {
+                    if (isDestroyed || isFinishing || currentSpec !== spec) return@applyAndroidProxyIfNeeded
+                    if (restoredUrl == null) {
+                        created.loadUrl(spec.entryUrl)
+                    } else {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                            created.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
+                        }
+                        created.onResume()
+                        spec.timezoneInitScript?.takeIf { it.isNotBlank() }?.let { tzScript ->
+                            created.evaluateJavascript(tzScript, null)
+                        }
+                        committedAuthority = Uri.parse(restoredUrl).encodedAuthority
+                        AccountSessionCoordinator.emitPageCommitVisible(spec, restoredUrl)
                     }
-                    created.onResume()
-                    spec.timezoneInitScript?.takeIf { it.isNotBlank() }?.let { tzScript ->
-                        created.evaluateJavascript(tzScript, null)
-                    }
-                    committedAuthority = Uri.parse(restoredUrl).encodedAuthority
-                    AccountSessionCoordinator.emitPageCommitVisible(spec, restoredUrl)
-                }
-            }
+                },
+                onError = { reason ->
+                    if (isDestroyed || isFinishing || currentSpec !== spec) return@applyAndroidProxyIfNeeded
+                    mainWebView = null
+                    mainWebContainer.removeAllViews()
+                    runCatching { created.destroy() }
+                    AccountSessionCoordinator.emitSessionFailed(
+                        spec.switchSeq,
+                        spec.viewInstanceId,
+                        reason,
+                    )
+                    closingFromManager = true
+                    finish()
+                },
+            )
         } catch (t: Throwable) {
             mainWebView = null
             mainWebContainer.removeAllViews()
@@ -1728,15 +1744,37 @@ class AccountWebActivity : AppCompatActivity() {
             lower.startsWith("socks5://")
     }
 
-    private fun applyAndroidProxyIfNeeded(proxyUrl: String?, onReady: () -> Unit) {
+    private fun applyAndroidProxyIfNeeded(
+        proxyUrl: String?,
+        onReady: () -> Unit,
+        onError: (String) -> Unit,
+    ) {
         val cleaned = proxyUrl?.trim()?.trimEnd('/').orEmpty()
         if (!WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) {
-            onReady()
+            if (cleaned.isNotEmpty()) {
+                onError(
+                    AccountSessionLanguage.text(
+                        "当前系统 WebView 不支持账号独立代理，已阻止加载页面",
+                        "Current Android WebView does not support proxy override; blocked navigation",
+                    ),
+                )
+            } else {
+                onReady()
+            }
             return
         }
         val executor = java.util.concurrent.Executor { r -> uiHandler.post(r) }
         try {
-            if (isSupportedAndroidProxyRule(cleaned)) {
+            if (cleaned.isNotEmpty()) {
+                if (!isSupportedAndroidProxyRule(cleaned)) {
+                    onError(
+                        AccountSessionLanguage.text(
+                            "账号代理规则无效或包含不支持协议，已阻止加载页面",
+                            "Unsupported account proxy rule; blocked navigation",
+                        ),
+                    )
+                    return
+                }
                 val cfg = ProxyConfig.Builder()
                     .addProxyRule(cleaned)
                     .addBypassRule("localhost")
@@ -1753,9 +1791,19 @@ class AccountWebActivity : AppCompatActivity() {
             } else {
                 onReady()
             }
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
             proxyOverrideApplied = false
-            onReady()
+            if (cleaned.isNotEmpty()) {
+                val detail = t.message ?: t.javaClass.simpleName
+                onError(
+                    AccountSessionLanguage.text(
+                        "应用账号独立代理失败（$detail），已阻止加载页面",
+                        "Failed to apply account proxy ($detail); blocked navigation",
+                    ),
+                )
+            } else {
+                onReady()
+            }
         }
     }
 

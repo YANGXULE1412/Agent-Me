@@ -26,12 +26,15 @@ const MAX_NOISE_CHUNK: usize = 65489;
 const MUSE_FS_CHUNK_BYTES: usize = 524_288;
 const CREDS_CACHE_TTL: Duration = Duration::from_secs(240);
 const MUSE_IDLE_SETTLE_MS: u64 = 450;
-const MUSE_CONN_POOL_TTL: Duration = Duration::from_secs(90);
+const MUSE_CONN_POOL_TTL: Duration = Duration::from_secs(180);
+pub const MUSE_CONN_POOL_MAX: usize = 16;
 const SERVICE_DAEMON: u64 = 0;
 const SERVICE_SENTINEL: u64 = 1;
 
 static MUSE_CREDS_CACHE: OnceLock<Mutex<HashMap<String, (MuseGatewayCreds, Instant)>>> = OnceLock::new();
 static MUSE_CONN_POOL: OnceLock<Mutex<HashMap<String, (MuseNoiseConn, Instant)>>> = OnceLock::new();
+static MUSE_APPROVAL_CONN_POOL: OnceLock<Mutex<HashMap<String, (MuseNoiseConn, Instant)>>> = OnceLock::new();
+static MUSE_PRIORITY_BY_ACCOUNT: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
 static MUSE_SUB_ACTION_ID: OnceLock<Mutex<Option<String>>> = OnceLock::new();
 
 #[derive(Debug, Clone)]
@@ -947,14 +950,88 @@ struct MuseNoiseConn {
   subscribed: bool,
 }
 
-fn take_pooled_muse_conn(pool_key: &str) -> Option<MuseNoiseConn> {
-  let pool = MUSE_CONN_POOL.get_or_init(|| Mutex::new(HashMap::new()));
-  let Ok(mut guard) = pool.lock() else {
+fn current_priority_pool_keys() -> HashSet<String> {
+  let Some(map) = MUSE_PRIORITY_BY_ACCOUNT.get() else {
+    return HashSet::new();
+  };
+  map
+    .lock()
+    .map(|guard| guard.values().cloned().collect())
+    .unwrap_or_default()
+}
+
+pub fn sync_muse_priority_account_pool_key(
+  account_uuid: &str,
+  cookie_header: Option<&str>,
+  proxy_url: Option<&url::Url>,
+) {
+  let clean_uuid = account_uuid.trim();
+  if clean_uuid.is_empty() {
+    return;
+  }
+  let map = MUSE_PRIORITY_BY_ACCOUNT.get_or_init(|| Mutex::new(HashMap::new()));
+  if let Ok(mut guard) = map.lock() {
+    if let Some(cookie) = cookie_header.map(str::trim).filter(|s| !s.is_empty()) {
+      guard.insert(
+        clean_uuid.to_string(),
+        muse_creds_cache_key(cookie, proxy_url),
+      );
+    } else {
+      guard.remove(clean_uuid);
+    }
+  }
+}
+
+fn take_pooled_entry<V>(
+  pool: &OnceLock<Mutex<HashMap<String, (V, Instant)>>>,
+  pool_key: &str,
+) -> Option<V> {
+  let cell = pool.get_or_init(|| Mutex::new(HashMap::new()));
+  let Ok(mut guard) = cell.lock() else {
     return None;
   };
   let now = Instant::now();
   guard.retain(|_, (_, inserted)| now.duration_since(*inserted) < MUSE_CONN_POOL_TTL);
   guard.remove(pool_key).map(|(c, _)| c)
+}
+
+fn put_pooled_entry<V>(
+  guard: &mut HashMap<String, (V, Instant)>,
+  pool_key: String,
+  value: V,
+  now: Instant,
+  max_cap: usize,
+  priority_keys: &HashSet<String>,
+) -> bool {
+  guard.retain(|_, (_, inserted)| now.duration_since(*inserted) < MUSE_CONN_POOL_TTL);
+  let incoming_is_priority = priority_keys.contains(&pool_key);
+  while guard.len() >= max_cap && !guard.contains_key(&pool_key) {
+    let non_priority_victim = guard
+      .iter()
+      .filter(|(k, _)| !priority_keys.contains(*k))
+      .min_by_key(|(_, (_, inserted))| *inserted)
+      .map(|(k, _)| k.clone());
+    let victim = if non_priority_victim.is_some() {
+      non_priority_victim
+    } else if incoming_is_priority {
+      guard
+        .iter()
+        .min_by_key(|(_, (_, inserted))| *inserted)
+        .map(|(k, _)| k.clone())
+    } else {
+      None
+    };
+    let Some(victim_key) = victim else {
+      return false;
+    };
+    guard.remove(&victim_key);
+  }
+  guard.insert(pool_key, (value, now));
+  true
+}
+
+fn take_pooled_muse_conn(pool_key: &str) -> Option<MuseNoiseConn> {
+  take_pooled_entry(&MUSE_CONN_POOL, pool_key)
 }
 
 fn put_pooled_muse_conn(pool_key: String, mut conn: MuseNoiseConn) {
@@ -966,12 +1043,39 @@ fn put_pooled_muse_conn(pool_key: String, mut conn: MuseNoiseConn) {
   let Ok(mut guard) = pool.lock() else {
     return;
   };
-  let now = Instant::now();
-  guard.retain(|_, (_, inserted)| now.duration_since(*inserted) < MUSE_CONN_POOL_TTL);
-  if guard.len() >= 16 {
-    guard.clear();
-  }
-  guard.insert(pool_key, (conn, now));
+  let priority_keys = current_priority_pool_keys();
+  let _ = put_pooled_entry(
+    &mut guard,
+    pool_key,
+    conn,
+    Instant::now(),
+    MUSE_CONN_POOL_MAX,
+    &priority_keys,
+  );
+}
+
+fn take_pooled_muse_approval_conn(pool_key: &str) -> Option<MuseNoiseConn> {
+  take_pooled_entry(&MUSE_APPROVAL_CONN_POOL, pool_key)
+}
+
+fn put_pooled_muse_approval_conn(pool_key: String, mut conn: MuseNoiseConn) {
+  conn.sub_line_buf.clear();
+  conn.queued_sub_lines.clear();
+  conn.assemblies.clear();
+  conn.ended_stream_ids.clear();
+  let pool = MUSE_APPROVAL_CONN_POOL.get_or_init(|| Mutex::new(HashMap::new()));
+  let Ok(mut guard) = pool.lock() else {
+    return;
+  };
+  let priority_keys = current_priority_pool_keys();
+  let _ = put_pooled_entry(
+    &mut guard,
+    pool_key,
+    conn,
+    Instant::now(),
+    MUSE_CONN_POOL_MAX,
+    &priority_keys,
+  );
 }
 
 #[allow(dead_code)]
@@ -986,27 +1090,56 @@ pub fn has_fresh_pooled_muse_conn(cookie_header: &str, proxy_url: Option<&url::U
   guard.contains_key(&key)
 }
 
-#[cfg_attr(not(desktop), allow(dead_code))]
-pub async fn prewarm_muse_channel(proxy_url: Option<&url::Url>, cookie_header: &str) {
-  if cookie_header.trim().is_empty() || has_fresh_pooled_muse_conn(cookie_header, proxy_url) {
-    return;
+pub async fn ensure_muse_channel_ready(
+  proxy_url: Option<&url::Url>,
+  cookie_header: &str,
+  force_reverify: bool,
+) -> Result<bool, String> {
+  if cookie_header.trim().is_empty() {
+    return Ok(false);
   }
-  let Ok(client) = build_protocol_http_client(proxy_url, 20) else {
-    return;
+  let pool_key = muse_creds_cache_key(cookie_header, proxy_url);
+  let existing_conn = {
+    let pool = MUSE_CONN_POOL.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = pool.lock().map_err(|_| "Muse 连接池锁异常".to_string())?;
+    let now = Instant::now();
+    guard.retain(|_, (_, inserted)| now.duration_since(*inserted) < MUSE_CONN_POOL_TTL);
+    if !force_reverify {
+      if let Some((_, inserted)) = guard.get(&pool_key) {
+        if now.duration_since(*inserted) < Duration::from_secs(45) {
+          return Ok(true);
+        }
+      }
+    }
+    guard.remove(&pool_key).map(|(c, _)| c)
   };
-  let ProtocolOutcome::Ok(mut conn) = connect_muse_noise(&client, proxy_url, cookie_header).await
-  else {
-    return;
+
+  if let Some(mut conn) = existing_conn {
+    if conn.ping_alive(Duration::from_secs(3)).await.is_ok() {
+      put_pooled_muse_conn(pool_key, conn);
+      return Ok(true);
+    }
+  }
+
+  let client = build_protocol_http_client(proxy_url, 20)?;
+  let mut conn = match connect_muse_noise(&client, proxy_url, cookie_header).await {
+    ProtocolOutcome::Ok(c) => c,
+    ProtocolOutcome::NeedsAuth(_) => return Ok(false),
+    ProtocolOutcome::FallbackWebView(err) => return Err(err),
+    ProtocolOutcome::NeedsApproval { .. } => return Ok(false),
   };
   let sub_body = serde_json::json!({ "delta_stream": true }).to_string();
-  if conn
+  conn
     .send_request_with_id(1, SERVICE_DAEMON, "POST", "/chat/subscribe", sub_body.as_bytes())
-    .await
-    .is_ok()
-  {
-    conn.subscribed = true;
-    put_pooled_muse_conn(muse_creds_cache_key(cookie_header, proxy_url), conn);
-  }
+    .await?;
+  conn.subscribed = true;
+  put_pooled_muse_conn(pool_key, conn);
+  Ok(true)
+}
+
+#[cfg_attr(not(desktop), allow(dead_code))]
+pub async fn prewarm_muse_channel(proxy_url: Option<&url::Url>, cookie_header: &str) {
+  let _ = ensure_muse_channel_ready(proxy_url, cookie_header, false).await;
 }
 
 pub async fn keep_muse_vm_warm(
@@ -1014,11 +1147,21 @@ pub async fn keep_muse_vm_warm(
   proxy_url: Option<&url::Url>,
   cookie_header: &str,
 ) -> Result<bool, String> {
+  keep_muse_vm_warm_at_origin(MUSE_ORIGIN, bucket, proxy_url, cookie_header).await
+}
+
+pub(crate) async fn keep_muse_vm_warm_at_origin(
+  origin: &str,
+  bucket: &str,
+  proxy_url: Option<&url::Url>,
+  cookie_header: &str,
+) -> Result<bool, String> {
   if cookie_header.trim().is_empty() {
     return Ok(false);
   }
+  let clean_origin = origin.trim_end_matches('/');
   let client = crate::protocol_client::build_account_protocol_http_client(bucket, proxy_url, 15)?;
-  let lease_url = format!("{MUSE_ORIGIN}/api/hatch/lease-vm");
+  let lease_url = format!("{clean_origin}/api/hatch/lease-vm");
   let resp = match client
     .post(&lease_url)
     .headers(muse_headers(cookie_header))
@@ -1044,17 +1187,100 @@ pub async fn keep_muse_vm_warm(
       }
     }
   }
-  let _ = client
-    .post(format!("{MUSE_ORIGIN}/api/hatch/vm/wake"))
+  let wake_resp = match client
+    .post(format!("{clean_origin}/api/hatch/vm/wake"))
     .headers(muse_headers(cookie_header))
     .timeout(Duration::from_secs(8))
     .json(&serde_json::json!({ "retry_count": 0 }))
     .send()
-    .await;
-  Ok(true)
+    .await
+  {
+    Ok(r) => r,
+    Err(e) => {
+      crate::protocol_client::evict_account_protocol_http_client(bucket);
+      return Err(format!("Muse VM 唤醒请求失败: {}", format_reqwest_error(&e)));
+    }
+  };
+  let wake_status = wake_resp.status().as_u16();
+  if wake_status == 401 || wake_status == 403 {
+    return Ok(false);
+  }
+  if !wake_resp.status().is_success() {
+    return Err(format!("Muse VM 唤醒接口返回 HTTP {wake_status}"));
+  }
+  if has_fresh_pooled_muse_conn(cookie_header, proxy_url) {
+    return Ok(true);
+  }
+  let recheck = match client
+    .post(&lease_url)
+    .headers(muse_headers(cookie_header))
+    .timeout(Duration::from_secs(8))
+    .json(&serde_json::json!({ "vmType": "standard" }))
+    .send()
+    .await
+  {
+    Ok(r) => r,
+    Err(e) => {
+      crate::protocol_client::evict_account_protocol_http_client(bucket);
+      return Err(format!("Muse VM 唤醒后租约校验失败: {}", format_reqwest_error(&e)));
+    }
+  };
+  let recheck_status = recheck.status().as_u16();
+  if recheck_status == 401 || recheck_status == 403 {
+    return Ok(false);
+  }
+  if recheck.status().is_success() {
+    if let Ok(v) = recheck.json::<Value>().await {
+      if v.get("status").and_then(|s| s.as_str()) == Some("assigned") {
+        return Ok(true);
+      }
+    }
+  }
+  Err("Muse VM 唤醒后租约尚未分配且无可用发送通道".to_string())
 }
 
 impl MuseNoiseConn {
+  async fn ping_alive(&mut self, timeout: Duration) -> Result<(), String> {
+    let ping_token: Vec<u8> = b"maam-ka".to_vec();
+    self
+      .ws
+      .send(Message::Ping(ping_token.clone().into()))
+      .await
+      .map_err(|e| format!("Muse WS ping 发送失败: {e}"))?;
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+      let now = tokio::time::Instant::now();
+      if now >= deadline {
+        return Err("Muse WS ping 等待 Pong 超时".to_string());
+      }
+      match tokio::time::timeout(deadline - now, self.ws.next()).await {
+        Ok(Some(Ok(Message::Pong(data)))) => {
+          if data.as_ref() == ping_token.as_slice() || data.is_empty() {
+            return Ok(());
+          }
+          return Ok(());
+        }
+        Ok(Some(Ok(Message::Ping(payload)))) => {
+          let _ = self.ws.send(Message::Pong(payload)).await;
+        }
+        Ok(Some(Ok(Message::Binary(raw_ws)))) => {
+          let mut plain = vec![0u8; raw_ws.len() + 32];
+          self
+            .transport
+            .read_message(self.recv_nonce, &raw_ws, &mut plain)
+            .map_err(|e| format!("Muse WS 保活期解密失败: {e}"))?;
+          self.recv_nonce += 1;
+        }
+        Ok(Some(Ok(Message::Text(_)))) => continue,
+        Ok(Some(Ok(Message::Close(_)))) | Ok(Some(Err(_))) | Ok(None) => {
+          return Err("Muse WS 连接已断开".to_string());
+        }
+        Ok(Some(Ok(_))) => continue,
+        Err(_) => return Err("Muse WS ping 超时".to_string()),
+      }
+    }
+  }
+
   fn alloc_stream_id(&mut self) -> u64 {
     let id = self.next_stream_id;
     self.next_stream_id = self.next_stream_id.saturating_add(1);
@@ -1483,6 +1709,13 @@ impl MuseNoiseConn {
   }
 
   async fn fetch_all_pending_approvals(&mut self) -> Vec<DirectApprovalRequest> {
+    self
+      .fetch_all_pending_approvals_result()
+      .await
+      .unwrap_or_default()
+  }
+
+  async fn fetch_all_pending_approvals_result(&mut self) -> Result<Vec<DirectApprovalRequest>, String> {
     let val = match self
       .unary_json(SERVICE_SENTINEL, "GET", "/approvals", &[], Duration::from_secs(8))
       .await
@@ -1490,11 +1723,11 @@ impl MuseNoiseConn {
       Ok((status, val)) if (200..300).contains(&status) => val,
       Ok((status, val)) => {
         eprintln!("[muse-approval] GET /approvals HTTP {}: {}", status, val);
-        return Vec::new();
+        return Ok(Vec::new());
       }
       Err(err) => {
         eprintln!("[muse-approval] GET /approvals err: {}", err);
-        return Vec::new();
+        return Err(err);
       }
     };
     let Some(arr) = val
@@ -1512,7 +1745,7 @@ impl MuseNoiseConn {
       .and_then(|v| v.as_array())
       .or_else(|| val.as_array())
     else {
-      return Vec::new();
+      return Ok(Vec::new());
     };
     let mut out = Vec::new();
     for item in arr {
@@ -1541,7 +1774,7 @@ impl MuseNoiseConn {
       }
       out.push(build_muse_approval_request(item, aid));
     }
-    out
+    Ok(out)
   }
 
   async fn fetch_pending_approval(
@@ -4878,36 +5111,68 @@ where
     return Ok(0);
   }
   let client = build_protocol_http_client(proxy_url, 15)?;
-  let mut conn = match connect_muse_noise(&client, proxy_url, cookie_header).await {
-    ProtocolOutcome::Ok(c) => c,
-    ProtocolOutcome::NeedsAuth(m) | ProtocolOutcome::FallbackWebView(m) => return Err(m),
-    ProtocolOutcome::NeedsApproval { .. } => return Ok(0),
-  };
-  let pending = conn.fetch_all_pending_approvals().await;
-  if pending.is_empty() {
-    return Ok(0);
-  }
-  let mut resolved_count = 0usize;
-  for req in pending {
-    let Some(raw_decision) = pick_decision(&req) else {
-      continue;
+  let pool_key = muse_creds_cache_key(cookie_header, proxy_url);
+
+  for pool_try in 0..2usize {
+    let mut from_pool = false;
+    let mut conn = if pool_try == 0 {
+      if let Some(pooled) = take_pooled_muse_approval_conn(&pool_key) {
+        from_pool = true;
+        pooled
+      } else {
+        match connect_muse_noise(&client, proxy_url, cookie_header).await {
+          ProtocolOutcome::Ok(c) => c,
+          ProtocolOutcome::NeedsAuth(m) | ProtocolOutcome::FallbackWebView(m) => return Err(m),
+          ProtocolOutcome::NeedsApproval { .. } => return Ok(0),
+        }
+      }
+    } else {
+      match connect_muse_noise(&client, proxy_url, cookie_header).await {
+        ProtocolOutcome::Ok(c) => c,
+        ProtocolOutcome::NeedsAuth(m) | ProtocolOutcome::FallbackWebView(m) => return Err(m),
+        ProtocolOutcome::NeedsApproval { .. } => return Ok(0),
+      }
     };
-    if let Ok((status, _)) = conn
-      .decide_approval(
-        &req.approval_id,
-        &raw_decision,
-        req.message_revision,
-        req.allow_always_scope.as_deref(),
-        Duration::from_secs(10),
-      )
-      .await
-    {
-      if (200..300).contains(&status) {
-        resolved_count += 1;
+
+    let pending = match conn.fetch_all_pending_approvals_result().await {
+      Ok(list) => list,
+      Err(_) if from_pool => continue,
+      Err(err) => return Err(err),
+    };
+
+    let mut resolved_count = 0usize;
+    let mut transport_ok = true;
+    for req in pending {
+      let Some(raw_decision) = pick_decision(&req) else {
+        continue;
+      };
+      match conn
+        .decide_approval(
+          &req.approval_id,
+          &raw_decision,
+          req.message_revision,
+          req.allow_always_scope.as_deref(),
+          Duration::from_secs(10),
+        )
+        .await
+      {
+        Ok((status, _)) => {
+          if (200..300).contains(&status) {
+            resolved_count += 1;
+          }
+        }
+        Err(_) => {
+          transport_ok = false;
+          break;
+        }
       }
     }
+    if transport_ok {
+      put_pooled_muse_approval_conn(pool_key, conn);
+    }
+    return Ok(resolved_count);
   }
-  Ok(resolved_count)
+  Ok(0)
 }
 
 #[cfg(test)]
@@ -5330,5 +5595,169 @@ mod tests {
     assert_eq!(state.last_status_sig.as_ref(), Some(&same_sig));
     assert_eq!(MUSE_IDLE_SETTLE_MS, 450);
     assert!(!has_fresh_pooled_muse_conn("", None));
+  }
+
+  #[test]
+  fn muse_pool_lru_evicts_single_non_priority_entry_instead_of_clearing() {
+    let base = Instant::now();
+    let mut map: HashMap<String, (usize, Instant)> = HashMap::new();
+    let priority: HashSet<String> = ["k0".to_string(), "k1".to_string()].into_iter().collect();
+    for i in 0..16usize {
+      put_pooled_entry(
+        &mut map,
+        format!("k{i}"),
+        i,
+        base + Duration::from_millis(i as u64),
+        16,
+        &priority,
+      );
+    }
+    assert_eq!(map.len(), 16);
+
+    put_pooled_entry(
+      &mut map,
+      "k16".to_string(),
+      16,
+      base + Duration::from_millis(20),
+      16,
+      &priority,
+    );
+    assert_eq!(map.len(), 16);
+    assert!(map.contains_key("k0"), "priority key k0 must remain");
+    assert!(map.contains_key("k1"), "priority key k1 must remain");
+    assert!(!map.contains_key("k2"), "oldest non-priority key k2 must be evicted");
+    assert!(map.contains_key("k3"), "newer non-priority key k3 must remain");
+    assert!(map.contains_key("k16"), "newly inserted key k16 must exist");
+  }
+
+  #[tokio::test]
+  async fn muse_vm_keep_warm_fails_when_lease_and_wake_return_503() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+      for _ in 0..4 {
+        let Ok((mut sock, _)) = listener.accept().await else {
+          break;
+        };
+        let mut buf = [0u8; 2048];
+        let _ = sock.read(&mut buf).await;
+        let body = r#"{"status":"unavailable"}"#;
+        let resp = format!(
+          "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+          body.len(),
+          body
+        );
+        let _ = sock.write_all(resp.as_bytes()).await;
+      }
+    });
+
+    let res = keep_muse_vm_warm_at_origin(
+      &format!("http://127.0.0.1:{}", addr.port()),
+      "test-muse-503",
+      None,
+      "session=abc",
+    )
+    .await;
+    srv.abort();
+    assert!(res.is_err(), "expected Err on 503 lease+wake, got: {res:?}");
+  }
+
+  #[test]
+  fn full_priority_pool_protects_keep_ready_connections_from_normal_insert() {
+    let base = Instant::now();
+    let mut map: HashMap<String, (usize, Instant)> = HashMap::new();
+    let mut priority: HashSet<String> = HashSet::new();
+    for i in 0..MUSE_CONN_POOL_MAX {
+      let key = format!("pri-{i}");
+      priority.insert(key.clone());
+      assert!(put_pooled_entry(
+        &mut map,
+        key,
+        i,
+        base + Duration::from_millis(i as u64),
+        MUSE_CONN_POOL_MAX,
+        &priority,
+      ));
+    }
+    assert_eq!(map.len(), MUSE_CONN_POOL_MAX);
+
+    let inserted = put_pooled_entry(
+      &mut map,
+      "normal-extra".to_string(),
+      999,
+      base + Duration::from_millis(50),
+      MUSE_CONN_POOL_MAX,
+      &priority,
+    );
+    assert!(!inserted, "normal account must not evict keep-ready connections when pool is full");
+    assert_eq!(map.len(), MUSE_CONN_POOL_MAX);
+    assert!(!map.contains_key("normal-extra"));
+    for i in 0..MUSE_CONN_POOL_MAX {
+      assert!(map.contains_key(&format!("pri-{i}")));
+    }
+  }
+
+  #[tokio::test]
+  async fn muse_pool_ttl_is_180s_and_ping_alive_refreshes_connection() {
+    assert_eq!(MUSE_CONN_POOL_TTL, Duration::from_secs(180));
+    let builder = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = builder.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+      let (sock, _) = builder.accept().await.unwrap();
+      let mut ws = tokio_tungstenite::accept_async(sock).await.unwrap();
+      while let Some(Ok(msg)) = ws.next().await {
+        if let Message::Ping(payload) = msg {
+          let _ = ws.send(Message::Pong(payload)).await;
+          break;
+        }
+      }
+      tokio::time::sleep(Duration::from_millis(200)).await;
+    });
+
+    let (ws, _) = tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{}", addr.port()))
+      .await
+      .unwrap();
+    let keypair = snow::Builder::new(NOISE_PATTERN.parse().unwrap())
+      .generate_keypair()
+      .unwrap();
+    let hs_a = snow::Builder::new(NOISE_PATTERN.parse().unwrap())
+      .local_private_key(&keypair.private)
+      .build_initiator()
+      .unwrap();
+    let hs_b = snow::Builder::new(NOISE_PATTERN.parse().unwrap())
+      .local_private_key(&keypair.private)
+      .build_responder()
+      .unwrap();
+    let _ = (hs_a, hs_b);
+    let mut a = snow::Builder::new("Noise_NN_25519_AESGCM_SHA256".parse().unwrap())
+      .build_initiator()
+      .unwrap();
+    let mut b = snow::Builder::new("Noise_NN_25519_AESGCM_SHA256".parse().unwrap())
+      .build_responder()
+      .unwrap();
+    let mut m1 = vec![0u8; 128];
+    let n1 = a.write_message(&[], &mut m1).unwrap();
+    let mut p1 = vec![0u8; 128];
+    let _ = b.read_message(&m1[..n1], &mut p1).unwrap();
+    let mut m2 = vec![0u8; 128];
+    let n2 = b.write_message(&[], &mut m2).unwrap();
+    let _ = a.read_message(&m2[..n2], &mut p1).unwrap();
+    let transport = a.into_stateless_transport_mode().unwrap();
+
+    let mut conn = MuseNoiseConn {
+      ws,
+      transport,
+      send_nonce: 0,
+      recv_nonce: 0,
+      assemblies: HashMap::new(),
+      next_stream_id: 2,
+      sub_line_buf: String::new(),
+      queued_sub_lines: VecDeque::new(),
+      ended_stream_ids: HashSet::new(),
+      subscribed: true,
+    };
+    assert!(conn.ping_alive(Duration::from_secs(2)).await.is_ok());
+    srv.abort();
   }
 }
