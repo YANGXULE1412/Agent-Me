@@ -4598,6 +4598,7 @@ impl SessionManager {
         }
         #[cfg(not(target_os = "macos"))]
         {
+          let _ = &url;
           String::new()
         }
       };

@@ -3450,8 +3450,13 @@ impl SessionManager {
         platform::lower_desktop_webview_to_bottom(&mgr_wv);
       }
       if let Some(acc_label) = active_acc_label {
-        if let Some(acc_wv) = app.get_webview(&acc_label) {
-          if acc_wv.is_visible().unwrap_or(false) {
+        let acc_visible = locked
+          .warm_pool
+          .values()
+          .find(|e| e.webview_label == acc_label)
+          .is_some_and(|e| !e.is_hidden.load(Ordering::Acquire));
+        if acc_visible {
+          if let Some(acc_wv) = app.get_webview(&acc_label) {
             platform::ensure_desktop_webview_interactive(&acc_wv);
           }
         }
