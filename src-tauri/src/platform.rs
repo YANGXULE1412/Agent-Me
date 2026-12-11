@@ -742,6 +742,15 @@ pub fn windows_webview_options_in_use(error: &tauri::Error) -> bool {
 }
 
 #[cfg(windows)]
+pub fn windows_webview_options_in_use_msg(err: &str) -> bool {
+  let lower = err.to_ascii_lowercase();
+  err.contains("WEBVIEW2_OPTIONS_IN_USE")
+    || lower.contains("0x8007139f")
+    || lower.contains("error_invalid_state")
+    || lower.contains("environment options")
+}
+
+#[cfg(windows)]
 pub async fn on_windows_navigation_completed(
   webview: &tauri::Webview,
   on_completed: impl Fn(Result<url::Url, ()>) + Send + 'static,

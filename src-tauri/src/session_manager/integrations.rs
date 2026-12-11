@@ -513,7 +513,7 @@ impl SessionManager {
             break;
           }
           Err(err) => {
-            if attempt < 3 && platform::windows_webview_options_in_use(&err) {
+            if attempt < 3 && platform::windows_webview_options_in_use_msg(&err) {
               tokio::time::sleep(std::time::Duration::from_millis(80)).await;
               continue;
             }

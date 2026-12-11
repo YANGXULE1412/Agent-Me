@@ -910,7 +910,8 @@ fn attach_builtin_browser_tab_sync(
     .filter(|s| !s.is_empty())
     .and_then(|u| normalize_browser_url(u).ok())
     .unwrap_or_else(|| DEFAULT_BUILTIN_BROWSER_URL.to_string());
-  let _parsed_url: url::Url = start_url_str
+  #[cfg_attr(target_os = "macos", allow(unused_variables))]
+  let parsed_url: url::Url = start_url_str
     .parse()
     .map_err(|_| "内置浏览器初始地址无效".to_string())?;
 
@@ -1063,7 +1064,13 @@ fn attach_builtin_browser_tab_sync(
 
   let wv = main_win
     .add_child(builder, init_pos, init_size)
-    .map_err(|e| format!("挂载内置浏览器视图失败: {e}"))?;
+    .map_err(|e| {
+      #[cfg(windows)]
+      if crate::platform::windows_webview_options_in_use(&e) {
+        return format!("挂载内置浏览器视图失败 [WEBVIEW2_OPTIONS_IN_USE]: {e}");
+      }
+      format!("挂载内置浏览器视图失败: {e}")
+    })?;
   let _ = wv.set_zoom(zoom_factor);
   Ok(wv)
 }

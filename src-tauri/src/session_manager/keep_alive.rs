@@ -853,9 +853,14 @@ impl SessionManager {
                 Ok(summary_opt) => {
                   let _ = cookie_vault::upsert_account_cookies(&app_data_dir, &key, merged.clone());
                   Self::invalidate_account_cookie_cache(&key);
-                  let summary = summary_opt
-                    .unwrap_or_else(|| summarize_imported_cookies_expiry(&merged, now_ms()));
-                  self.apply_cookie_expiry_summary(app, &key, summary).await;
+                  #[cfg(desktop)]
+                  {
+                    let summary = summary_opt
+                      .unwrap_or_else(|| summarize_imported_cookies_expiry(&merged, now_ms()));
+                    self.apply_cookie_expiry_summary(app, &key, summary).await;
+                  }
+                  #[cfg(not(desktop))]
+                  let _ = summary_opt;
                 }
                 Err(err) => {
                   eprintln!(
