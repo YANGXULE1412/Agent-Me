@@ -927,6 +927,28 @@ pub(crate) fn is_pure_stream_delta(
     && !has_extra_updates
 }
 
+#[derive(Debug, Clone)]
+pub(crate) enum PlannedProxyTarget {
+  Pool {
+    pool_name: String,
+    total_nodes: usize,
+    route_label: Option<String>,
+    primary_url: Option<String>,
+    fallback_url: Option<String>,
+  },
+  Single {
+    resolved: String,
+  },
+  None,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct PlannedAccountProxyProbe {
+  pub provider_id: ProviderId,
+  pub uuid: String,
+  pub target: PlannedProxyTarget,
+}
+
 pub struct SessionManager {
   current_seq: Arc<AtomicU64>,
   active_view_id: Arc<AtomicU64>,
@@ -938,6 +960,7 @@ pub struct SessionManager {
   ui_zoom_percent: AtomicU16,
   protocol_capture: AtomicBool,
   main_window_focused: AtomicBool,
+  singbox_ready: AtomicBool,
   notification_seq: std::sync::atomic::AtomicI32,
   notification_targets: std::sync::Mutex<HashMap<i32, NotificationClickTarget>>,
   alerted_account_states: std::sync::Mutex<HashSet<(AccountKey, String)>>,
@@ -1049,6 +1072,7 @@ impl SessionManager {
       ui_zoom_percent: AtomicU16::new(initial_ui_zoom),
       protocol_capture: AtomicBool::new(false),
       main_window_focused: AtomicBool::new(true),
+      singbox_ready: AtomicBool::new(false),
       notification_seq: std::sync::atomic::AtomicI32::new(100),
       notification_targets: std::sync::Mutex::new(HashMap::new()),
       alerted_account_states: std::sync::Mutex::new(HashSet::new()),
@@ -2316,6 +2340,7 @@ impl SessionManager {
         let mut locked = self.inner.lock().await;
         locked.notice = Some(err);
       }
+      self.singbox_ready.store(true, Ordering::Release);
       #[cfg(any(target_os = "macos", windows))]
       {
         let mgr_cue = Arc::clone(self);
@@ -2340,6 +2365,7 @@ impl SessionManager {
 
     #[cfg(mobile)]
     {
+      self.singbox_ready.store(true, Ordering::Release);
       let mgr = Arc::clone(self);
       let app_clone = app.clone();
       let channel = tauri::ipc::Channel::new(move |body| {
@@ -4587,17 +4613,141 @@ impl SessionManager {
     Ok(results)
   }
 
+  pub(crate) fn plan_account_proxy_health_probes(
+    accounts: &[AccountRecord],
+    pools: &[ProxyPool],
+    sb_nodes_by_pool: &HashMap<String, Vec<(String, String, String)>>,
+  ) -> (Vec<PlannedAccountProxyProbe>, Vec<String>) {
+    let mut seen_proxies: HashSet<String> = HashSet::new();
+    let mut unique_proxies: Vec<String> = Vec::new();
+    let mut push_unique = |proxy: &str| {
+      if !proxy.trim().is_empty() && seen_proxies.insert(proxy.to_string()) {
+        unique_proxies.push(proxy.to_string());
+      }
+    };
+
+    let mut planned = Vec::with_capacity(accounts.len());
+    for acc in accounts {
+      if let Some(pid) = acc.proxy_pool_id.as_deref() {
+        if let Some(pool) = pools.iter().find(|p| p.id == pid) {
+          let sb_nodes = sb_nodes_by_pool
+            .get(&pool.id)
+            .map(|v| v.as_slice())
+            .unwrap_or(&[]);
+          let mut ordered: Vec<(String, String, String)> =
+            Vec::with_capacity(pool.proxies.len() + sb_nodes.len());
+          for p in &pool.proxies {
+            let resolved_p = platform::resolve_proxy_url_template_with_session(
+              p,
+              acc.provider_id.as_str(),
+              &acc.uuid,
+              Some(&acc.alias),
+              acc.proxy_session_nonce.as_deref(),
+              true,
+            );
+            ordered.push((format!("manual:{p}"), p.clone(), resolved_p));
+          }
+          for (nid, nname, nurl) in sb_nodes {
+            ordered.push((nid.clone(), nname.clone(), nurl.clone()));
+          }
+          let total_nodes = ordered.len();
+          let (route_label, primary_url, fallback_url) = if ordered.is_empty() {
+            (None, None, None)
+          } else {
+            let clean_pref = acc
+              .proxy_pool_node_id
+              .as_deref()
+              .map(str::trim)
+              .filter(|s| !s.is_empty());
+            let (idx, pinned) = match clean_pref.and_then(|pref| {
+              ordered.iter().position(|(id, _, _)| id == pref)
+            }) {
+              Some(i) => (i, true),
+              None => (
+                crate::proxy_bridge::hash_pool_node_index(&acc.uuid, ordered.len()),
+                false,
+              ),
+            };
+            let label = format!(
+              "{} · {} ({})",
+              pool.name,
+              ordered[idx].1,
+              if pinned { "固定" } else { "自动" }
+            );
+            let primary = ordered[idx].2.clone();
+            push_unique(&primary);
+            let fallback = if !pinned && ordered.len() > 1 {
+              let next_idx = (idx + 1) % ordered.len();
+              let fb = ordered[next_idx].2.clone();
+              push_unique(&fb);
+              Some(fb)
+            } else {
+              None
+            };
+            (Some(label), Some(primary), fallback)
+          };
+          planned.push(PlannedAccountProxyProbe {
+            provider_id: acc.provider_id.clone(),
+            uuid: acc.uuid.clone(),
+            target: PlannedProxyTarget::Pool {
+              pool_name: pool.name.clone(),
+              total_nodes,
+              route_label,
+              primary_url,
+              fallback_url,
+            },
+          });
+          continue;
+        }
+      }
+
+      if let Some(raw_proxy) = acc
+        .proxy_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+      {
+        let resolved_single = platform::resolve_proxy_url_template_with_session(
+          raw_proxy,
+          acc.provider_id.as_str(),
+          &acc.uuid,
+          Some(&acc.alias),
+          acc.proxy_session_nonce.as_deref(),
+          true,
+        );
+        push_unique(&resolved_single);
+        planned.push(PlannedAccountProxyProbe {
+          provider_id: acc.provider_id.clone(),
+          uuid: acc.uuid.clone(),
+          target: PlannedProxyTarget::Single {
+            resolved: resolved_single,
+          },
+        });
+      } else {
+        planned.push(PlannedAccountProxyProbe {
+          provider_id: acc.provider_id.clone(),
+          uuid: acc.uuid.clone(),
+          target: PlannedProxyTarget::None,
+        });
+      }
+    }
+
+    (planned, unique_proxies)
+  }
+
   pub async fn check_accounts_proxy_health(
     &self,
     raw_provider: &str,
   ) -> Result<Vec<AccountProxyHealthResult>, String> {
+    use futures_util::stream::{self, StreamExt};
+
     let provider_id =
       ProviderId::parse(raw_provider).ok_or_else(|| "无效的服务标识".to_string())?;
     let spec = resolve_provider(&provider_id)
       .ok_or_else(|| "未找到对应的服务配置".to_string())?;
     let entry_url = spec.info.entry_url;
 
-    let (accounts, pools) = {
+    let (accounts, pools, needs_singbox) = {
       let locked = self.inner.lock().await;
       let accs = locked
         .store
@@ -4606,192 +4756,141 @@ impl SessionManager {
         .filter(|a| a.provider_id == provider_id)
         .cloned()
         .collect::<Vec<_>>();
-      (accs, locked.store.proxy_pools.clone())
+      let pools = locked.store.proxy_pools.clone();
+      let needs_sb = accs.iter().any(|acc| {
+        acc.proxy_via_relay
+          || acc.proxy_pool_id.as_deref().is_some_and(|pid| {
+            pools.iter().any(|p| {
+              p.id == pid && p.subscription_nodes.iter().any(|n| n.enabled)
+            })
+          })
+      });
+      (accs, pools, needs_sb)
     };
 
-    let mut unique_proxies = HashSet::new();
+    if needs_singbox && !self.singbox_ready.load(Ordering::Acquire) {
+      for _ in 0..40 {
+        if self.singbox_ready.load(Ordering::Acquire) {
+          break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+      }
+    }
+
+    let mut sb_nodes_by_pool: HashMap<String, Vec<(String, String, String)>> = HashMap::new();
     for acc in &accounts {
       if let Some(pid) = acc.proxy_pool_id.as_deref() {
-        if let Some(pool) = pools.iter().find(|p| p.id == pid) {
-          for p in &pool.proxies {
-            unique_proxies.insert(platform::resolve_proxy_url_template(
-              p,
-              acc.provider_id.as_str(),
-              &acc.uuid,
-              Some(&acc.alias),
-            ));
-          }
-          for u in crate::singbox_sidecar::get_pool_local_proxies(&pool.id) {
-            unique_proxies.insert(u.to_string());
-          }
-          continue;
+        if !sb_nodes_by_pool.contains_key(pid) {
+          let nodes = crate::singbox_sidecar::get_pool_local_nodes(pid)
+            .into_iter()
+            .map(|n| (n.node_id, n.name, n.url.to_string()))
+            .collect();
+          sb_nodes_by_pool.insert(pid.to_string(), nodes);
         }
       }
-      if let Some(p) = acc.proxy_url.as_deref() {
-        unique_proxies.insert(platform::resolve_proxy_url_template(
-          p,
-          acc.provider_id.as_str(),
-          &acc.uuid,
-          Some(&acc.alias),
-        ));
-      }
     }
 
-    let mut tasks = Vec::with_capacity(unique_proxies.len());
-    for proxy in unique_proxies {
-      let target = entry_url.clone();
-      tasks.push(tokio::spawn(async move {
-        let res = match platform::test_account_proxy(&target, &proxy).await {
-          Ok(r) => (r.ok, Some(r.latency_ms), r.message),
-          Err(e) => (false, None, e),
-        };
-        (proxy, res)
-      }));
-    }
+    let (planned, unique_proxies) =
+      Self::plan_account_proxy_health_probes(&accounts, &pools, &sb_nodes_by_pool);
 
-    let mut result_map: HashMap<String, (bool, Option<u64>, String)> = HashMap::new();
-    for task in tasks {
-      if let Ok((proxy, res)) = task.await {
-        result_map.insert(proxy, res);
-      }
-    }
-
-    let mut out = Vec::with_capacity(accounts.len());
-    for acc in accounts {
-      if let Some(pid) = acc.proxy_pool_id.as_deref() {
-        if let Some(pool) = pools.iter().find(|p| p.id == pid) {
-          let mut best_ms: Option<u64> = None;
-          let mut ok_count = 0usize;
-          let mut total_nodes = pool.proxies.len();
-          let mut first_err = None;
-          for p in &pool.proxies {
-            let resolved_p = platform::resolve_proxy_url_template(
-              p,
-              acc.provider_id.as_str(),
-              &acc.uuid,
-              Some(&acc.alias),
-            );
-            if let Some((ok, ms, msg)) = result_map.get(&resolved_p) {
-              if *ok {
-                ok_count += 1;
-                if let Some(m) = ms {
-                  best_ms = Some(best_ms.map_or(*m, |prev| prev.min(*m)));
-                }
-              } else if first_err.is_none() {
-                first_err = Some(msg.clone());
-              }
-            }
-          }
-          let sb_nodes = crate::singbox_sidecar::get_pool_local_nodes(&pool.id);
-          let mut ordered_names: Vec<String> =
-            Vec::with_capacity(pool.proxies.len() + sb_nodes.len());
-          let mut ordered_ids: Vec<String> =
-            Vec::with_capacity(pool.proxies.len() + sb_nodes.len());
-          for p in &pool.proxies {
-            ordered_ids.push(format!("manual:{p}"));
-            ordered_names.push(p.clone());
-          }
-          for n in &sb_nodes {
-            ordered_ids.push(n.node_id.clone());
-            ordered_names.push(n.name.clone());
-            if let Some((ok, ms, msg)) = result_map.get(n.url.as_str()) {
-              if *ok {
-                ok_count += 1;
-                if let Some(m) = ms {
-                  best_ms = Some(best_ms.map_or(*m, |prev| prev.min(*m)));
-                }
-              } else if first_err.is_none() {
-                first_err = Some(msg.clone());
-              }
-            }
-          }
-          total_nodes += sb_nodes.len();
-          let route_label = if ordered_names.is_empty() {
-            None
-          } else {
-            let clean_pref = acc
-              .proxy_pool_node_id
-              .as_deref()
-              .map(str::trim)
-              .filter(|s| !s.is_empty());
-            let (idx, pinned) = match clean_pref.and_then(|pref| {
-              ordered_ids.iter().position(|id| id == pref)
-            }) {
-              Some(i) => (i, true),
-              None => (
-                crate::proxy_bridge::hash_pool_node_index(&acc.uuid, ordered_names.len()),
-                false,
-              ),
-            };
-            Some(format!(
-              "{} · {} ({})",
-              pool.name,
-              ordered_names[idx],
-              if pinned { "固定" } else { "自动" }
-            ))
+    let probe_results: Vec<(String, (bool, Option<u64>, String))> = stream::iter(unique_proxies)
+      .map(|proxy| {
+        let target = entry_url.clone();
+        async move {
+          let res = match platform::test_account_proxy(&target, &proxy).await {
+            Ok(r) => (r.ok, Some(r.latency_ms), r.message),
+            Err(e) => (false, None, e),
           };
+          (proxy, res)
+        }
+      })
+      .buffer_unordered(4)
+      .collect()
+      .await;
+
+    let result_map: HashMap<String, (bool, Option<u64>, String)> = probe_results.into_iter().collect();
+
+    let mut out = Vec::with_capacity(planned.len());
+    for item in planned {
+      match item.target {
+        PlannedProxyTarget::Pool {
+          pool_name,
+          total_nodes,
+          route_label,
+          primary_url,
+          fallback_url,
+        } => {
+          let mut checked = 0usize;
+          let mut ok_count = 0usize;
+          let mut best_ms: Option<u64> = None;
+          let mut first_err: Option<String> = None;
+          for probe_url in [primary_url.as_ref(), fallback_url.as_ref()].into_iter().flatten() {
+            checked += 1;
+            if let Some((ok, ms, msg)) = result_map.get(probe_url) {
+              if *ok {
+                ok_count += 1;
+                if let Some(m) = ms {
+                  best_ms = Some(best_ms.map_or(*m, |prev| prev.min(*m)));
+                }
+              } else if first_err.is_none() {
+                first_err = Some(msg.clone());
+              }
+            }
+          }
           let ok = ok_count > 0;
           let route_prefix = route_label
             .as_ref()
             .map(|r| format!("[{r}] "))
             .unwrap_or_default();
-          let message = if ok {
+          let message = if total_nodes == 0 {
+            format!("{route_prefix}代理池「{pool_name}」暂无可用节点")
+          } else if ok {
             format!(
-              "{route_prefix}代理池「{}」可用 ({}/{} 节点 · {}ms)",
-              pool.name,
-              ok_count,
-              total_nodes,
+              "{route_prefix}代理池「{pool_name}」可用 (抽检 {ok_count}/{checked} · 共 {total_nodes} 节点 · {}ms)",
               best_ms.unwrap_or(0)
             )
           } else {
             format!(
-              "{route_prefix}代理池「{}」全部节点不可用：{}",
-              pool.name,
+              "{route_prefix}代理池「{pool_name}」节点暂不可用：{}",
               first_err.unwrap_or_else(|| "连接失败".to_string())
             )
           };
           out.push(AccountProxyHealthResult {
-            provider_id: acc.provider_id,
-            uuid: acc.uuid,
+            provider_id: item.provider_id,
+            uuid: item.uuid,
             configured: true,
             ok,
             latency_ms: best_ms,
             message,
             route_label,
           });
-          continue;
         }
-      }
-      if let Some(raw_proxy) = acc.proxy_url.as_deref() {
-        let resolved_single = platform::resolve_proxy_url_template(
-          raw_proxy,
-          acc.provider_id.as_str(),
-          &acc.uuid,
-          Some(&acc.alias),
-        );
-        let (ok, latency_ms, message) = result_map
-          .get(&resolved_single)
-          .cloned()
-          .unwrap_or((false, None, "未检测到代理状态".to_string()));
-        out.push(AccountProxyHealthResult {
-          provider_id: acc.provider_id,
-          uuid: acc.uuid,
-          configured: true,
-          ok,
-          latency_ms,
-          message,
-          route_label: None,
-        });
-      } else {
-        out.push(AccountProxyHealthResult {
-          provider_id: acc.provider_id,
-          uuid: acc.uuid,
-          configured: false,
-          ok: true,
-          latency_ms: None,
-          message: "未配置独立代理（使用系统网络）".to_string(),
-          route_label: None,
-        });
+        PlannedProxyTarget::Single { resolved } => {
+          let (ok, latency_ms, message) = result_map
+            .get(&resolved)
+            .cloned()
+            .unwrap_or((false, None, "未检测到代理状态".to_string()));
+          out.push(AccountProxyHealthResult {
+            provider_id: item.provider_id,
+            uuid: item.uuid,
+            configured: true,
+            ok,
+            latency_ms,
+            message,
+            route_label: None,
+          });
+        }
+        PlannedProxyTarget::None => {
+          out.push(AccountProxyHealthResult {
+            provider_id: item.provider_id,
+            uuid: item.uuid,
+            configured: false,
+            ok: true,
+            latency_ms: None,
+            message: "未配置独立代理（使用系统网络）".to_string(),
+            route_label: None,
+          });
+        }
       }
     }
     Ok(out)

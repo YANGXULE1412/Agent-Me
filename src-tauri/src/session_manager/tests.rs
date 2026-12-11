@@ -2217,3 +2217,98 @@
     }
     let _ = std::fs::remove_dir_all(&temp_dir);
   }
+
+  #[test]
+  fn proxy_health_probe_plan_expands_rand_once_and_limits_pool_nodes() {
+    use crate::storage::ProxyPool;
+
+    let mut acc_single = make_test_account(
+      ProviderId::muse(),
+      "11111111-1111-4111-8111-111111111111",
+      "rand-single",
+    );
+    acc_single.proxy_url = Some("http://user-{rand}:pass@127.0.0.1:9001".to_string());
+
+    let mut acc_pool_auto = make_test_account(
+      ProviderId::muse(),
+      "22222222-2222-4222-8222-222222222222",
+      "pool-auto",
+    );
+    acc_pool_auto.proxy_pool_id = Some("tamago".to_string());
+
+    let mut acc_pool_pinned = make_test_account(
+      ProviderId::muse(),
+      "33333333-3333-4333-8333-333333333333",
+      "pool-pinned",
+    );
+    acc_pool_pinned.proxy_pool_id = Some("tamago".to_string());
+    acc_pool_pinned.proxy_pool_node_id = Some("sb_3".to_string());
+
+    let pool = ProxyPool {
+      id: "tamago".to_string(),
+      name: "tamago".to_string(),
+      proxies: Vec::new(),
+      timezone: None,
+      subscription_url: None,
+      node_filter: None,
+      subscription_nodes: Vec::new(),
+      subscription_updated_at_ms: None,
+      bypass_tun: false,
+      dynamic_rotating: false,
+      updated_at_ms: 1,
+    };
+
+    let mut sb_nodes_by_pool = HashMap::new();
+    let sb_list: Vec<(String, String, String)> = (0..10)
+      .map(|i| {
+        (
+          format!("sb_{i}"),
+          format!("Node-{i}"),
+          format!("http://127.0.0.1:{}", 20000 + i),
+        )
+      })
+      .collect();
+    sb_nodes_by_pool.insert("tamago".to_string(), sb_list);
+
+    let accounts = vec![acc_single, acc_pool_auto, acc_pool_pinned];
+    let (planned, unique) =
+      SessionManager::plan_account_proxy_health_probes(&accounts, &[pool], &sb_nodes_by_pool);
+
+    assert_eq!(planned.len(), 3);
+    match &planned[0].target {
+      super::PlannedProxyTarget::Single { resolved } => {
+        assert!(!resolved.contains("{rand}"));
+        assert!(unique.contains(resolved));
+      }
+      other => panic!("expected Single target, got {other:?}"),
+    }
+    match &planned[1].target {
+      super::PlannedProxyTarget::Pool {
+        total_nodes,
+        primary_url,
+        fallback_url,
+        ..
+      } => {
+        assert_eq!(*total_nodes, 10);
+        assert!(primary_url.is_some());
+        assert!(fallback_url.is_some());
+        assert_ne!(primary_url, fallback_url);
+      }
+      other => panic!("expected Pool target, got {other:?}"),
+    }
+    match &planned[2].target {
+      super::PlannedProxyTarget::Pool {
+        total_nodes,
+        primary_url,
+        fallback_url,
+        ..
+      } => {
+        assert_eq!(*total_nodes, 10);
+        assert_eq!(primary_url.as_deref(), Some("http://127.0.0.1:20003"));
+        assert!(fallback_url.is_none());
+      }
+      other => panic!("expected Pool target, got {other:?}"),
+    }
+    // 1 single + up to 2 from auto pool + 1 pinned (<= 4 total, NOT 11).
+    assert!(unique.len() <= 4, "expected bounded probes <= 4, got {}", unique.len());
+  }

@@ -17426,7 +17426,10 @@ async function bootstrap(): Promise<void> {
   };
   window.addEventListener("resize", handleDesktopLayoutChange);
   window.visualViewport?.addEventListener("resize", handleDesktopLayoutChange);
-  void refreshProxyHealth(snapshot.selectedProviderId);
+  const initialProviderId = snapshot.selectedProviderId;
+  window.setTimeout(() => {
+    void refreshProxyHealth(snapshot?.selectedProviderId ?? initialProviderId);
+  }, 2500);
   setTimeout(() => {
     void runCheckForUpdates(true);
   }, 3000);
