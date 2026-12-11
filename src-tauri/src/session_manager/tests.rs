@@ -1105,6 +1105,9 @@
         suspended: AtomicBool::new(false),
         last_bounds: std::sync::Mutex::new(None),
         input_frozen: AtomicBool::new(false),
+        profile_verified: true,
+        is_hidden: AtomicBool::new(false),
+        direct_control_active: AtomicBool::new(false),
       },
     );
     #[cfg(not(desktop))]
@@ -1250,6 +1253,9 @@
         suspended: AtomicBool::new(false),
         last_bounds: std::sync::Mutex::new(None),
         input_frozen: AtomicBool::new(false),
+        profile_verified: true,
+        is_hidden: AtomicBool::new(false),
+        direct_control_active: AtomicBool::new(false),
       },
     );
     #[cfg(not(desktop))]
@@ -1464,6 +1470,9 @@
         suspended: AtomicBool::new(false),
         last_bounds: std::sync::Mutex::new(None),
         input_frozen: AtomicBool::new(false),
+        profile_verified: true,
+        is_hidden: AtomicBool::new(false),
+        direct_control_active: AtomicBool::new(false),
       },
     );
     #[cfg(not(desktop))]

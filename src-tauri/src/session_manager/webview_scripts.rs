@@ -1724,8 +1724,20 @@ __MAAM_AUTO_APPROVE_WATCHER__
           const h = (location.hostname || '').toLowerCase();
           if (h === 'muse.ai' || h.endsWith('.muse.ai') || h === 'app.hark.com' || h.endsWith('.hark.com')) {
             const mainEl = document.querySelector('main, [role="main"]');
-            const mainTxt = (mainEl && mainEl.innerText) ? mainEl.innerText.slice(-1600) : '';
-            if (/(?:正在生成|正在回复|正在思考|正在处理|努力思考中|努力工作中|正在搜索|正在检索|Researching|Searching)/i.test(mainTxt)) {
+            let tailTxt = '';
+            if (mainEl) {
+              const kids = mainEl.children;
+              if (kids && kids.length > 0) {
+                const startIdx = Math.max(0, kids.length - 4);
+                for (let i = startIdx; i < kids.length; i++) {
+                  tailTxt += (kids[i].textContent || '') + ' ';
+                }
+                tailTxt = tailTxt.slice(-1600);
+              } else {
+                tailTxt = (mainEl.textContent || '').slice(-1600);
+              }
+            }
+            if (/(?:正在生成|正在回复|正在思考|正在处理|努力思考中|努力工作中|正在搜索|正在检索|Researching|Searching)/i.test(tailTxt)) {
               return true;
             }
           }
@@ -1998,9 +2010,9 @@ pub(super) const DOM_PAINT_READY_JS: &str = r#"(() => {
     }
 
     if (document.visibilityState === 'hidden') {
-      return (Date.now() - window.__maamReadySince) >= 350;
+      return (Date.now() - window.__maamReadySince) >= 80;
     }
-    return (window.__maamReadyFrames || 0) >= 2 || (Date.now() - window.__maamReadySince) >= 600;
+    return (window.__maamReadyFrames || 0) >= 2 || (Date.now() - window.__maamReadySince) >= 400;
   } catch (_) {
     return false;
   }

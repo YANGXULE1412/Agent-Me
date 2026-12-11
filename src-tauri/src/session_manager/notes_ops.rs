@@ -89,7 +89,6 @@ impl SessionManager {
       if locked.store.notes.len() > 500 {
         locked.store.notes.truncate(500);
       }
-      save_store_atomic(&locked.store_path, &locked.store)?;
       self.mark_store_dirty();
       let saved_note = locked
         .store
@@ -97,6 +96,7 @@ impl SessionManager {
         .iter()
         .find(|n| n.title == title && n.updated_at_ms == now)
         .cloned();
+      let persist_pair = (locked.store_path.clone(), locked.store.clone());
       if let Some(note) = saved_note {
         let note_id = note.id.clone();
         Self::spawn_self_hosted_event_push(
@@ -108,8 +108,10 @@ impl SessionManager {
           crate::self_hosted_sync::SyncEventPayload::NoteUpsert { note },
         );
       }
-      Self::snapshot_from_locked(&locked)
+      (persist_pair, Self::snapshot_from_locked(&locked))
     };
+    let (persist_pair, snap) = snap;
+    Self::persist_store_off_lock(persist_pair.0, persist_pair.1).await?;
     self.emit_snapshot(app, &snap);
     Ok(snap)
   }
@@ -124,8 +126,7 @@ impl SessionManager {
       let mut locked = self.inner.lock().await;
       let before = locked.store.notes.len();
       locked.store.notes.retain(|n| n.id != clean_id);
-      if locked.store.notes.len() != before {
-        save_store_atomic(&locked.store_path, &locked.store)?;
+      let persist_pair = if locked.store.notes.len() != before {
         self.mark_store_dirty();
         Self::spawn_self_hosted_event_push(
           app,
@@ -138,9 +139,16 @@ impl SessionManager {
             deleted_at_ms: now_ms(),
           },
         );
-      }
-      Self::snapshot_from_locked(&locked)
+        Some((locked.store_path.clone(), locked.store.clone()))
+      } else {
+        None
+      };
+      (persist_pair, Self::snapshot_from_locked(&locked))
     };
+    let (persist_pair, snap) = snap;
+    if let Some((path, store_clone)) = persist_pair {
+      Self::persist_store_off_lock(path, store_clone).await?;
+    }
     self.emit_snapshot(app, &snap);
     Ok(snap)
   }
@@ -194,13 +202,19 @@ impl SessionManager {
   ) -> Result<ManagerSnapshot, String> {
     let snap = {
       let mut locked = self.inner.lock().await;
-      if locked.store.settings.ai_note_access_enabled != enabled {
+      let persist_pair = if locked.store.settings.ai_note_access_enabled != enabled {
         locked.store.settings.ai_note_access_enabled = enabled;
-        save_store_atomic(&locked.store_path, &locked.store)?;
         self.mark_store_dirty();
-      }
-      Self::snapshot_from_locked(&locked)
+        Some((locked.store_path.clone(), locked.store.clone()))
+      } else {
+        None
+      };
+      (persist_pair, Self::snapshot_from_locked(&locked))
     };
+    let (persist_pair, snap) = snap;
+    if let Some((path, store_clone)) = persist_pair {
+      Self::persist_store_off_lock(path, store_clone).await?;
+    }
     self.emit_snapshot(app, &snap);
     Ok(snap)
   }
@@ -596,7 +610,7 @@ impl SessionManager {
       if let Some(msg) = Self::find_message_mut_locked(&mut locked.store, "direct", &target_id, msg_id) {
         msg.note_actions = records;
       }
-      let _ = save_store_atomic(&locked.store_path, &locked.store);
+      self.schedule_debounced_store_save();
       if store_mutated {
         self.mark_store_dirty();
       }
@@ -648,7 +662,7 @@ impl SessionManager {
       if let Some(msg) = Self::find_message_mut_locked(&mut locked.store, "group", group_id, msg_id) {
         msg.note_actions = records;
       }
-      let _ = save_store_atomic(&locked.store_path, &locked.store);
+      self.schedule_debounced_store_save();
       if store_mutated {
         self.mark_store_dirty();
       }
@@ -742,12 +756,13 @@ impl SessionManager {
         chat.messages.push(new_msg);
         (chat.thread_url.clone(), chat.last_remote_event_id.clone())
       };
-      if save_store_atomic(&locked.store_path, &locked.store).is_err() {
-        return;
-      }
-      (followup_id, bound_thread_url, last_remote_event_id, Self::snapshot_from_locked(&locked))
+      let persist_pair = (locked.store_path.clone(), locked.store.clone());
+      (followup_id, bound_thread_url, last_remote_event_id, Self::snapshot_from_locked(&locked), persist_pair)
     };
 
+    if Self::persist_store_off_lock(prep.4 .0, prep.4 .1).await.is_err() {
+      return;
+    }
     self.emit_snapshot(app, &prep.3);
     self.dispatch_direct_turn(
       app,
@@ -773,7 +788,7 @@ impl SessionManager {
     member_key: &AccountKey,
     hop_depth: u8,
   ) -> Option<String> {
-    let (fid, snap) = {
+    let (fid, snap, persist_pair) = {
       let mut locked = self.inner.lock().await;
       let g_idx = locked.store.group_chats.iter().position(|g| g.id == group_id)?;
       let alias = Self::resolve_member_alias_locked(&locked, member_key)
@@ -797,9 +812,10 @@ impl SessionManager {
         remote_id: None,
         note_actions: Vec::new(),
       });
-      save_store_atomic(&locked.store_path, &locked.store).ok()?;
-      (fid, Self::snapshot_from_locked(&locked))
+      let persist_pair = (locked.store_path.clone(), locked.store.clone());
+      (fid, Self::snapshot_from_locked(&locked), persist_pair)
     };
+    Self::persist_store_off_lock(persist_pair.0, persist_pair.1).await.ok()?;
     self.emit_snapshot(app, &snap);
     Some(fid)
   }
@@ -991,12 +1007,17 @@ impl SessionManager {
         action_id,
         approve,
       )?;
-      save_store_atomic(&locked.store_path, &locked.store)?;
       if store_mutated {
         self.mark_store_dirty();
       }
-      Self::snapshot_from_locked(&locked)
+      (
+        locked.store_path.clone(),
+        locked.store.clone(),
+        Self::snapshot_from_locked(&locked),
+      )
     };
+    let (path, store_clone, snap) = snap;
+    Self::persist_store_off_lock(path, store_clone).await?;
     self.emit_snapshot(app, &snap);
     Ok(snap)
   }
@@ -1012,10 +1033,15 @@ impl SessionManager {
     let snap = {
       let mut locked = self.inner.lock().await;
       Self::undo_ai_note_action_locked(&mut locked.store, scope, target_id, msg_id, action_id)?;
-      save_store_atomic(&locked.store_path, &locked.store)?;
       self.mark_store_dirty();
-      Self::snapshot_from_locked(&locked)
+      (
+        locked.store_path.clone(),
+        locked.store.clone(),
+        Self::snapshot_from_locked(&locked),
+      )
     };
+    let (path, store_clone, snap) = snap;
+    Self::persist_store_off_lock(path, store_clone).await?;
     self.emit_snapshot(app, &snap);
     Ok(snap)
   }

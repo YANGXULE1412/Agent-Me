@@ -79,7 +79,7 @@ impl SessionManager {
       if !has_warm {
         return None;
       }
-      self
+      let specs = self
         .read_windows_cookie_specs_for_hosts(
           app,
           key,
@@ -88,7 +88,9 @@ impl SessionManager {
         )
         .await
         .ok()
-        .filter(|specs| !specs.is_empty())
+        .filter(|specs| !specs.is_empty())?;
+      Self::put_cached_windows_cookie_specs(key, &specs);
+      Some(specs)
     }
 
     #[cfg(not(any(target_os = "macos", windows)))]
@@ -378,6 +380,7 @@ impl SessionManager {
             );
             if changed {
               let _ = cookie_vault::upsert_account_cookies(&app_data_dir, &key, merged.clone());
+              Self::invalidate_account_cookie_cache(&key);
               #[cfg(target_os = "macos")]
               if let Ok(parsed_uuid) = Uuid::parse_str(&key.uuid) {
                 let _ = platform::write_macos_cookies_to_store(app, parsed_uuid, &merged).await;

@@ -6,7 +6,7 @@ use aes_gcm::{Aes256Gcm, Key, Nonce};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -14,9 +14,19 @@ use std::sync::{Mutex, OnceLock};
 use uuid::Uuid;
 
 static VAULT_IO_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+static VAULT_SECRET_CACHE: OnceLock<Mutex<HashMap<PathBuf, [u8; 32]>>> = OnceLock::new();
+static VAULT_MEM_CACHE: OnceLock<Mutex<HashMap<PathBuf, CookieVaultFile>>> = OnceLock::new();
 
 fn vault_io_lock() -> &'static Mutex<()> {
   VAULT_IO_LOCK.get_or_init(|| Mutex::new(()))
+}
+
+fn secret_cache() -> &'static Mutex<HashMap<PathBuf, [u8; 32]>> {
+  VAULT_SECRET_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn mem_cache() -> &'static Mutex<HashMap<PathBuf, CookieVaultFile>> {
+  VAULT_MEM_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 const VAULT_FILE_NAME: &str = "cookie_vault.enc";
@@ -62,12 +72,20 @@ fn vault_key_path(app_data_dir: &Path) -> PathBuf {
 }
 
 fn load_or_create_secret(app_data_dir: &Path) -> Result<[u8; 32], String> {
+  if let Ok(guard) = secret_cache().lock() {
+    if let Some(cached) = guard.get(app_data_dir) {
+      return Ok(*cached);
+    }
+  }
   fs::create_dir_all(app_data_dir).map_err(|e| format!("创建保险箱目录失败: {e}"))?;
   let key_path = vault_key_path(app_data_dir);
   if let Ok(bytes) = fs::read(&key_path) {
     if bytes.len() >= 32 {
       let mut out = [0u8; 32];
       out.copy_from_slice(&bytes[..32]);
+      if let Ok(mut guard) = secret_cache().lock() {
+        guard.insert(app_data_dir.to_path_buf(), out);
+      }
       return Ok(out);
     }
   }
@@ -90,6 +108,9 @@ fn load_or_create_secret(app_data_dir: &Path) -> Result<[u8; 32], String> {
     let _ = fs::remove_file(&tmp_path);
     format!("保存保险箱密钥失败: {e}")
   })?;
+  if let Ok(mut guard) = secret_cache().lock() {
+    guard.insert(app_data_dir.to_path_buf(), secret);
+  }
   Ok(secret)
 }
 
@@ -120,6 +141,19 @@ pub fn load_vault(app_data_dir: &Path) -> CookieVaultFile {
     return CookieVaultFile::default();
   };
   serde_json::from_slice::<CookieVaultFile>(&plaintext).unwrap_or_default()
+}
+
+fn load_vault_cached(app_data_dir: &Path) -> CookieVaultFile {
+  if let Ok(guard) = mem_cache().lock() {
+    if let Some(cached) = guard.get(app_data_dir) {
+      return cached.clone();
+    }
+  }
+  let disk = load_vault(app_data_dir);
+  if let Ok(mut guard) = mem_cache().lock() {
+    guard.insert(app_data_dir.to_path_buf(), disk.clone());
+  }
+  disk
 }
 
 pub fn save_vault_atomic(app_data_dir: &Path, vault: &CookieVaultFile) -> Result<(), String> {
@@ -158,7 +192,11 @@ pub fn save_vault_atomic(app_data_dir: &Path, vault: &CookieVaultFile) -> Result
   fs::rename(&tmp_path, &path).map_err(|e| {
     let _ = fs::remove_file(&tmp_path);
     format!("保存 Cookie 保险箱失败: {e}")
-  })
+  })?;
+  if let Ok(mut guard) = mem_cache().lock() {
+    guard.insert(app_data_dir.to_path_buf(), vault.clone());
+  }
+  Ok(())
 }
 
 fn dedup_cookie_specs(specs: Vec<ImportedCookieSpec>) -> Vec<ImportedCookieSpec> {
@@ -195,7 +233,7 @@ pub fn upsert_account_cookies(
     return Ok(());
   }
   let _guard = vault_io_lock().lock().unwrap_or_else(|e| e.into_inner());
-  let mut vault = load_vault(app_data_dir);
+  let mut vault = load_vault_cached(app_data_dir);
   vault.entries.insert(
     vault_key(key),
     VaultAccountEntry {
@@ -208,7 +246,7 @@ pub fn upsert_account_cookies(
 
 pub fn load_account_cookies(app_data_dir: &Path, key: &AccountKey) -> Option<VaultAccountEntry> {
   let _guard = vault_io_lock().lock().unwrap_or_else(|e| e.into_inner());
-  let vault = load_vault(app_data_dir);
+  let vault = load_vault_cached(app_data_dir);
   vault
     .entries
     .get(&vault_key(key))
@@ -218,7 +256,7 @@ pub fn load_account_cookies(app_data_dir: &Path, key: &AccountKey) -> Option<Vau
 
 pub fn remove_account_cookies(app_data_dir: &Path, key: &AccountKey) {
   let _guard = vault_io_lock().lock().unwrap_or_else(|e| e.into_inner());
-  let mut vault = load_vault(app_data_dir);
+  let mut vault = load_vault_cached(app_data_dir);
   if vault.entries.remove(&vault_key(key)).is_some() {
     let _ = save_vault_atomic(app_data_dir, &vault);
   }
@@ -418,6 +456,9 @@ mod tests {
 
     let loaded = load_account_cookies(&dir, &key).expect("loaded vault entry");
     assert_eq!(loaded.cookies, cookies);
+    // Repeated lookup hits process-wide memory cache.
+    let loaded_cached = load_account_cookies(&dir, &key).expect("cached vault entry");
+    assert_eq!(loaded_cached.cookies, cookies);
 
     let header = cookie_specs_to_header(&loaded.cookies, "muse.ai");
     assert_eq!(header, "sid=secret-token-value");

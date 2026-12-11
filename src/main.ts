@@ -3383,8 +3383,19 @@ async function callCommand(
       syncBuiltinBrowserLayoutToBackend(true);
     }
     const myGen = ++navSwitchGen;
+    const targetIsAlreadyWarm =
+      cmd === "switch_account" &&
+      optimisticTarget !== null &&
+      Boolean(snapshot && !isMobilePlatform(snapshot.platform)) &&
+      Boolean(
+        snapshot?.warmAccounts.some(
+          (w) =>
+            w.providerId === optimisticTarget.providerId &&
+            w.uuid === optimisticTarget.uuid
+        )
+      );
     saveScrollPosition();
-    if (optimisticTarget) {
+    if (optimisticTarget && !targetIsAlreadyWarm) {
       optimisticSwitching = optimisticTarget;
       if (snapshot && isMobilePlatform(snapshot.platform)) {
         snapshot = { ...snapshot, activeAccount: null };

@@ -25,7 +25,7 @@ impl SessionManager {
       let spec = resolve_provider(&key.provider_id).ok_or_else(|| "未找到对应的服务配置".to_string())?;
       let urls = Self::collect_provider_cookie_urls(&spec);
       let specs = self
-        .read_windows_cookie_specs_for_hosts(app, key, hosts, urls)
+        .read_windows_cookie_specs_fast(app, key, hosts, urls, true)
         .await?;
       return Ok(
         specs
@@ -2257,13 +2257,14 @@ impl SessionManager {
       }
 
       #[cfg(windows)]
-      if let Some(ref upstream) = proxy_url {
-        let effective = crate::proxy_bridge::resolve_local_http_proxy(upstream)?;
-        builder = if effective.port().is_some() {
-          builder.proxy_url(effective)
+      {
+        if let Some(ref upstream) = proxy_url {
+          let effective = crate::proxy_bridge::resolve_local_http_proxy(upstream)?;
+          builder =
+            builder.additional_browser_args(&platform::windows_proxy_browser_args(&effective));
         } else {
-          builder.additional_browser_args(&platform::windows_proxy_browser_args(&effective))
-        };
+          builder = builder.additional_browser_args(platform::WINDOWS_WEBVIEW2_PERF_ARGS);
+        }
       }
 
       let popup = builder

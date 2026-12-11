@@ -3414,6 +3414,9 @@ pub fn run() {
                 || url.domain() == Some("tauri.localhost")
                 || (cfg!(dev) && url.host_str() == Some("localhost"))
             });
+        #[cfg(windows)]
+        let manager_builder =
+          manager_builder.additional_browser_args(platform::WINDOWS_WEBVIEW2_PERF_ARGS);
 
         let _manager_wv = main_window.add_child(
           manager_builder,
@@ -3428,15 +3431,19 @@ pub fn run() {
 
         let app_for_resize = app.handle().clone();
         let mgr_for_resize = Arc::clone(&session_mgr);
+        let resize_layout_queued = Arc::new(AtomicBool::new(false));
         main_window.on_window_event(move |event| match event {
           tauri::WindowEvent::Resized(_)
-          | tauri::WindowEvent::Moved(_)
           | tauri::WindowEvent::ScaleFactorChanged { .. } => {
-            let app_inner = app_for_resize.clone();
-            let mgr_inner = Arc::clone(&mgr_for_resize);
-            tauri::async_runtime::spawn(async move {
-              mgr_inner.recompute_desktop_bounds(&app_inner).await;
-            });
+            if !resize_layout_queued.swap(true, Ordering::AcqRel) {
+              let app_inner = app_for_resize.clone();
+              let mgr_inner = Arc::clone(&mgr_for_resize);
+              let queued = Arc::clone(&resize_layout_queued);
+              tauri::async_runtime::spawn(async move {
+                queued.store(false, Ordering::Release);
+                mgr_inner.recompute_desktop_bounds(&app_inner).await;
+              });
+            }
           }
           tauri::WindowEvent::Focused(focused) => {
             mgr_for_resize.set_main_window_focused(*focused);
@@ -3446,7 +3453,7 @@ pub fn run() {
               let mgr_inner = Arc::clone(&mgr_for_resize);
               tauri::async_runtime::spawn(async move {
                 #[cfg(windows)]
-                mgr_inner.force_reapply_desktop_layout(&app_inner).await;
+                mgr_inner.reapply_desktop_layout_on_focus(&app_inner).await;
                 mgr_inner.trigger_silent_sync(&app_inner, false).await;
                 mgr_inner.trigger_cloud_pull_on_resume(&app_inner, 60_000);
               });

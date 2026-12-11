@@ -196,11 +196,12 @@ impl SessionManager {
         };
         let urls = Self::collect_provider_cookie_urls(&spec);
         if let Ok(list) = self
-          .read_windows_cookie_specs_for_hosts(
+          .read_windows_cookie_specs_fast(
             app,
             &key,
             spec.allowed_hosts.clone(),
             urls,
+            true,
           )
           .await
         {

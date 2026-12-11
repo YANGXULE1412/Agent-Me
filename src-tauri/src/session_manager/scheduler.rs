@@ -29,49 +29,70 @@ pub struct AccountUsageMetricsSummary {
 
 /// Convert UNIX epoch milliseconds into `(day_key, hour, minute)` for local scheduling.
 pub(super) fn current_local_clock(now_ms_val: u64) -> (i64, u8, u8) {
-  #[cfg(unix)]
+  #[cfg(all(unix, target_pointer_width = "64"))]
   {
-    if let Ok(out) = std::process::Command::new("date")
-      .arg("+%Y%m%d %H %M")
-      .output()
-    {
-      if out.status.success() {
-        let s = String::from_utf8_lossy(&out.stdout);
-        let mut parts = s.split_whitespace();
-        if let (Some(d), Some(h), Some(m)) = (parts.next(), parts.next(), parts.next()) {
-          if let (Ok(day_k), Ok(hr), Ok(mn)) = (d.parse::<i64>(), h.parse::<u8>(), m.parse::<u8>()) {
-            return (day_k, hr.min(23), mn.min(59));
-          }
-        }
+    use std::ffi::{c_char, c_int, c_long};
+    #[repr(C)]
+    #[allow(dead_code)]
+    struct UnixTm {
+      tm_sec: c_int,
+      tm_min: c_int,
+      tm_hour: c_int,
+      tm_mday: c_int,
+      tm_mon: c_int,
+      tm_year: c_int,
+      tm_wday: c_int,
+      tm_yday: c_int,
+      tm_isdst: c_int,
+      tm_gmtoff: c_long,
+      tm_zone: *const c_char,
+    }
+    extern "C" {
+      fn localtime_r(timep: *const i64, result: *mut UnixTm) -> *mut UnixTm;
+    }
+    let epoch_secs = (now_ms_val / 1000) as i64;
+    let mut tm = std::mem::MaybeUninit::<UnixTm>::zeroed();
+    let ptr = unsafe { localtime_r(&epoch_secs, tm.as_mut_ptr()) };
+    if !ptr.is_null() {
+      let tm = unsafe { tm.assume_init() };
+      let year = (tm.tm_year as i64) + 1900;
+      let month = (tm.tm_mon as i64) + 1;
+      let day = tm.tm_mday as i64;
+      if year >= 1970 && (1..=12).contains(&month) && (1..=31).contains(&day) {
+        let day_key = year * 10_000 + month * 100 + day;
+        let hr = (tm.tm_hour.clamp(0, 23)) as u8;
+        let mn = (tm.tm_min.clamp(0, 59)) as u8;
+        return (day_key, hr, mn);
       }
     }
   }
   #[cfg(windows)]
   {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    if let Ok(out) = std::process::Command::new("powershell")
-      .creation_flags(CREATE_NO_WINDOW)
-      .stdin(std::process::Stdio::null())
-      .args([
-        "-NoProfile",
-        "-NonInteractive",
-        "-WindowStyle",
-        "Hidden",
-        "-Command",
-        "Get-Date -Format 'yyyyMMdd HH mm'",
-      ])
-      .output()
-    {
-      if out.status.success() {
-        let s = String::from_utf8_lossy(&out.stdout);
-        let mut parts = s.split_whitespace();
-        if let (Some(d), Some(h), Some(m)) = (parts.next(), parts.next(), parts.next()) {
-          if let (Ok(day_k), Ok(hr), Ok(mn)) = (d.parse::<i64>(), h.parse::<u8>(), m.parse::<u8>()) {
-            return (day_k, hr.min(23), mn.min(59));
-          }
-        }
-      }
+    #[repr(C)]
+    #[allow(dead_code)]
+    struct WinSystemTime {
+      w_year: u16,
+      w_month: u16,
+      w_day_of_week: u16,
+      w_day: u16,
+      w_hour: u16,
+      w_minute: u16,
+      w_second: u16,
+      w_milliseconds: u16,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+      fn GetLocalTime(lp_system_time: *mut WinSystemTime);
+    }
+    let mut st = std::mem::MaybeUninit::<WinSystemTime>::zeroed();
+    let st = unsafe {
+      GetLocalTime(st.as_mut_ptr());
+      st.assume_init()
+    };
+    if st.w_year >= 1970 && (1..=12).contains(&st.w_month) && (1..=31).contains(&st.w_day) {
+      let day_key =
+        (st.w_year as i64) * 10_000 + (st.w_month as i64) * 100 + (st.w_day as i64);
+      return (day_key, (st.w_hour as u8).min(23), (st.w_minute as u8).min(59));
     }
   }
   let secs = (now_ms_val / 1000) as i64;
@@ -279,15 +300,19 @@ impl SessionManager {
     auto_failover_enabled: bool,
   ) -> Result<ManagerSnapshot, String> {
     let clamped = low_quota_alert_threshold_pct.clamp(0, 95);
-    let snap = {
+    let (path, store_clone, snap) = {
       let mut locked = self.inner.lock().await;
       locked.store.settings.low_quota_alert_threshold_pct = clamped;
       locked.store.settings.auto_failover_enabled = auto_failover_enabled;
-      save_store_atomic(&locked.store_path, &locked.store)?;
       self.mark_store_dirty();
       locked.notice = Some("已保存低额告警与故障转移规则".to_string());
-      Self::snapshot_from_locked(&locked)
+      (
+        locked.store_path.clone(),
+        locked.store.clone(),
+        Self::snapshot_from_locked(&locked),
+      )
     };
+    Self::persist_store_off_lock(path, store_clone).await?;
     self.emit_snapshot(app, &snap);
     Ok(snap)
   }
@@ -379,7 +404,7 @@ impl SessionManager {
       },
     };
 
-    let snap = {
+    let (path, store_clone, snap) = {
       let mut locked = self.inner.lock().await;
       let account_exists = task.account_uuid == "builtin_monitor"
         || if task.provider_id.is_external() {
@@ -442,11 +467,15 @@ impl SessionManager {
         task.created_at_ms = if task.created_at_ms == 0 { now_ms() } else { task.created_at_ms };
         locked.store.scheduled_tasks.push(task);
       }
-      save_store_atomic(&locked.store_path, &locked.store)?;
       self.mark_store_dirty();
       locked.notice = Some("已保存定时任务".to_string());
-      Self::snapshot_from_locked(&locked)
+      (
+        locked.store_path.clone(),
+        locked.store.clone(),
+        Self::snapshot_from_locked(&locked),
+      )
     };
+    Self::persist_store_off_lock(path, store_clone).await?;
     self.emit_snapshot(app, &snap);
     Ok(snap)
   }
@@ -460,18 +489,22 @@ impl SessionManager {
     if clean_id.is_empty() {
       return Err("无效的定时任务 ID".to_string());
     }
-    let snap = {
+    let (path, store_clone, snap) = {
       let mut locked = self.inner.lock().await;
       let before = locked.store.scheduled_tasks.len();
       locked.store.scheduled_tasks.retain(|t| t.id != clean_id);
       if locked.store.scheduled_tasks.len() == before {
         return Err("未找到对应的定时任务".to_string());
       }
-      save_store_atomic(&locked.store_path, &locked.store)?;
       self.mark_store_dirty();
       locked.notice = Some("已删除定时任务".to_string());
-      Self::snapshot_from_locked(&locked)
+      (
+        locked.store_path.clone(),
+        locked.store.clone(),
+        Self::snapshot_from_locked(&locked),
+      )
     };
+    Self::persist_store_off_lock(path, store_clone).await?;
     self.emit_snapshot(app, &snap);
     Ok(snap)
   }
@@ -1372,5 +1405,13 @@ mod scheduler_tests {
     assert_eq!(summary.rows.len(), 1);
     assert_eq!(summary.rows[0].alias, "FastOne");
     assert_eq!(summary.rows[0].max_latency_ms, 1200);
+  }
+
+  #[test]
+  fn current_local_clock_returns_valid_date_and_time() {
+    let (day_key, hour, minute) = current_local_clock(1_700_000_000_000);
+    assert!(day_key >= 20231114);
+    assert!(hour <= 23);
+    assert!(minute <= 59);
   }
 }

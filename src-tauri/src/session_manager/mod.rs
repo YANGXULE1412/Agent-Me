@@ -59,8 +59,19 @@ const DESKTOP_RIGHT_DRAWER_WIDTH: f64 = 258.0;
 const BUILTIN_BROWSER_RESIZER_WIDTH: f64 = 8.0;
 #[cfg(desktop)]
 const GROUP_MAX_CONCURRENT_WORKERS: usize = 6;
-#[cfg(desktop)]
+#[cfg(all(desktop, windows))]
+const MAX_CONCURRENT_PREWARMS: usize = 1;
+#[cfg(all(desktop, not(windows)))]
 const MAX_CONCURRENT_PREWARMS: usize = 4;
+#[cfg(windows)]
+static WINDOWS_COOKIE_SPEC_CACHE: std::sync::OnceLock<
+  std::sync::Mutex<HashMap<AccountKey, (std::time::Instant, Vec<platform::ImportedCookieSpec>)>>,
+> = std::sync::OnceLock::new();
+#[cfg(windows)]
+const WINDOWS_COOKIE_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(120);
+#[cfg(windows)]
+static WINDOWS_TEMP_COOKIE_WV_SEM: std::sync::OnceLock<tokio::sync::Semaphore> =
+  std::sync::OnceLock::new();
 
 
 mod auth_flows;
@@ -222,6 +233,9 @@ struct WarmDesktopEntry {
   suspended: AtomicBool,
   last_bounds: std::sync::Mutex<Option<(i32, i32, u32, u32)>>,
   input_frozen: AtomicBool,
+  profile_verified: bool,
+  is_hidden: AtomicBool,
+  direct_control_active: AtomicBool,
 }
 
 struct ActiveSessionSlot {
@@ -2137,6 +2151,15 @@ impl SessionManager {
     self.store_save_notify.notify_one();
   }
 
+  pub(super) async fn persist_store_off_lock(
+    path: PathBuf,
+    store: AccountsStoreFile,
+  ) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || save_store_atomic(&path, &store))
+      .await
+      .map_err(|e| format!("后台保存配置任务中断: {e}"))?
+  }
+
   pub fn start_debounced_store_writer(self: &Arc<Self>) {
     let mgr = Arc::clone(self);
     tauri::async_runtime::spawn(async move {
@@ -2401,14 +2424,23 @@ impl SessionManager {
           })
           .collect()
       };
-      for key in lw_keys {
-        if key.provider_id.is_cue() {
-          let _ = mgr_periodic.refresh_cue_account_status(&app_periodic, &key.uuid).await;
-        } else {
-          let _ = mgr_periodic
-            .refresh_lightweight_account_status(&app_periodic, key, false)
-            .await;
-        }
+      {
+        use futures_util::StreamExt as _;
+        futures_util::stream::iter(lw_keys)
+          .for_each_concurrent(4, |key| {
+            let mgr_ref = &mgr_periodic;
+            let app_ref = &app_periodic;
+            async move {
+              if key.provider_id.is_cue() {
+                let _ = mgr_ref.refresh_cue_account_status(app_ref, &key.uuid).await;
+              } else {
+                let _ = mgr_ref
+                  .refresh_lightweight_account_status(app_ref, key, false)
+                  .await;
+              }
+            }
+          })
+          .await;
       }
 
       let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(60));
@@ -2877,6 +2909,7 @@ impl SessionManager {
       });
     }
 
+    #[cfg(not(windows))]
     if frozen {
       let _ = webview.eval(
         r#"(() => {
@@ -2940,6 +2973,32 @@ impl SessionManager {
     let prev = entry.input_frozen.swap(frozen, Ordering::AcqRel);
     if prev != frozen {
       Self::set_right_webview_input_frozen(wv, frozen);
+    }
+  }
+
+  #[cfg(desktop)]
+  fn hide_warm_entry_if_needed(wv: &tauri::Webview, entry: &WarmDesktopEntry) {
+    if !entry.is_hidden.swap(true, Ordering::AcqRel) {
+      let _ = wv.hide();
+    }
+  }
+
+  #[cfg(all(desktop, not(windows)))]
+  fn show_warm_entry_if_needed(wv: &tauri::Webview, entry: &WarmDesktopEntry) {
+    if entry.is_hidden.swap(false, Ordering::AcqRel) {
+      let _ = wv.show();
+    }
+  }
+
+  #[cfg(desktop)]
+  fn sync_entry_browser_direct_control_if_needed(
+    wv: &tauri::Webview,
+    entry: &WarmDesktopEntry,
+    enabled: bool,
+  ) {
+    let prev = entry.direct_control_active.swap(enabled, Ordering::AcqRel);
+    if prev != enabled {
+      Self::sync_webview_browser_direct_control(wv, enabled);
     }
   }
 
@@ -3187,8 +3246,8 @@ impl SessionManager {
       for entry in locked.warm_pool.values() {
         let is_active = Some(&entry.webview_label) == active_committed_label.as_ref();
         if let Some(wv) = app.get_webview(&entry.webview_label) {
-          let _ = wv.hide();
-          Self::sync_webview_browser_direct_control(&wv, false);
+          Self::hide_warm_entry_if_needed(&wv, entry);
+          Self::sync_entry_browser_direct_control_if_needed(&wv, entry, false);
           if is_active {
             Self::set_entry_input_frozen_if_needed(&wv, entry, locked.modal_active);
           }
@@ -3222,11 +3281,12 @@ impl SessionManager {
           continue;
         }
         if let Some(wv) = app.get_webview(&entry.webview_label) {
-          let _ = wv.hide();
+          Self::hide_warm_entry_if_needed(&wv, entry);
+          #[cfg(target_os = "macos")]
           if let Some(split_rect) = left_active_rect {
             Self::apply_warm_entry_bounds_if_changed(&wv, entry, split_rect);
           }
-          Self::sync_webview_browser_direct_control(&wv, false);
+          Self::sync_entry_browser_direct_control_if_needed(&wv, entry, false);
           if !entry.suspended.swap(true, Ordering::AcqRel) {
             let _ = wv.eval("window.__maamSetSuspended && window.__maamSetSuspended(true)");
           }
@@ -3247,10 +3307,13 @@ impl SessionManager {
             if let Some(mgr_wv) = app.get_webview("manager") {
               platform::lower_desktop_webview_to_bottom(&mgr_wv);
             }
-            let _ = acc_wv.show();
+            #[cfg(windows)]
+            entry.is_hidden.store(false, Ordering::Release);
+            #[cfg(not(windows))]
+            Self::show_warm_entry_if_needed(&acc_wv, entry);
             platform::ensure_desktop_webview_interactive(&acc_wv);
             Self::set_entry_input_frozen_if_needed(&acc_wv, entry, false);
-            Self::sync_webview_browser_direct_control(&acc_wv, direct_ctrl_active);
+            Self::sync_entry_browser_direct_control_if_needed(&acc_wv, entry, direct_ctrl_active);
           }
         }
       }
@@ -3296,13 +3359,14 @@ impl SessionManager {
       let keep_awake = (group_work_behind && locked.in_flight_group_members.contains_key(&entry.account_key))
         || (stage_loading_behind && Some(&entry.webview_label) == active_loading_label.as_ref());
       if let Some(wv) = app.get_webview(&entry.webview_label) {
+        #[cfg(target_os = "macos")]
         Self::apply_warm_entry_bounds_if_changed(&wv, entry, stage_rect);
         #[cfg(target_os = "macos")]
-        let _ = wv.show();
+        Self::show_warm_entry_if_needed(&wv, entry);
         #[cfg(not(target_os = "macos"))]
-        let _ = wv.hide();
+        Self::hide_warm_entry_if_needed(&wv, entry);
         Self::set_entry_input_frozen_if_needed(&wv, entry, false);
-        Self::sync_webview_browser_direct_control(&wv, false);
+        Self::sync_entry_browser_direct_control_if_needed(&wv, entry, false);
         if keep_awake {
           if entry.suspended.swap(false, Ordering::AcqRel) {
             let _ = wv.eval("window.__maamSetSuspended && window.__maamSetSuspended(false)");
@@ -3328,10 +3392,13 @@ impl SessionManager {
             platform::lower_desktop_webview_to_bottom(&mgr_wv);
           }
           Self::apply_warm_entry_bounds_if_changed(&acc_wv, entry, stage_rect);
-          let _ = acc_wv.show();
+          #[cfg(windows)]
+          entry.is_hidden.store(false, Ordering::Release);
+          #[cfg(not(windows))]
+          Self::show_warm_entry_if_needed(&acc_wv, entry);
           platform::ensure_desktop_webview_interactive(&acc_wv);
           Self::set_entry_input_frozen_if_needed(&acc_wv, entry, false);
-          Self::sync_webview_browser_direct_control(&acc_wv, false);
+          Self::sync_entry_browser_direct_control_if_needed(&acc_wv, entry, false);
         }
       }
     } else if let Some(mgr_wv) = app.get_webview("manager") {
@@ -3346,13 +3413,64 @@ impl SessionManager {
   }
 
   #[cfg(windows)]
-  pub async fn force_reapply_desktop_layout(&self, app: &AppHandle) {
+  pub async fn reapply_desktop_layout_on_focus(&self, app: &AppHandle) {
     let locked = self.inner.lock().await;
-    *locked
-      .last_applied_layout
-      .lock()
-      .unwrap_or_else(|e| e.into_inner()) = None;
     Self::apply_desktop_layout_locked(app, &locked);
+    if locked.modal_active {
+      return;
+    }
+    let active_bb_label = if locked.builtin_browser_visible {
+      locked
+        .builtin_browser_active_tab_id
+        .as_deref()
+        .and_then(|aid| locked.builtin_browser_tabs.iter().find(|t| t.id == aid))
+        .or_else(|| locked.builtin_browser_tabs.first())
+        .map(|t| t.label.clone())
+    } else {
+      None
+    };
+    let active_acc_label = locked.active_slot.as_ref().and_then(|slot| {
+      let hiding_browser_wait = (slot.account_key.provider_id.is_dot()
+        && locked.dot_browser_waiting_uuid.as_deref() == Some(slot.account_key.uuid.as_str()))
+        || (slot.account_key.provider_id.is_cue()
+          && locked.cue_browser_waiting_uuid.as_deref() == Some(slot.account_key.uuid.as_str()))
+        || (slot.account_key.provider_id.is_hark()
+          && locked.hark_browser_waiting_uuid.as_deref() == Some(slot.account_key.uuid.as_str()));
+      if slot.committed && !hiding_browser_wait {
+        locked
+          .warm_pool
+          .get(&slot.account_key)
+          .map(|e| e.webview_label.clone())
+      } else {
+        None
+      }
+    });
+    if let Some(bb_label) = active_bb_label {
+      if let Some(mgr_wv) = app.get_webview("manager") {
+        platform::lower_desktop_webview_to_bottom(&mgr_wv);
+      }
+      if let Some(acc_label) = active_acc_label {
+        if let Some(acc_wv) = app.get_webview(&acc_label) {
+          if acc_wv.is_visible().unwrap_or(false) {
+            platform::ensure_desktop_webview_interactive(&acc_wv);
+          }
+        }
+      }
+      if let Some(bb_wv) = app.get_webview(&bb_label) {
+        let _ = bb_wv.show();
+        platform::ensure_desktop_webview_interactive(&bb_wv);
+      }
+    } else if let Some(acc_label) = active_acc_label {
+      if let Some(mgr_wv) = app.get_webview("manager") {
+        platform::lower_desktop_webview_to_bottom(&mgr_wv);
+      }
+      if let Some(acc_wv) = app.get_webview(&acc_label) {
+        if let Some(entry) = locked.warm_pool.values().find(|e| e.webview_label == acc_label) {
+          entry.is_hidden.store(false, Ordering::Release);
+        }
+        platform::ensure_desktop_webview_interactive(&acc_wv);
+      }
+    }
   }
 
   pub async fn select_provider(
@@ -4669,11 +4787,9 @@ impl SessionManager {
       let urls = Self::collect_provider_cookie_urls(&spec);
       let allowed_hosts = spec.allowed_hosts.clone();
       drop(locked);
-      let specs_res = self
-        .read_windows_cookie_specs_for_hosts(app, &key, allowed_hosts, urls)
-        .await;
-      let summary_res = self.read_windows_cookies_for_url(app, &key, url).await;
-      let specs = specs_res?;
+      let (specs, summary_res) = self
+        .read_windows_cookie_specs_and_summary(app, &key, allowed_hosts, urls, url)
+        .await?;
       if specs.is_empty() {
         return Err("该账号暂无可复制的 Cookie，请先登录".to_string());
       }
@@ -4763,13 +4879,85 @@ impl SessionManager {
       .map_err(|_| "读取账号 Cookie 中断".to_string())?
   }
 
+  #[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
+  pub(super) fn invalidate_account_cookie_cache(key: &AccountKey) {
+    #[cfg(windows)]
+    if let Some(lock) = WINDOWS_COOKIE_SPEC_CACHE.get() {
+      if let Ok(mut map) = lock.lock() {
+        map.remove(key);
+      }
+    }
+    #[cfg(target_os = "macos")]
+    if let Ok(parsed) = Uuid::parse_str(&key.uuid) {
+      platform::invalidate_macos_cookie_cache(parsed);
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let _ = key;
+  }
+
+  #[cfg(windows)]
+  fn get_cached_windows_cookie_specs(
+    key: &AccountKey,
+  ) -> Option<Vec<platform::ImportedCookieSpec>> {
+    let lock = WINDOWS_COOKIE_SPEC_CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    let mut map = lock.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((ts, specs)) = map.get(key) {
+      if ts.elapsed() < WINDOWS_COOKIE_CACHE_TTL && !specs.is_empty() {
+        return Some(specs.clone());
+      }
+      map.remove(key);
+    }
+    None
+  }
+
+  #[cfg(windows)]
+  fn put_cached_windows_cookie_specs(
+    key: &AccountKey,
+    specs: &[platform::ImportedCookieSpec],
+  ) {
+    if specs.is_empty() {
+      return;
+    }
+    let lock = WINDOWS_COOKIE_SPEC_CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    let mut map = lock.lock().unwrap_or_else(|e| e.into_inner());
+    map.insert(key.clone(), (std::time::Instant::now(), specs.to_vec()));
+  }
+
+  #[cfg(windows)]
+  fn filter_cookie_specs_for_hosts(
+    specs: Vec<platform::ImportedCookieSpec>,
+    allowed_hosts: &[String],
+  ) -> Vec<platform::ImportedCookieSpec> {
+    if allowed_hosts.is_empty() {
+      return specs;
+    }
+    specs
+      .into_iter()
+      .filter(|c| {
+        let bare = c.domain.trim().trim_start_matches('.');
+        !bare.is_empty()
+          && allowed_hosts
+            .iter()
+            .any(|allowed| allowed == "*" || crate::providers::host_matches(bare, allowed))
+      })
+      .collect()
+  }
+
   #[cfg(windows)]
   async fn resolve_or_create_windows_cookie_webview(
     &self,
     app: &AppHandle,
     key: &AccountKey,
     label_prefix: &str,
-  ) -> Result<Option<(PathBuf, Uuid, tauri::Webview, bool)>, String> {
+  ) -> Result<
+    Option<(
+      PathBuf,
+      Uuid,
+      tauri::Webview,
+      Option<tokio::sync::SemaphorePermit<'static>>,
+    )>,
+    String,
+  > {
     let uuid = Uuid::parse_str(&key.uuid).map_err(|_| "账号资料标识无效".to_string())?;
     let (profile_dir, existing, proxy) = {
       let locked = self.inner.lock().await;
@@ -4793,13 +4981,19 @@ impl SessionManager {
     };
 
     if let Some(webview) = existing {
-      return Ok(Some((profile_dir, uuid, webview, false)));
+      return Ok(Some((profile_dir, uuid, webview, None)));
     }
     if !profile_dir.is_dir() {
       return Ok(None);
     }
 
+    let permit = WINDOWS_TEMP_COOKIE_WV_SEM
+      .get_or_init(|| tokio::sync::Semaphore::new(1))
+      .acquire()
+      .await
+      .map_err(|_| "Cookie 读取并发锁异常".to_string())?;
     let retry_until = tokio::time::Instant::now() + std::time::Duration::from_secs(4);
+    let mut retry_attempt: u32 = 0;
     let webview = loop {
       let window = app
         .get_window("main")
@@ -4824,12 +5018,18 @@ impl SessionManager {
           if tokio::time::Instant::now() >= retry_until {
             return Err("该账号的会话资料正忙，请稍后重试".to_string());
           }
-          tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+          let backoff_ms = match retry_attempt {
+            0 => 50,
+            1 => 80,
+            _ => 120,
+          };
+          retry_attempt = retry_attempt.saturating_add(1);
+          tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
         }
         Err(_) => return Err("无法打开该账号的会话资料，请重试".to_string()),
       }
     };
-    Ok(Some((profile_dir, uuid, webview, true)))
+    Ok(Some((profile_dir, uuid, webview, Some(permit))))
   }
 
   #[cfg(windows)]
@@ -4839,7 +5039,7 @@ impl SessionManager {
     key: &AccountKey,
     url: Url,
   ) -> Result<(String, platform::CookieExpirySummary), String> {
-    let Some((profile_dir, uuid, webview, temporary)) = self
+    let Some((profile_dir, uuid, webview, temp_permit)) = self
       .resolve_or_create_windows_cookie_webview(app, key, "cookie")
       .await?
     else {
@@ -4851,10 +5051,101 @@ impl SessionManager {
       Self::read_windows_webview_cookies(webview.clone(), url).await
     }
     .await;
-    if temporary {
+    if temp_permit.is_some() {
       let _ = webview.close();
     }
+    drop(temp_permit);
     result
+  }
+
+  #[cfg(windows)]
+  async fn read_windows_webview_cookie_specs(
+    webview: tauri::Webview,
+    allowed_hosts: Vec<String>,
+    urls: Vec<Url>,
+  ) -> Result<Vec<platform::ImportedCookieSpec>, String> {
+    let task = tauri::async_runtime::spawn_blocking(move || {
+      let current_ms = now_ms();
+      let mut out = Vec::new();
+      let mut seen: HashSet<(String, String, String)> = HashSet::new();
+      let map_same_site = |ss: Option<tauri::webview::cookie::SameSite>| -> Option<String> {
+        match ss {
+          Some(tauri::webview::cookie::SameSite::Lax) => Some("lax".to_string()),
+          Some(tauri::webview::cookie::SameSite::Strict) => Some("strict".to_string()),
+          Some(tauri::webview::cookie::SameSite::None) => Some("none".to_string()),
+          None => None,
+        }
+      };
+      let mut push_win_cookie = |cookie: &tauri::webview::Cookie<'_>, fallback_host: &str| {
+        let max_age_secs = match cookie.expires_datetime() {
+          None => None,
+          Some(dt) => match platform::unix_secs_i64_to_ms(dt.unix_timestamp()) {
+            Some(exp) if exp > current_ms => {
+              Some(((exp.saturating_sub(current_ms)) / 1000).clamp(1, 365 * 86_400) as i64)
+            }
+            _ => return,
+          },
+        };
+        let name = cookie.name().to_string();
+        if name.is_empty() {
+          return;
+        }
+        let domain = cookie
+          .domain()
+          .map(|d| d.trim().to_ascii_lowercase())
+          .filter(|d| !d.is_empty())
+          .unwrap_or_else(|| fallback_host.to_string());
+        let bare_domain = domain.trim_start_matches('.');
+        if bare_domain.is_empty()
+          || (!allowed_hosts.is_empty()
+            && !allowed_hosts
+              .iter()
+              .any(|allowed| crate::providers::host_matches(bare_domain, allowed)))
+        {
+          return;
+        }
+        let path = cookie
+          .path()
+          .map(|p| p.to_string())
+          .filter(|p| !p.is_empty())
+          .unwrap_or_else(|| "/".to_string());
+        let dedup_key = (domain.clone(), path.clone(), name.clone());
+        if !seen.insert(dedup_key) {
+          return;
+        }
+        out.push(platform::ImportedCookieSpec {
+          name,
+          value: cookie.value().to_string(),
+          domain,
+          path,
+          secure: cookie.secure().unwrap_or(true),
+          http_only: cookie.http_only().unwrap_or(false),
+          same_site: map_same_site(cookie.same_site()),
+          max_age_secs,
+        });
+      };
+
+      if let Ok(all_cookies) = webview.cookies() {
+        for cookie in &all_cookies {
+          push_win_cookie(cookie, "");
+        }
+      } else {
+        for url in urls {
+          let Ok(cookies) = webview.cookies_for_url(url.clone()) else {
+            continue;
+          };
+          let fallback_host = url.host_str().unwrap_or("").to_ascii_lowercase();
+          for cookie in &cookies {
+            push_win_cookie(cookie, &fallback_host);
+          }
+        }
+      }
+      Ok::<Vec<platform::ImportedCookieSpec>, String>(out)
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(6), task)
+      .await
+      .map_err(|_| "读取账号 Cookie 超时".to_string())?
+      .map_err(|_| "读取账号 Cookie 中断".to_string())?
   }
 
   #[cfg(windows)]
@@ -4865,7 +5156,7 @@ impl SessionManager {
     allowed_hosts: Vec<String>,
     urls: Vec<Url>,
   ) -> Result<Vec<platform::ImportedCookieSpec>, String> {
-    let Some((profile_dir, uuid, webview, temporary)) = self
+    let Some((profile_dir, uuid, webview, temp_permit)) = self
       .resolve_or_create_windows_cookie_webview(app, key, "sync-cookie")
       .await?
     else {
@@ -4874,96 +5165,121 @@ impl SessionManager {
 
     let result = async {
       platform::verify_desktop_profile_binding(&webview, uuid, &profile_dir).await?;
-      let wv_clone = webview.clone();
-      let task = tauri::async_runtime::spawn_blocking(move || {
-        let current_ms = now_ms();
-        let mut out = Vec::new();
-        let mut seen: HashSet<(String, String, String)> = HashSet::new();
-        let map_same_site = |ss: Option<tauri::webview::cookie::SameSite>| -> Option<String> {
-          match ss {
-            Some(tauri::webview::cookie::SameSite::Lax) => Some("lax".to_string()),
-            Some(tauri::webview::cookie::SameSite::Strict) => Some("strict".to_string()),
-            Some(tauri::webview::cookie::SameSite::None) => Some("none".to_string()),
-            None => None,
-          }
-        };
-        let mut push_win_cookie = |cookie: &tauri::webview::Cookie<'_>, fallback_host: &str| {
-          let max_age_secs = match cookie.expires_datetime() {
-            None => None,
-            Some(dt) => match platform::unix_secs_i64_to_ms(dt.unix_timestamp()) {
-              Some(exp) if exp > current_ms => {
-                Some(((exp.saturating_sub(current_ms)) / 1000).clamp(1, 365 * 86_400) as i64)
-              }
-              _ => return,
-            },
-          };
-          let name = cookie.name().to_string();
-          if name.is_empty() {
-            return;
-          }
-          let domain = cookie
-            .domain()
-            .map(|d| d.trim().to_ascii_lowercase())
-            .filter(|d| !d.is_empty())
-            .unwrap_or_else(|| fallback_host.to_string());
-          let bare_domain = domain.trim_start_matches('.');
-          if bare_domain.is_empty()
-            || (!allowed_hosts.is_empty()
-              && !allowed_hosts
-                .iter()
-                .any(|allowed| crate::providers::host_matches(bare_domain, allowed)))
-          {
-            return;
-          }
-          let path = cookie
-            .path()
-            .map(|p| p.to_string())
-            .filter(|p| !p.is_empty())
-            .unwrap_or_else(|| "/".to_string());
-          let dedup_key = (domain.clone(), path.clone(), name.clone());
-          if !seen.insert(dedup_key) {
-            return;
-          }
-          out.push(platform::ImportedCookieSpec {
-            name,
-            value: cookie.value().to_string(),
-            domain,
-            path,
-            secure: cookie.secure().unwrap_or(true),
-            http_only: cookie.http_only().unwrap_or(false),
-            same_site: map_same_site(cookie.same_site()),
-            max_age_secs,
-          });
-        };
-
-        if let Ok(all_cookies) = wv_clone.cookies() {
-          for cookie in &all_cookies {
-            push_win_cookie(cookie, "");
-          }
-        } else {
-          for url in urls {
-            let Ok(cookies) = wv_clone.cookies_for_url(url.clone()) else {
-              continue;
-            };
-            let fallback_host = url.host_str().unwrap_or("").to_ascii_lowercase();
-            for cookie in &cookies {
-              push_win_cookie(cookie, &fallback_host);
-            }
-          }
-        }
-        Ok::<Vec<platform::ImportedCookieSpec>, String>(out)
-      });
-      tokio::time::timeout(std::time::Duration::from_secs(6), task)
-        .await
-        .map_err(|_| "读取账号 Cookie 超时".to_string())?
-        .map_err(|_| "读取账号 Cookie 中断".to_string())?
+      Self::read_windows_webview_cookie_specs(webview.clone(), allowed_hosts, urls).await
     }
     .await;
 
-    if temporary {
+    if temp_permit.is_some() {
       let _ = webview.close();
     }
+    drop(temp_permit);
     result
+  }
+
+  #[cfg(windows)]
+  async fn read_windows_cookie_specs_and_summary(
+    &self,
+    app: &AppHandle,
+    key: &AccountKey,
+    allowed_hosts: Vec<String>,
+    urls: Vec<Url>,
+    url: Url,
+  ) -> Result<
+    (
+      Vec<platform::ImportedCookieSpec>,
+      Result<(String, platform::CookieExpirySummary), String>,
+    ),
+    String,
+  > {
+    let Some((profile_dir, uuid, webview, temp_permit)) = self
+      .resolve_or_create_windows_cookie_webview(app, key, "cookie")
+      .await?
+    else {
+      return Ok((Vec::new(), Err("该账号暂无可复制的 Cookie，请先登录".to_string())));
+    };
+
+    let result = async {
+      platform::verify_desktop_profile_binding(&webview, uuid, &profile_dir).await?;
+      let specs =
+        Self::read_windows_webview_cookie_specs(webview.clone(), allowed_hosts, urls).await?;
+      let summary_res = Self::read_windows_webview_cookies(webview.clone(), url).await;
+      Ok((specs, summary_res))
+    }
+    .await;
+
+    if temp_permit.is_some() {
+      let _ = webview.close();
+    }
+    drop(temp_permit);
+    result
+  }
+
+  #[cfg(windows)]
+  async fn read_windows_cookie_specs_fast(
+    &self,
+    app: &AppHandle,
+    key: &AccountKey,
+    allowed_hosts: Vec<String>,
+    urls: Vec<Url>,
+    allow_vault_fallback: bool,
+  ) -> Result<Vec<platform::ImportedCookieSpec>, String> {
+    let (has_warm, app_data_dir) = {
+      let locked = self.inner.lock().await;
+      let warm = locked
+        .warm_pool
+        .get(key)
+        .and_then(|entry| app.get_webview(&entry.webview_label))
+        .is_some();
+      (warm, locked.app_data_dir.clone())
+    };
+
+    if has_warm {
+      let specs = self
+        .read_windows_cookie_specs_for_hosts(app, key, allowed_hosts, urls)
+        .await?;
+      if !specs.is_empty() {
+        Self::put_cached_windows_cookie_specs(key, &specs);
+      }
+      return Ok(specs);
+    }
+
+    if let Some(cached) = Self::get_cached_windows_cookie_specs(key) {
+      let filtered = Self::filter_cookie_specs_for_hosts(cached, &allowed_hosts);
+      if !filtered.is_empty() {
+        return Ok(filtered);
+      }
+    }
+
+    if allow_vault_fallback {
+      let vault_dir = app_data_dir.clone();
+      let vault_key = key.clone();
+      if let Ok(Some(entry)) = tauri::async_runtime::spawn_blocking(move || {
+        crate::cookie_vault::load_account_cookies(&vault_dir, &vault_key)
+      })
+      .await
+      {
+        Self::put_cached_windows_cookie_specs(key, &entry.cookies);
+        let filtered = Self::filter_cookie_specs_for_hosts(entry.cookies, &allowed_hosts);
+        if !filtered.is_empty() {
+          return Ok(filtered);
+        }
+      }
+    }
+
+    let specs = self
+      .read_windows_cookie_specs_for_hosts(app, key, allowed_hosts, urls)
+      .await?;
+    if !specs.is_empty() {
+      Self::put_cached_windows_cookie_specs(key, &specs);
+      let vault_dir = app_data_dir;
+      let vault_key = key.clone();
+      let specs_copy = specs.clone();
+      let _ = tauri::async_runtime::spawn_blocking(move || {
+        let _ = crate::cookie_vault::upsert_account_cookies(&vault_dir, &vault_key, specs_copy);
+      })
+      .await;
+    }
+    Ok(specs)
   }
 
   async fn write_imported_cookies_to_store(
@@ -5175,6 +5491,7 @@ impl SessionManager {
       .write_imported_cookies_to_store(app, &key, &url, &proxy_raw, &profile_dir, &specs)
       .await?;
     let _ = crate::cookie_vault::upsert_account_cookies(&app_data_dir_for_vault, &key, specs.clone());
+    Self::invalidate_account_cookie_cache(&key);
 
     #[cfg(desktop)]
     {
@@ -5349,6 +5666,7 @@ impl SessionManager {
       locked.vault_last_heal_at.remove(&key);
       locked.keep_alive_last_at.remove(&key);
       crate::cookie_vault::remove_account_cookies(&locked.app_data_dir, &key);
+      Self::invalidate_account_cookie_cache(&key);
       crate::storage::remove_offloaded_avatars_for_uuid(&locked.store_path, &uuid);
       if locked.cue_browser_waiting_uuid.as_deref() == Some(uuid.as_str()) {
         locked.cue_browser_waiting_uuid = None;
@@ -6252,6 +6570,7 @@ impl SessionManager {
       locked.vault_last_heal_at.remove(&key);
       locked.keep_alive_last_at.remove(&key);
       crate::cookie_vault::remove_account_cookies(&locked.app_data_dir, &key);
+      Self::invalidate_account_cookie_cache(&key);
       crate::storage::remove_offloaded_avatars_for_uuid(&locked.store_path, &uuid);
       if locked.cue_browser_waiting_uuid.as_deref() == Some(uuid.as_str()) {
         locked.cue_browser_waiting_uuid = None;

@@ -669,9 +669,11 @@ impl SessionManager {
           modal_active: bool,
           need_identity_watcher: bool,
           probe_notify: Arc<tokio::sync::Notify>,
+          snapshot: ManagerSnapshot,
         },
         AwaitWarmLoading {
           view_instance_id: u64,
+          snapshot: ManagerSnapshot,
         },
         CreateCold {
           account: AccountRecord,
@@ -854,12 +856,14 @@ impl SessionManager {
               if need_save_last_committed {
                 self.schedule_debounced_store_save();
               }
+              let snapshot = Self::snapshot_from_locked(&locked);
               DesktopSwitchPlan::InstantWarm {
                 view_instance_id: vid,
                 webview_label: resolved_label,
                 modal_active,
                 need_identity_watcher: need_watcher,
                 probe_notify,
+                snapshot,
               }
             } else {
               Self::close_active_slot_popups_locked(app, &mut locked);
@@ -875,8 +879,10 @@ impl SessionManager {
               });
               self.active_view_id.store(vid, Ordering::SeqCst);
               Self::apply_desktop_layout_locked(app, &locked);
+              let snapshot = Self::snapshot_from_locked(&locked);
               DesktopSwitchPlan::AwaitWarmLoading {
                 view_instance_id: vid,
+                snapshot,
               }
             }
           } else {
@@ -903,20 +909,24 @@ impl SessionManager {
           modal_active,
           need_identity_watcher,
           probe_notify,
+          snapshot,
         } => {
           if !modal_active {
-            Self::wake_foreground_desktop_webview(app, &webview_label);
+            Self::wake_foreground_desktop_webview(app, &webview_label, false);
           }
           if need_identity_watcher {
             self.spawn_desktop_identity_watcher(app.clone(), key, view_instance_id, probe_notify);
           } else {
             probe_notify.notify_one();
           }
-          Ok(self.get_snapshot().await)
+          Ok(snapshot)
         }
-        DesktopSwitchPlan::AwaitWarmLoading { view_instance_id } => {
+        DesktopSwitchPlan::AwaitWarmLoading {
+          view_instance_id,
+          snapshot,
+        } => {
           let _ = view_instance_id;
-          Ok(self.get_snapshot().await)
+          Ok(snapshot)
         }
         DesktopSwitchPlan::CreateCold {
           account,
@@ -1808,6 +1818,8 @@ impl SessionManager {
     };
     #[cfg(windows)]
     let retry_until = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    #[cfg(windows)]
+    let mut retry_attempt: u32 = 0;
 
     loop {
       let (proxy_url, timezone, provider_spec) = {
@@ -1877,6 +1889,13 @@ impl SessionManager {
             let hide_bg = locked.modal_active
               || attached_stage_rect.is_none()
               || (cfg!(windows) && active_label.as_deref() != Some(webview_label));
+            if hide_bg {
+              if let Some(entry) = locked.warm_pool.get(key) {
+                if entry.view_instance_id == view_instance_id {
+                  entry.is_hidden.store(true, Ordering::Release);
+                }
+              }
+            }
             (active_label, hide_bg)
           };
           if hide_new_for_modal {
@@ -1907,7 +1926,13 @@ impl SessionManager {
           if tokio::time::Instant::now() >= retry_until {
             return Err("该账号的旧 WebView2 会话尚未退出，请稍后重新打开账号".to_string());
           }
-          tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+          let backoff_ms = match retry_attempt {
+            0 => 50,
+            1 => 80,
+            _ => 120,
+          };
+          retry_attempt = retry_attempt.saturating_add(1);
+          tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
         }
         Err(err) => return Err(format!("创建独立账号视图失败: {err}")),
       }
@@ -1948,34 +1973,45 @@ impl SessionManager {
     };
     let uses_proxy = proxy_url.is_some();
 
-    platform::verify_desktop_profile_binding(webview, uuid, &profile_dir).await?;
+    Self::invalidate_account_cookie_cache(key);
+
     #[cfg(windows)]
-    platform::configure_windows_timezone(webview, timezone.as_deref()).await?;
-    #[cfg(not(windows))]
-    let _ = timezone;
+    {
+      let _ = uuid;
+      platform::verify_and_configure_windows_webview(webview, &profile_dir, timezone.as_deref())
+        .await?;
+    }
     #[cfg(target_os = "macos")]
-    platform::configure_desktop_proxy(webview, proxy_url).await?;
-    #[cfg(target_os = "macos")]
-    if uses_proxy {
-      let mgr = Arc::clone(self);
-      let app = app.clone();
-      let key = key.clone();
-      platform::on_macos_navigation_failed(webview, move || {
-        let mgr = Arc::clone(&mgr);
+    {
+      let _ = (&profile_dir, &timezone);
+      let on_failed: Option<Box<dyn Fn() + Send + 'static>> = if uses_proxy {
+        let mgr = Arc::clone(self);
         let app = app.clone();
         let key = key.clone();
-        tauri::async_runtime::spawn(async move {
-          mgr
-            .fail_initial_proxy_load(
-              &app,
-              key,
-              view_instance_id,
-              "页面加载失败，请检查该账号的代理地址和连接",
-            )
-            .await;
-        });
-      })
-      .await?;
+        Some(Box::new(move || {
+          let mgr = Arc::clone(&mgr);
+          let app = app.clone();
+          let key = key.clone();
+          tauri::async_runtime::spawn(async move {
+            mgr
+              .fail_initial_proxy_load(
+                &app,
+                key,
+                view_instance_id,
+                "页面加载失败，请检查该账号的代理地址和连接",
+              )
+              .await;
+          });
+        }))
+      } else {
+        None
+      };
+      platform::verify_and_configure_macos_webview(webview, uuid, proxy_url, on_failed).await?;
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    {
+      let _ = timezone;
+      platform::verify_desktop_profile_binding(webview, uuid, &profile_dir).await?;
     }
     #[cfg(windows)]
     if uses_proxy {
@@ -2032,11 +2068,16 @@ impl SessionManager {
       .parse()
       .map_err(|err| format!("服务入口地址错误: {err}"))?;
     {
-      let locked = self.inner.lock().await;
+      let mut locked = self.inner.lock().await;
       if !Self::is_view_instance_valid(&locked, key, view_instance_id) {
         drop(locked);
         let _ = webview.close();
         return Ok(());
+      }
+      if let Some(entry) = locked.warm_pool.get_mut(key) {
+        if entry.view_instance_id == view_instance_id {
+          entry.profile_verified = true;
+        }
       }
     }
     webview.navigate(entry_url).map_err(|err| format!("导航到服务入口失败: {err}"))?;
@@ -2149,6 +2190,9 @@ impl SessionManager {
           suspended: AtomicBool::new(false),
           last_bounds: std::sync::Mutex::new(None),
           input_frozen: AtomicBool::new(false),
+          profile_verified: false,
+          is_hidden: AtomicBool::new(false),
+          direct_control_active: AtomicBool::new(false),
         },
       );
       let max_warm = Self::effective_max_warm_views(&locked.store.settings);
@@ -2302,7 +2346,8 @@ impl SessionManager {
         };
         if is_fg_now {
           let started = fg_wait_started.get_or_insert_with(std::time::Instant::now);
-          if started.elapsed() >= std::time::Duration::from_millis(1200) {
+          let fg_cap_ms: u64 = if cfg!(windows) { 750 } else { 800 };
+          if started.elapsed() >= std::time::Duration::from_millis(fg_cap_ms) {
             break;
           }
         } else {
@@ -2312,7 +2357,7 @@ impl SessionManager {
           return;
         };
         let sleep_ms = if is_fg_now {
-          if tick < 20 { 40 } else { 80 }
+          if tick < 20 { 30 } else { 60 }
         } else if tick < 20 {
           80
         } else {
@@ -2330,10 +2375,6 @@ impl SessionManager {
           {
             return;
           }
-          #[cfg(target_os = "macos")]
-          if platform::is_macos_webview_loading(&wv).await {
-            continue;
-          }
           break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(sleep_ms)).await;
@@ -2350,6 +2391,7 @@ impl SessionManager {
           Some((
             e.webview_label.clone(),
             locked.app_data_dir.join("profiles").join(&key.uuid),
+            e.profile_verified,
           ))
         } else {
           None
@@ -2357,28 +2399,36 @@ impl SessionManager {
       })
     };
 
-    let Some((wv_label, expected_dir)) = check_params else {
+    let Some((wv_label, expected_dir, already_verified)) = check_params else {
       return;
     };
-    let Ok(parsed_uuid) = Uuid::parse_str(&key.uuid) else {
-      return;
-    };
-    let Some(wv) = app.get_webview(&wv_label) else {
-      return;
-    };
-
-    if let Err(err) =
-      platform::verify_desktop_profile_binding(&wv, parsed_uuid, &expected_dir).await
-    {
-      let snap = {
-        let mut locked = self.inner.lock().await;
-        if !self.discard_desktop_view_locked(app, &mut locked, &key, view_instance_id, err) {
-          return;
-        }
-        Self::snapshot_from_locked(&locked)
+    if !already_verified {
+      let Ok(parsed_uuid) = Uuid::parse_str(&key.uuid) else {
+        return;
       };
-      self.emit_snapshot(app, &snap);
-      return;
+      let Some(wv) = app.get_webview(&wv_label) else {
+        return;
+      };
+
+      if let Err(err) =
+        platform::verify_desktop_profile_binding(&wv, parsed_uuid, &expected_dir).await
+      {
+        let snap = {
+          let mut locked = self.inner.lock().await;
+          if !self.discard_desktop_view_locked(app, &mut locked, &key, view_instance_id, err) {
+            return;
+          }
+          Self::snapshot_from_locked(&locked)
+        };
+        self.emit_snapshot(app, &snap);
+        return;
+      }
+      let mut locked = self.inner.lock().await;
+      if let Some(entry) = locked.warm_pool.get_mut(&key) {
+        if entry.view_instance_id == view_instance_id {
+          entry.profile_verified = true;
+        }
+      }
     }
 
     let (snap_opt, start_watcher, probe_notify_opt, wake_label) = {
@@ -2464,6 +2514,9 @@ impl SessionManager {
             .is_some_and(|s| s.committed && s.account_key == key);
         if should_rearm_bb {
           if let Some(active_wv) = app.get_webview(&wv_label) {
+            if let Some(entry) = locked.warm_pool.get(&key) {
+              entry.direct_control_active.store(true, Ordering::Release);
+            }
             Self::sync_webview_browser_direct_control(&active_wv, true);
           }
         }
@@ -2472,7 +2525,7 @@ impl SessionManager {
     };
 
     if let Some(label) = wake_label {
-      Self::wake_foreground_desktop_webview(app, &label);
+      Self::wake_foreground_desktop_webview(app, &label, true);
     }
 
     if let Some(probe_notify) = probe_notify_opt {
@@ -2496,7 +2549,11 @@ impl SessionManager {
   }
 
   #[cfg(desktop)]
-  fn wake_foreground_desktop_webview(app: &AppHandle, webview_label: &str) {
+  fn wake_foreground_desktop_webview(
+    app: &AppHandle,
+    webview_label: &str,
+    schedule_delayed_retry: bool,
+  ) {
     const WAKE_JS: &str = r#"(() => {
       try {
         if (typeof window.focus === 'function') window.focus();
@@ -2536,16 +2593,18 @@ impl SessionManager {
       let _ = wv.set_focus();
       let _ = wv.eval(WAKE_JS);
     }
-    let app_delayed = app.clone();
-    let label_delayed = webview_label.to_string();
-    tauri::async_runtime::spawn(async move {
-      tokio::time::sleep(std::time::Duration::from_millis(120)).await;
-      if let Some(wv) = app_delayed.get_webview(&label_delayed) {
-        #[cfg(windows)]
-        let _ = wv.set_focus();
-        let _ = wv.eval(WAKE_JS);
-      }
-    });
+    if schedule_delayed_retry {
+      let app_delayed = app.clone();
+      let label_delayed = webview_label.to_string();
+      tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        if let Some(wv) = app_delayed.get_webview(&label_delayed) {
+          #[cfg(windows)]
+          let _ = wv.set_focus();
+          let _ = wv.eval(WAKE_JS);
+        }
+      });
+    }
   }
 
   #[cfg(desktop)]
@@ -2649,6 +2708,9 @@ impl SessionManager {
           suspended: AtomicBool::new(false),
           last_bounds: std::sync::Mutex::new(None),
           input_frozen: AtomicBool::new(false),
+          profile_verified: false,
+          is_hidden: AtomicBool::new(false),
+          direct_control_active: AtomicBool::new(false),
         },
       );
     }
@@ -2802,8 +2864,10 @@ impl SessionManager {
       let next_cold = {
         let locked = mgr.inner.lock().await;
         let in_flight = locked.warm_pool.values().filter(|e| !e.paint_ready).count();
+        let fg_loading = locked.active_slot.as_ref().is_some_and(|s| !s.committed);
         let max_warm = Self::effective_max_warm_views(&locked.store.settings);
         if locked.active_group_id.is_some()
+          || fg_loading
           || locked.warm_pool.len() >= max_warm
           || in_flight >= MAX_CONCURRENT_PREWARMS
         {
@@ -3679,20 +3743,20 @@ impl SessionManager {
     let root_meta_url = Url::parse("https://www.meta.com/").unwrap_or_else(|_| meta_home_url.clone());
 
     #[cfg(windows)]
-    let has_win_cookies = {
-      let c1 = self
-        .read_windows_cookies_for_url(&app, &key, contact_url.clone())
-        .await
-        .is_ok_and(|(hdr, _)| !hdr.trim().is_empty());
-      if c1 {
-        true
-      } else {
-        self
-          .read_windows_cookies_for_url(&app, &key, root_meta_url.clone())
-          .await
-          .is_ok_and(|(hdr, _)| !hdr.trim().is_empty())
-      }
-    };
+    let has_win_cookies = self
+      .read_windows_cookie_specs_fast(
+        &app,
+        &key,
+        vec![
+          "meta.com".to_string(),
+          "www.meta.com".to_string(),
+          "accountscenter.meta.com".to_string(),
+        ],
+        vec![contact_url.clone(), root_meta_url.clone()],
+        true,
+      )
+      .await
+      .is_ok_and(|specs| !specs.is_empty());
     #[cfg(not(windows))]
     let has_win_cookies = true;
 

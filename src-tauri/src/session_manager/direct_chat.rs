@@ -32,10 +32,23 @@ impl SessionManager {
     #[cfg(windows)]
     {
       let url = Url::parse(&spec.info.entry_url).map_err(|_| "服务入口地址无效".to_string())?;
-      let (header, _) = self
-        .read_windows_cookies_for_url(app, key, url)
+      let urls = Self::collect_provider_cookie_urls(&spec);
+      let specs = self
+        .read_windows_cookie_specs_fast(app, key, spec.allowed_hosts.clone(), urls, true)
         .await?;
-      return Ok(header);
+      let host = url.host_str().unwrap_or("");
+      let header = crate::cookie_vault::cookie_specs_to_header(&specs, host);
+      if !header.is_empty() || host.is_empty() {
+        return Ok(header);
+      }
+      return Ok(
+        specs
+          .into_iter()
+          .filter(|c| !c.name.trim().is_empty())
+          .map(|c| format!("{}={}", c.name.trim(), c.value))
+          .collect::<Vec<_>>()
+          .join("; "),
+      );
     }
     #[cfg(mobile)]
     {
@@ -401,7 +414,7 @@ impl SessionManager {
       provider_id: provider_id.clone(),
       uuid: uuid.clone(),
     };
-    let (is_active, is_authed, snap) = {
+    let (is_active, is_authed, persist_pair, snap) = {
       let mut locked = self.inner.lock().await;
       let idx = locked
         .store
@@ -481,12 +494,17 @@ impl SessionManager {
           locked.notice = Some(format!("已将「{}」切换回网页端模式", alias));
         }
       }
-      if store_dirty {
-        save_store_atomic(&locked.store_path, &locked.store)?;
-      }
+      let persist_pair = if store_dirty {
+        Some((locked.store_path.clone(), locked.store.clone()))
+      } else {
+        None
+      };
       let snap = Self::snapshot_from_locked(&locked);
-      (is_active, is_authed, snap)
+      (is_active, is_authed, persist_pair, snap)
     };
+    if let Some((path, store_clone)) = persist_pair {
+      Self::persist_store_off_lock(path, store_clone).await?;
+    }
     self.emit_snapshot(app, &snap);
     if !enabled && is_active {
       return self.switch_account_internal(app, key, true).await;
@@ -503,7 +521,7 @@ impl SessionManager {
     app: &AppHandle,
     enabled: bool,
   ) -> Result<ManagerSnapshot, String> {
-    let (changed_count, need_switch_key, snap) = {
+    let (changed_count, need_switch_key, persist_pair, snap) = {
       let mut locked = self.inner.lock().await;
       let mut target_keys: Vec<(ProviderId, String)> = Vec::new();
       let mut changed_count = 0usize;
@@ -576,17 +594,18 @@ impl SessionManager {
           }
         }
       }
-      if changed_count > 0 {
+      let persist_pair = if changed_count > 0 {
         locked.notice = Some(if enabled {
           format!("已将 {changed_count} 个账号切换为原生轻量模式")
         } else {
           format!("已将 {changed_count} 个账号切回网页端模式")
         });
-        save_store_atomic(&locked.store_path, &locked.store)?;
         self.mark_store_dirty();
+        Some((locked.store_path.clone(), locked.store.clone()))
       } else {
         locked.notice = Some("当前没有需要切换的账号".to_string());
-      }
+        None
+      };
       let need_switch_key = if !enabled {
         locked
           .active_slot
@@ -596,8 +615,11 @@ impl SessionManager {
       } else {
         None
       };
-      (changed_count, need_switch_key, Self::snapshot_from_locked(&locked))
+      (changed_count, need_switch_key, persist_pair, Self::snapshot_from_locked(&locked))
     };
+    if let Some((path, store_clone)) = persist_pair {
+      Self::persist_store_off_lock(path, store_clone).await?;
+    }
     self.emit_snapshot(app, &snap);
     if let Some(active_key) = need_switch_key {
       if changed_count > 0 {
@@ -2761,10 +2783,15 @@ impl SessionManager {
           content,
         });
       }
-      save_store_atomic(&locked.store_path, &locked.store)?;
       self.mark_store_dirty();
-      Self::snapshot_from_locked(&locked)
+      (
+        locked.store_path.clone(),
+        locked.store.clone(),
+        Self::snapshot_from_locked(&locked),
+      )
     };
+    let (path, store_clone, snap) = snap;
+    Self::persist_store_off_lock(path, store_clone).await?;
     self.emit_snapshot(app, &snap);
     Ok(snap)
   }
@@ -2779,12 +2806,18 @@ impl SessionManager {
       let mut locked = self.inner.lock().await;
       let before = locked.store.prompt_templates.len();
       locked.store.prompt_templates.retain(|t| t.id != clean_id);
-      if locked.store.prompt_templates.len() != before {
-        save_store_atomic(&locked.store_path, &locked.store)?;
+      let persist_pair = if locked.store.prompt_templates.len() != before {
         self.mark_store_dirty();
-      }
-      Self::snapshot_from_locked(&locked)
+        Some((locked.store_path.clone(), locked.store.clone()))
+      } else {
+        None
+      };
+      (persist_pair, Self::snapshot_from_locked(&locked))
     };
+    let (persist_pair, snap) = snap;
+    if let Some((path, store_clone)) = persist_pair {
+      Self::persist_store_off_lock(path, store_clone).await?;
+    }
     self.emit_snapshot(app, &snap);
     Ok(snap)
   }

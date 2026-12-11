@@ -2139,6 +2139,15 @@ pub struct PoolLocalNode {
   pub url: Url,
 }
 
+#[cfg(any(desktop, test))]
+fn wait_port_ready_backoff_ms(attempt: usize) -> u64 {
+  match attempt {
+    0..=5 => 25,
+    6..=11 => 50,
+    _ => 100,
+  }
+}
+
 #[cfg(desktop)]
 mod desktop_runtime {
   use super::*;
@@ -2159,6 +2168,9 @@ mod desktop_runtime {
   static CHAINED_ACCOUNT_URLS: OnceLock<std::sync::RwLock<HashMap<String, Url>>> =
     OnceLock::new();
   static RELAY_LOCAL_URL: OnceLock<std::sync::RwLock<Option<Url>>> = OnceLock::new();
+  static BYPASS_IFACE_CACHE: OnceLock<Mutex<Option<(std::time::Instant, Option<String>)>>> =
+    OnceLock::new();
+  const BYPASS_IFACE_CACHE_TTL: Duration = Duration::from_secs(60);
 
   pub fn resolve_singbox_binary() -> Result<PathBuf, String> {
     #[cfg(windows)]
@@ -2254,7 +2266,7 @@ mod desktop_runtime {
 
   async fn wait_port_ready(port: u16, child: &mut Child) -> Result<(), String> {
     let addr = format!("127.0.0.1:{port}");
-    for _ in 0..25 {
+    for attempt in 0..32 {
       if let Ok(Some(status)) = child.try_wait() {
         let mut stderr_msg = String::new();
         if let Some(mut err) = child.stderr.take() {
@@ -2271,7 +2283,7 @@ mod desktop_runtime {
       if tokio::net::TcpStream::connect(&addr).await.is_ok() {
         return Ok(());
       }
-      tokio::time::sleep(Duration::from_millis(100)).await;
+      tokio::time::sleep(Duration::from_millis(super::wait_port_ready_backoff_ms(attempt))).await;
     }
     Err("等待 sing-box 本地端口就绪超时".to_string())
   }
@@ -2395,6 +2407,25 @@ mod desktop_runtime {
     }
   }
 
+  async fn detect_physical_bypass_interface_cached() -> Option<String> {
+    let cache = BYPASS_IFACE_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock() {
+      if let Some((ts, cached)) = guard.as_ref() {
+        if ts.elapsed() < BYPASS_IFACE_CACHE_TTL {
+          return cached.clone();
+        }
+      }
+    }
+    let result = tokio::task::spawn_blocking(detect_physical_bypass_interface)
+      .await
+      .ok()
+      .flatten();
+    if let Ok(mut guard) = cache.lock() {
+      *guard = Some((std::time::Instant::now(), result.clone()));
+    }
+    result
+  }
+
   #[allow(dead_code)]
   pub async fn sync_pools(app: &AppHandle, pools: &[ProxyPool]) -> Result<(), String> {
     sync_runtime(
@@ -2456,7 +2487,7 @@ mod desktop_runtime {
     let any_bypass = flat_items.iter().any(|(_, _, bypass)| *bypass)
       || relay_spec.as_ref().is_some_and(|r| r.bypass_tun);
     let bypass_iface = if any_bypass {
-      detect_physical_bypass_interface()
+      detect_physical_bypass_interface_cached().await
     } else {
       None
     };
@@ -2606,7 +2637,7 @@ mod desktop_runtime {
       .first()
       .ok_or_else(|| "分配本地链式测速端口失败".to_string())?;
     let bypass_iface = if relay_spec.bypass_tun {
-      detect_physical_bypass_interface()
+      detect_physical_bypass_interface_cached().await
     } else {
       None
     };
@@ -2687,7 +2718,7 @@ mod desktop_runtime {
       .first()
       .ok_or_else(|| "分配本地测速端口失败".to_string())?;
     let bypass_iface = if bypass_tun {
-      detect_physical_bypass_interface()
+      detect_physical_bypass_interface_cached().await
     } else {
       None
     };
@@ -3138,5 +3169,18 @@ items:
     assert_eq!(map.get("ryz4ija0ilos.yaml").map(String::as_str), Some("主力机场 · 专线"));
     assert_eq!(map.get("ryz4ija0ilos").map(String::as_str), Some("主力机场 · 专线"));
     assert_eq!(map.get("lj9lfqffb6eu.yaml").map(String::as_str), Some("备用高速节点"));
+  }
+
+  #[test]
+  fn wait_port_ready_backoff_ms_progresses_smoothly() {
+    for i in 0..6 {
+      assert_eq!(wait_port_ready_backoff_ms(i), 25);
+    }
+    for i in 6..12 {
+      assert_eq!(wait_port_ready_backoff_ms(i), 50);
+    }
+    for i in 12..32 {
+      assert_eq!(wait_port_ready_backoff_ms(i), 100);
+    }
   }
 }
