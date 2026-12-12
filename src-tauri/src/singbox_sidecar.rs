@@ -1953,24 +1953,59 @@ fn is_virtual_tun_iface(name: &str) -> bool {
     "tap-windows",
     "virtual",
     "loopback",
+    "singbox",
+    "flclash",
+    "tunnel",
   ];
   KEYWORDS.iter().any(|k| low.contains(k))
+}
+
+#[cfg(any(desktop, test))]
+fn is_broad_ipv4_split_prefix(dest: &str) -> bool {
+  let Some((net, mask)) = dest.split_once('/') else {
+    return false;
+  };
+  let Ok(prefix_len) = mask.parse::<u8>() else {
+    return false;
+  };
+  if !matches!(prefix_len, 1..=3) {
+    return false;
+  }
+  let parts: Vec<&str> = net.split('.').collect();
+  (1..=4).contains(&parts.len()) && parts.iter().all(|p| p.parse::<u8>().is_ok())
 }
 
 #[cfg(any(all(desktop, target_os = "macos"), test))]
 pub fn parse_macos_bypass_interface(netstat_output: &str) -> Option<String> {
   let mut default_routes: Vec<(&str, &str)> = Vec::new();
+  let mut has_tun_split_route = false;
   for line in netstat_output.lines() {
+    if line.trim_start().starts_with("Internet6:") {
+      break;
+    }
     let cols: Vec<&str> = line.split_whitespace().collect();
     if cols.len() >= 4 && cols[0] == "default" {
       default_routes.push((cols[1], cols[3]));
+    } else if cols.len() >= 4 && is_broad_ipv4_split_prefix(cols[0]) {
+      let flags = cols[2];
+      let iface = cols[3];
+      if flags.contains('U')
+        && !flags.contains('I')
+        && !flags.contains('R')
+        && !flags.contains('B')
+        && is_virtual_tun_iface(iface)
+      {
+        has_tun_split_route = true;
+      }
     }
   }
-  let (_, primary_if) = *default_routes.first()?;
-  if !is_virtual_tun_iface(primary_if) {
+  let primary_is_tun = default_routes
+    .first()
+    .is_some_and(|(_, iface)| is_virtual_tun_iface(iface));
+  if !primary_is_tun && !has_tun_split_route {
     return None;
   }
-  for (gw, iface) in default_routes.into_iter().skip(1) {
+  for (gw, iface) in default_routes {
     if is_virtual_tun_iface(iface) {
       continue;
     }
@@ -2001,11 +2036,28 @@ pub fn parse_windows_bypass_interface(json_output: &str) -> Option<String> {
     let is_virt = item.get("Virtual").and_then(|v| v.as_bool()).unwrap_or(false);
     is_virt || is_virtual_tun_iface(name) || is_virtual_tun_iface(desc)
   };
-  let first = *items.first()?;
-  if !is_virtual_item(first) {
+  fn win_prefix_of(item: &Value) -> &str {
+    item
+      .get("Prefix")
+      .and_then(|v| v.as_str())
+      .map(str::trim)
+      .unwrap_or("0.0.0.0/0")
+  }
+  let is_default = |item: &Value| -> bool {
+    let p = win_prefix_of(item);
+    p.is_empty() || p == "0.0.0.0/0"
+  };
+  let default_items: Vec<&Value> = items.iter().copied().filter(|item| is_default(item)).collect();
+  let primary_default_is_tun = default_items
+    .first()
+    .is_some_and(|item| is_virtual_item(item));
+  let has_tun_split = items.iter().any(|item| {
+    !is_default(item) && is_broad_ipv4_split_prefix(win_prefix_of(item)) && is_virtual_item(item)
+  });
+  if !primary_default_is_tun && !has_tun_split {
     return None;
   }
-  for item in items.into_iter().skip(1) {
+  for item in default_items {
     if is_virtual_item(item) {
       continue;
     }
@@ -2556,7 +2608,13 @@ pub fn build_xray_outbound(
   }
 
   if let Some(iface) = bypass_iface.map(str::trim).filter(|s| !s.is_empty()) {
-    stream.insert("sockopt".to_string(), json!({ "interface": iface }));
+    stream.insert(
+      "sockopt".to_string(),
+      json!({
+        "interface": iface,
+        "domainStrategy": "UseIPv4"
+      }),
+    );
   }
 
   Ok(json!({
@@ -2660,8 +2718,9 @@ pub fn build_xray_config_full(
         json!({
           "servers": [
             { "address": "223.5.5.5", "port": 53 },
-            { "address": "1.1.1.1", "port": 53 }
+            { "address": "119.29.29.29", "port": 53 }
           ],
+          "queryStrategy": "UseIPv4",
           "tag": "dns_out"
         }),
       );
@@ -2846,7 +2905,7 @@ mod desktop_runtime {
   static BYPASS_IFACE_CACHE: OnceLock<Mutex<Option<(std::time::Instant, BypassIfaceProbe)>>> =
     OnceLock::new();
   static LAST_BYPASS_WARNING: OnceLock<Mutex<Option<String>>> = OnceLock::new();
-  const BYPASS_IFACE_CACHE_TTL: Duration = Duration::from_secs(60);
+  const BYPASS_IFACE_CACHE_TTL: Duration = Duration::from_secs(15);
   const BYPASS_IFACE_FAIL_TTL: Duration = Duration::from_secs(5);
   const BYPASS_CMD_TIMEOUT: Duration = Duration::from_millis(3500);
 
@@ -3188,7 +3247,7 @@ mod desktop_runtime {
       use std::os::windows::process::CommandExt;
       const CREATE_NO_WINDOW: u32 = 0x0800_0000;
       let script = r#"
-        $routes = Get-NetRoute -AddressFamily IPv4 -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | Sort-Object RouteMetric, InterfaceMetric
+        $routes = Get-NetRoute -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object { $_.DestinationPrefix -eq '0.0.0.0/0' -or $_.DestinationPrefix -match '/[123]$' } | Sort-Object @{Expression={ $_.RouteMetric + $_.InterfaceMetric }}, RouteMetric, InterfaceMetric
         $adapters = @{}
         Get-NetAdapter -ErrorAction SilentlyContinue | ForEach-Object { $adapters[$_.ifIndex] = $_ }
         $items = @()
@@ -3200,6 +3259,7 @@ mod desktop_runtime {
               Desc = [string]$a.InterfaceDescription
               Virtual = [bool]$a.Virtual
               Gw = [string]$r.NextHop
+              Prefix = [string]$r.DestinationPrefix
             }
           }
         }
@@ -4170,7 +4230,7 @@ mod desktop_runtime {
         let suffix = bypass_tag.clone();
         tasks.push(tokio::spawn(async move {
           let _permit = permit_sem.acquire_owned().await;
-          let res = measure_tunnel_rtt(port, Duration::from_secs(6))
+          let res = measure_tunnel_rtt(port, Duration::from_secs(8))
             .await
             .map(|delay| (delay, format!("节点连通 · 延迟 {delay}ms{suffix}")));
           (node_id, label, res)
@@ -4461,8 +4521,10 @@ proxies:
     assert_eq!(cfg["outbounds"][0]["streamSettings"]["network"], "xhttp");
     assert_eq!(cfg["outbounds"][0]["streamSettings"]["security"], "reality");
     assert_eq!(cfg["outbounds"][0]["streamSettings"]["sockopt"]["interface"], "en0");
+    assert_eq!(cfg["outbounds"][0]["streamSettings"]["sockopt"]["domainStrategy"], "UseIPv4");
     assert!(cfg["outbounds"][1]["streamSettings"].get("sockopt").is_none());
     assert_eq!(cfg["dns"]["tag"], "dns_out");
+    assert_eq!(cfg["dns"]["queryStrategy"], "UseIPv4");
 
     #[cfg(desktop)]
     if let Ok(bin) = desktop_runtime::resolve_xray_binary() {
@@ -4646,6 +4708,77 @@ default            192.168.1.1        UGScIg                en0
 
     let direct_only = r#"{"Name":"WLAN","Desc":"Intel Wi-Fi","Virtual":false,"Gw":"192.168.1.1"}"#;
     assert_eq!(parse_windows_bypass_interface(direct_only), None);
+  }
+
+  #[test]
+  fn parse_macos_bypass_interface_detects_split_route_tun() {
+    let clash_verge_split = "\
+Routing tables
+
+Internet:
+Destination        Gateway            Flags               Netif Expire
+default            192.168.1.1        UGScg                 en1
+1                  198.18.0.1         UGSc             utun1024
+2/7                198.18.0.1         UGSc             utun1024
+4/6                198.18.0.1         UGSc             utun1024
+8/5                198.18.0.1         UGSc             utun1024
+16/4               198.18.0.1         UGSc             utun1024
+32/3               198.18.0.1         UGSc             utun1024
+64/2               198.18.0.1         UGSc             utun1024
+128.0/1            198.18.0.1         UGSc             utun1024
+";
+    assert_eq!(
+      parse_macos_bypass_interface(clash_verge_split),
+      Some("en1".to_string())
+    );
+
+    let openvpn_split = "\
+Internet:
+Destination        Gateway            Flags               Netif Expire
+default            192.168.1.1        UGScg                 en0
+0/1                10.8.0.1           UGSc                utun3
+128.0/1            10.8.0.1           UGSc                utun3
+";
+    assert_eq!(
+      parse_macos_bypass_interface(openvpn_split),
+      Some("en0".to_string())
+    );
+
+    let narrow_vpn = "\
+Internet:
+Destination        Gateway            Flags               Netif Expire
+default            192.168.1.1        UGScg                 en0
+100.64/10          link#18            UCS                 utun4
+10/8               10.0.0.1           UGSc                utun5
+";
+    assert_eq!(parse_macos_bypass_interface(narrow_vpn), None);
+
+    let scoped_split = "\
+Internet:
+Destination        Gateway            Flags               Netif Expire
+default            192.168.1.1        UGScg                 en0
+128.0/1            198.18.0.1         UGScI            utun1024
+";
+    assert_eq!(parse_macos_bypass_interface(scoped_split), None);
+  }
+
+  #[test]
+  fn parse_windows_bypass_interface_detects_split_route_tun() {
+    let clash_split = r#"[
+      {"Name":"WLAN","Desc":"Intel Wi-Fi","Virtual":false,"Gw":"192.168.1.1","Prefix":"0.0.0.0/0"},
+      {"Name":"Mihomo","Desc":"Wintun Userspace Tunnel","Virtual":false,"Gw":"198.18.0.1","Prefix":"0.0.0.0/1"},
+      {"Name":"Mihomo","Desc":"Wintun Userspace Tunnel","Virtual":false,"Gw":"198.18.0.1","Prefix":"128.0.0.0/1"}
+    ]"#;
+    assert_eq!(
+      parse_windows_bypass_interface(clash_split),
+      Some("WLAN".to_string())
+    );
+
+    let narrow_only = r#"[
+      {"Name":"Ethernet","Desc":"Realtek PCIe GbE","Virtual":false,"Gw":"192.168.1.1","Prefix":"0.0.0.0/0"},
+      {"Name":"Tailscale","Desc":"Tailscale Tunnel","Virtual":true,"Gw":"0.0.0.0","Prefix":"100.64.0.0/10"}
+    ]"#;
+    assert_eq!(parse_windows_bypass_interface(narrow_only), None);
   }
 
   #[test]
