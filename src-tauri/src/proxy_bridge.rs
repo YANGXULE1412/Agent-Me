@@ -218,12 +218,39 @@ impl PoolRouteState {
     }
   }
 
+  fn enter_cooldown(&mut self, idx: usize) {
+    self.cooldown_until[idx] = Some(Instant::now() + POOL_COOLDOWN);
+    if self
+      .last_active_url
+      .as_ref()
+      .is_some_and(|u| u.as_str() == self.proxies[idx].as_str())
+    {
+      self.last_active_url = None;
+    }
+    if !self.manual_pinned && self.pinned_index == idx {
+      let len = self.proxies.len();
+      if let Some(next_idx) = (1..len)
+        .map(|offset| (idx + offset) % len)
+        .find(|&cand| self.cooldown_until[cand].is_none())
+      {
+        self.pinned_index = next_idx;
+      }
+    }
+  }
+
   fn mark_failure(&mut self, idx: usize) {
     if idx < self.proxies.len() {
       self.fail_counts[idx] = self.fail_counts[idx].saturating_add(1);
       if self.fail_counts[idx] >= POOL_FAIL_THRESHOLD {
-        self.cooldown_until[idx] = Some(Instant::now() + POOL_COOLDOWN);
+        self.enter_cooldown(idx);
       }
+    }
+  }
+
+  fn mark_immediate_cooldown(&mut self, idx: usize) {
+    if idx < self.proxies.len() {
+      self.fail_counts[idx] = self.fail_counts[idx].max(POOL_FAIL_THRESHOLD);
+      self.enter_cooldown(idx);
     }
   }
 }
@@ -1031,7 +1058,7 @@ async fn finish_tunnel(
   send_200: bool,
   extra_downstream: Vec<u8>,
   extra_upstream: &[u8],
-) -> Result<(), String> {
+) -> Result<(u64, u64), String> {
   if send_200 {
     client
       .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
@@ -1044,8 +1071,13 @@ async fn finish_tunnel(
   if !extra_downstream.is_empty() {
     client.write_all(&extra_downstream).await.map_err(|e| e.to_string())?;
   }
-  let _ = tokio::io::copy_bidirectional(&mut client, &mut remote).await;
-  Ok(())
+  let (c2r, r2c) = tokio::io::copy_bidirectional(&mut client, &mut remote)
+    .await
+    .unwrap_or((0, 0));
+  Ok((
+    c2r.saturating_add(extra_upstream.len() as u64),
+    r2c.saturating_add(extra_downstream.len() as u64),
+  ))
 }
 
 async fn handle_client(mut client: TcpStream, upstream: url::Url) -> Result<(), String> {
@@ -1061,7 +1093,9 @@ async fn handle_client(mut client: TcpStream, upstream: url::Url) -> Result<(), 
 
   match connect_upstream_for_request(&upstream, head_str, method, target, version).await {
     Ok((remote, send_200, extra_downstream)) => {
-      finish_tunnel(client, remote, send_200, extra_downstream, extra_bytes).await
+      finish_tunnel(client, remote, send_200, extra_downstream, extra_bytes)
+        .await
+        .map(|_| ())
     }
     Err(err) => {
       if method.eq_ignore_ascii_case("CONNECT") {
@@ -1096,7 +1130,9 @@ async fn handle_chained_client(
 
   match connect_upstream_for_request(&upstream, head_str, method, target, version).await {
     Ok((remote, send_200, extra_downstream)) => {
-      finish_tunnel(client, remote, send_200, extra_downstream, extra_bytes).await
+      finish_tunnel(client, remote, send_200, extra_downstream, extra_bytes)
+        .await
+        .map(|_| ())
     }
     Err(err) => {
       if method.eq_ignore_ascii_case("CONNECT") {
@@ -1135,6 +1171,10 @@ async fn handle_pool_client(mut client: TcpStream, state: Arc<RwLock<PoolRouteSt
   } else {
     CONNECT_TIMEOUT
   };
+  let can_failover = candidates.len() > 1;
+  let mut client_200_sent = false;
+  let mut buffered_client_chunk: Option<Vec<u8>> = None;
+
   for idx in candidates {
     let Some(upstream) = proxies_snapshot.get(idx) else {
       continue;
@@ -1149,12 +1189,100 @@ async fn handle_pool_client(mut client: TcpStream, state: Arc<RwLock<PoolRouteSt
     )
     .await
     {
-      Ok((remote, send_200, extra_downstream)) => {
+      Ok((mut remote, send_200, extra_downstream)) => {
         {
           let mut guard = state.write().await;
           guard.mark_success(idx);
         }
-        return finish_tunnel(client, remote, send_200, extra_downstream, extra_bytes).await;
+        if send_200 {
+          if !client_200_sent {
+            client
+              .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+              .await
+              .map_err(|e| format!("响应本地 CONNECT 失败: {e}"))?;
+            client_200_sent = true;
+          }
+          if !extra_downstream.is_empty() {
+            let init_up = buffered_client_chunk.as_deref().unwrap_or(extra_bytes);
+            if !init_up.is_empty() {
+              remote.write_all(init_up).await.map_err(|e| e.to_string())?;
+            }
+            client.write_all(&extra_downstream).await.map_err(|e| e.to_string())?;
+            let _ = tokio::io::copy_bidirectional(&mut client, &mut remote).await;
+            return Ok(());
+          }
+          if can_failover {
+            if buffered_client_chunk.is_none() {
+              if !extra_bytes.is_empty() {
+                buffered_client_chunk = Some(extra_bytes.to_vec());
+              } else {
+                let mut init_buf = [0u8; 8192];
+                match tokio::time::timeout(Duration::from_millis(200), client.read(&mut init_buf)).await {
+                  Ok(Ok(n)) if n > 0 => {
+                    buffered_client_chunk = Some(init_buf[..n].to_vec());
+                  }
+                  Ok(Ok(_)) => return Ok(()),
+                  Ok(Err(e)) => return Err(format!("读取客户端首包失败: {e}")),
+                  Err(_) => {}
+                }
+              }
+            }
+            if let Some(ref first_chunk) = buffered_client_chunk {
+              let mut first_resp = [0u8; 8192];
+              let probe_ok = tokio::time::timeout(connect_timeout, async {
+                remote.write_all(first_chunk).await.map_err(|e| e.to_string())?;
+                remote.read(&mut first_resp).await.map_err(|e| e.to_string())
+              })
+              .await;
+              match probe_ok {
+                Ok(Ok(n)) if n > 0 => {
+                  {
+                    let mut guard = state.write().await;
+                    guard.mark_success(idx);
+                  }
+                  client
+                    .write_all(&first_resp[..n])
+                    .await
+                    .map_err(|e| e.to_string())?;
+                  let _ = tokio::io::copy_bidirectional(&mut client, &mut remote).await;
+                  return Ok(());
+                }
+                _ => {
+                  let mut guard = state.write().await;
+                  guard.mark_immediate_cooldown(idx);
+                  continue;
+                }
+              }
+            } else {
+              let res = finish_tunnel(client, remote, false, Vec::new(), &[]).await;
+              if let Ok((c2r, r2c)) = res {
+                if c2r > 0 && r2c == 0 {
+                  let mut guard = state.write().await;
+                  guard.mark_failure(idx);
+                }
+              }
+              return res.map(|_| ());
+            }
+          } else {
+            let res = finish_tunnel(client, remote, false, extra_downstream, extra_bytes).await;
+            if let Ok((c2r, r2c)) = res {
+              if c2r > 0 && r2c == 0 {
+                let mut guard = state.write().await;
+                guard.mark_failure(idx);
+              }
+            }
+            return res.map(|_| ());
+          }
+        } else {
+          let res = finish_tunnel(client, remote, false, extra_downstream, extra_bytes).await;
+          if let Ok((c2r, r2c)) = res {
+            if c2r > 0 && r2c == 0 {
+              let mut guard = state.write().await;
+              guard.mark_failure(idx);
+            }
+          }
+          return res.map(|_| ());
+        }
       }
       Err(_) => {
         let mut guard = state.write().await;
@@ -1163,9 +1291,11 @@ async fn handle_pool_client(mut client: TcpStream, state: Arc<RwLock<PoolRouteSt
     }
   }
 
-  let _ = client
-    .write_all(b"HTTP/1.1 502 Bad Gateway\r\nX-Proxy-Pool-Error: failover-exhausted\r\n\r\n")
-    .await;
+  if !client_200_sent {
+    let _ = client
+      .write_all(b"HTTP/1.1 502 Bad Gateway\r\nX-Proxy-Pool-Error: failover-exhausted\r\n\r\n")
+      .await;
+  }
   Err("代理池节点连接全部失败，已阻止直连".to_string())
 }
 
@@ -1477,5 +1607,66 @@ mod tests {
     assert!(st.manual_pinned);
     assert!(st.candidate_indices().is_empty());
     assert!(st.last_active_url.is_none());
+  }
+
+  #[tokio::test]
+  async fn pool_router_fails_over_when_upstream_accepts_connect_then_eofs_before_first_byte() {
+    let eof_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let eof_addr = eof_listener.local_addr().unwrap();
+    let eof_task = tokio::spawn(async move {
+      if let Ok((mut sock, _)) = eof_listener.accept().await {
+        let _ = read_http_head(&mut sock).await;
+        let _ = sock
+          .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+          .await;
+        let mut req_buf = [0u8; 64];
+        let _ = sock.read(&mut req_buf).await;
+        drop(sock);
+      }
+    });
+
+    let live_addr = spawn_mock_socks5(None).await;
+    let eof_url = url::Url::parse(&format!("http://{eof_addr}")).unwrap();
+    let live_url = url::Url::parse(&format!("socks5://{live_addr}")).unwrap();
+
+    let local_pool = resolve_pool_http_proxy(
+      "acc-eof-failover",
+      "pool-eof",
+      vec![eof_url.clone(), live_url.clone()],
+      None,
+      false,
+    )
+    .unwrap();
+    let st_arc = {
+      let map = POOL_ACCOUNT_MAP.get().unwrap().lock().unwrap();
+      let (_, st_arc, _) = map.get("acc-eof-failover").unwrap();
+      Arc::clone(st_arc)
+    };
+    {
+      let mut w = st_arc.write().await;
+      w.pinned_index = 0;
+    }
+
+    let mut stream = TcpStream::connect(format!("127.0.0.1:{}", local_pool.port().unwrap()))
+      .await
+      .unwrap();
+    stream
+      .write_all(b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
+      .await
+      .unwrap();
+    let (resp, end) = read_http_head(&mut stream).await.unwrap();
+    assert!(std::str::from_utf8(&resp[..end]).unwrap().contains("200"));
+
+    stream.write_all(b"PING").await.unwrap();
+    let mut pong = [0u8; 4];
+    stream.read_exact(&mut pong).await.unwrap();
+    assert_eq!(&pong, b"PONG");
+    assert_eq!(get_account_active_pool_proxy("acc-eof-failover"), Some(live_url));
+    {
+      let mut w = st_arc.write().await;
+      assert!(w.cooldown_until[0].is_some());
+      assert_eq!(w.candidate_indices(), vec![1]);
+    }
+    eof_task.abort();
   }
 }

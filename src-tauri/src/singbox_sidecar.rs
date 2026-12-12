@@ -2020,7 +2020,7 @@ pub fn parse_macos_bypass_interface(netstat_output: &str) -> Option<String> {
 
 #[cfg(any(all(desktop, target_os = "windows"), test))]
 pub fn parse_windows_bypass_interface(json_output: &str) -> Option<String> {
-  let trimmed = json_output.trim();
+  let trimmed = json_output.trim().trim_start_matches('\u{feff}');
   if trimmed.is_empty() {
     return None;
   }
@@ -2063,7 +2063,7 @@ pub fn parse_windows_bypass_interface(json_output: &str) -> Option<String> {
     }
     let name = item.get("Name").and_then(|v| v.as_str()).map(str::trim).unwrap_or("");
     let gw = item.get("Gw").and_then(|v| v.as_str()).map(str::trim).unwrap_or("");
-    if name.is_empty() {
+    if name.is_empty() || name.contains('\u{FFFD}') {
       continue;
     }
     if let Ok(ip) = gw.parse::<std::net::Ipv4Addr>() {
@@ -2907,6 +2907,9 @@ mod desktop_runtime {
   static LAST_BYPASS_WARNING: OnceLock<Mutex<Option<String>>> = OnceLock::new();
   const BYPASS_IFACE_CACHE_TTL: Duration = Duration::from_secs(15);
   const BYPASS_IFACE_FAIL_TTL: Duration = Duration::from_secs(5);
+  #[cfg(target_os = "windows")]
+  const BYPASS_CMD_TIMEOUT: Duration = Duration::from_secs(7);
+  #[cfg(not(target_os = "windows"))]
   const BYPASS_CMD_TIMEOUT: Duration = Duration::from_millis(3500);
 
   pub(crate) fn run_command_with_timeout(
@@ -3247,6 +3250,8 @@ mod desktop_runtime {
       use std::os::windows::process::CommandExt;
       const CREATE_NO_WINDOW: u32 = 0x0800_0000;
       let script = r#"
+        [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+        $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
         $routes = Get-NetRoute -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object { $_.DestinationPrefix -eq '0.0.0.0/0' -or $_.DestinationPrefix -match '/[123]$' } | Sort-Object @{Expression={ $_.RouteMetric + $_.InterfaceMetric }}, RouteMetric, InterfaceMetric
         $adapters = @{}
         Get-NetAdapter -ErrorAction SilentlyContinue | ForEach-Object { $adapters[$_.ifIndex] = $_ }
@@ -4165,13 +4170,24 @@ mod desktop_runtime {
       for (node, port) in sb_active.iter().zip(inbound_ports.iter().copied()) {
         let node_id = node.id.clone();
         let label = format!("[{}] {}", node.protocol.to_ascii_uppercase(), node.name);
+        let name_low = node.name.to_ascii_lowercase();
+        let stale_xhttp_hint = !is_xray_node(node)
+          && node.outbound.get("transport").is_none()
+          && (name_low.contains("xhttp") || name_low.contains("splithttp"));
         let permit_sem = std::sync::Arc::clone(&sem);
         let suffix = bypass_tag.clone();
         tasks.push(tokio::spawn(async move {
           let _permit = permit_sem.acquire_owned().await;
           let res = measure_tunnel_rtt(port, Duration::from_secs(6))
             .await
-            .map(|delay| (delay, format!("节点连通 · 延迟 {delay}ms{suffix}")));
+            .map(|delay| (delay, format!("节点连通 · 延迟 {delay}ms{suffix}")))
+            .map_err(|err| {
+              if stale_xhttp_hint {
+                format!("{err}（疑似旧版导入缺少 XHTTP 参数，请刷新订阅或重新导入 Clash 配置）")
+              } else {
+                err
+              }
+            });
           (node_id, label, res)
         }));
       }
@@ -4221,6 +4237,30 @@ mod desktop_runtime {
         return Err(err);
       }
 
+      let stderr_buf = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+      let stderr_reader = child.stderr.take().map(|mut pipe| {
+        let dst = std::sync::Arc::clone(&stderr_buf);
+        std::thread::spawn(move || {
+          use std::io::Read;
+          let mut total = Vec::new();
+          let mut chunk = [0u8; 1024];
+          while let Ok(n) = pipe.read(&mut chunk) {
+            if n == 0 {
+              break;
+            }
+            if total.len() < 4096 {
+              let remain = 4096 - total.len();
+              total.extend_from_slice(&chunk[..n.min(remain)]);
+            }
+          }
+          if !total.is_empty() {
+            if let Ok(mut g) = dst.lock() {
+              *g = String::from_utf8_lossy(&total).into_owned();
+            }
+          }
+        })
+      });
+
       let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(12));
       let mut tasks = Vec::with_capacity(xray_active.len());
       for (node, port) in xray_active.iter().zip(inbound_ports.iter().copied()) {
@@ -4245,22 +4285,69 @@ mod desktop_runtime {
       }
       let _ = child.kill();
       let _ = child.wait();
+      if let Some(h) = stderr_reader {
+        let _ = h.join();
+      }
       let _ = std::fs::remove_file(&cfg_path);
+      let stderr_hint = stderr_buf.lock().ok().and_then(|raw| {
+        let line = raw
+          .lines()
+          .map(str::trim)
+          .find(|l| {
+            !l.is_empty()
+              && (l.contains("error")
+                || l.contains("Error")
+                || l.contains("failed")
+                || l.contains("BindError"))
+          })
+          .or_else(|| raw.lines().map(str::trim).find(|l| !l.is_empty()))?;
+        let compact: String = line.chars().take(120).collect();
+        if compact.is_empty() { None } else { Some(compact) }
+      });
+      if let Some(hint) = stderr_hint {
+        for (_, _, res) in &mut xray_out {
+          if let Err(msg) = res {
+            *msg = format!("{msg}（Xray: {hint}）");
+          }
+        }
+      }
       Ok(xray_out)
     };
 
     let (sb_res, xray_res) = tokio::join!(run_sb_fut, run_xray_fut);
     let mut results = Vec::with_capacity(active.len() + unsupported_results.len());
     let mut first_err: Option<String> = None;
-    match sb_res {
-      Ok(list) => results.extend(list),
-      Err(err) => first_err = Some(err),
+    let sb_err = sb_res.as_ref().err().cloned();
+    let xray_err = xray_res.as_ref().err().cloned();
+    if let Ok(list) = sb_res {
+      results.extend(list);
     }
-    match xray_res {
-      Ok(list) => results.extend(list),
-      Err(err) => {
-        if first_err.is_none() {
-          first_err = Some(err);
+    if let Ok(list) = xray_res {
+      results.extend(list);
+    }
+    if let Some(err) = sb_err {
+      first_err = Some(err.clone());
+      if !results.is_empty() && !sb_active.is_empty() {
+        for node in &sb_active {
+          results.push((
+            node.id.clone(),
+            format!("[{}] {}", node.protocol.to_ascii_uppercase(), node.name),
+            Err(err.clone()),
+          ));
+        }
+      }
+    }
+    if let Some(err) = xray_err {
+      if first_err.is_none() {
+        first_err = Some(err.clone());
+      }
+      if !results.is_empty() && !xray_active.is_empty() {
+        for node in &xray_active {
+          results.push((
+            node.id.clone(),
+            format!("[{}] {}", node.protocol.to_ascii_uppercase(), node.name),
+            Err(err.clone()),
+          ));
         }
       }
     }
@@ -4779,6 +4866,18 @@ default            192.168.1.1        UGScg                 en0
       {"Name":"Tailscale","Desc":"Tailscale Tunnel","Virtual":true,"Gw":"0.0.0.0","Prefix":"100.64.0.0/10"}
     ]"#;
     assert_eq!(parse_windows_bypass_interface(narrow_only), None);
+  }
+
+  #[test]
+  fn parse_windows_bypass_interface_handles_utf8_bom_chinese_name_and_rejects_mojibake() {
+    let bom_chinese = "\u{feff}[{\"Name\":\"以太网\",\"Desc\":\"Realtek PCIe GbE\",\"Virtual\":false,\"Gw\":\"192.168.1.1\",\"Prefix\":\"0.0.0.0/0\"},{\"Name\":\"Mihomo\",\"Desc\":\"Wintun Userspace Tunnel\",\"Virtual\":false,\"Gw\":\"198.18.0.1\",\"Prefix\":\"0.0.0.0/1\"}]";
+    assert_eq!(
+      parse_windows_bypass_interface(bom_chinese),
+      Some("以太网".to_string())
+    );
+
+    let mojibake = "[{\"Name\":\"\u{FFFD}\u{FFFD}\u{FFFD}\",\"Desc\":\"Realtek PCIe GbE\",\"Virtual\":false,\"Gw\":\"192.168.1.1\",\"Prefix\":\"0.0.0.0/0\"},{\"Name\":\"Mihomo\",\"Desc\":\"Wintun Userspace Tunnel\",\"Virtual\":false,\"Gw\":\"198.18.0.1\",\"Prefix\":\"0.0.0.0/1\"}]";
+    assert_eq!(parse_windows_bypass_interface(mojibake), None);
   }
 
   #[test]

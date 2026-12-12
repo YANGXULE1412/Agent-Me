@@ -484,6 +484,21 @@ impl SessionManager {
           }
 
           if let Some(existing) = locked.store.proxy_pools.iter_mut().find(|p| p.id == pool.id) {
+            let upgrade_stale_node = |dst: &mut crate::storage::SubscriptionNode,
+                                      src: &crate::storage::SubscriptionNode|
+             -> bool {
+              if dst.outbound.get("transport").is_none() && src.outbound.get("transport").is_some() {
+                dst.outbound = src.outbound.clone();
+                dst.unsupported = src.unsupported.clone();
+                dst.protocol = src.protocol.clone();
+                dst.server = src.server.clone();
+                dst.port = src.port;
+                dst.name = src.name.clone();
+                true
+              } else {
+                false
+              }
+            };
             if pool.updated_at_ms > existing.updated_at_ms {
               *existing = pool;
               merged_proxy_pools += 1;
@@ -496,9 +511,25 @@ impl SessionManager {
                 }
               }
               for node in pool.subscription_nodes {
-                if !existing.subscription_nodes.iter().any(|n| n.id == node.id) {
+                if let Some(dst) = existing.subscription_nodes.iter_mut().find(|n| n.id == node.id) {
+                  if upgrade_stale_node(dst, &node) {
+                    changed = true;
+                  }
+                } else {
                   existing.subscription_nodes.push(node);
                   changed = true;
+                }
+              }
+              if changed {
+                merged_proxy_pools += 1;
+              }
+            } else {
+              let mut changed = false;
+              for node in &pool.subscription_nodes {
+                if let Some(dst) = existing.subscription_nodes.iter_mut().find(|n| n.id == node.id) {
+                  if upgrade_stale_node(dst, node) {
+                    changed = true;
+                  }
                 }
               }
               if changed {
