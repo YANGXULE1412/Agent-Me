@@ -426,7 +426,14 @@ export function renderSyncModalHtml(
           ${tabBody}
           ${
             summary
-              ? `<div class="sync-summary-box">${tHtml("同步成功：新增 {0} 个账号，更新 {1} 个账号，写入 {2} 个登录态{3}{4}{5}", summary.addedAccounts, summary.updatedAccounts, summary.importedCookieAccounts, summary.mergedGroups > 0 ? t("，合并 {0} 个群聊", summary.mergedGroups) : "", (summary.mergedProxyPools ?? 0) > 0 ? t("，合并 {0} 个代理池", summary.mergedProxyPools ?? 0) : "", summary.skippedCookieAccounts > 0 ? t("（{0} 个 Cookie 写入跳过）", summary.skippedCookieAccounts) : "")}</div>`
+              ? `<div class="sync-summary-box">
+                  <div>${tHtml("同步成功：新增 {0} 个账号，更新 {1} 个账号，写入 {2} 个登录态{3}{4}{5}", summary.addedAccounts, summary.updatedAccounts, summary.importedCookieAccounts, summary.mergedGroups > 0 ? t("，合并 {0} 个群聊", summary.mergedGroups) : "", (summary.mergedProxyPools ?? 0) > 0 ? t("，合并 {0} 个代理池", summary.mergedProxyPools ?? 0) : "", summary.skippedCookieAccounts > 0 ? t("（{0} 个 Cookie 写入跳过）", summary.skippedCookieAccounts) : "")}</div>
+                  ${
+                    (summary.keepReadyConflicts?.length ?? 0) > 0
+                      ? `<div class="modal-hint" style="margin-top:6px;color:#b45309">${tHtml("部分账号的「保持就绪」因本机规则未启用：")}${escapeHtml((summary.keepReadyConflicts ?? []).join("；"))}</div>`
+                      : ""
+                  }
+                </div>`
               : ""
           }
           ${modal.copyHint ? `<div class="modal-hint">${escapeHtml(tBackend(modal.copyHint))}</div>` : ""}

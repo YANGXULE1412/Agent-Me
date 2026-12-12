@@ -20,7 +20,7 @@ pub const DEFAULT_BUILTIN_BROWSER_URL: &str = "https://www.bing.com";
 pub const BUILTIN_BROWSER_CMD_HOST: &str = "__maam_browser_cmd.local";
 pub const BUILTIN_BROWSER_EVT_HOST: &str = "__maam_bb_evt.local";
 #[cfg_attr(not(desktop), allow(dead_code))]
-pub const MAX_BUILTIN_BROWSER_TABS: usize = 8;
+pub const MAX_BUILTIN_BROWSER_TABS: usize = 16;
 
 #[allow(dead_code)]
 pub fn strip_browser_control_prefix(raw: &str) -> (&str, bool) {
@@ -310,12 +310,57 @@ pub struct BuiltinBrowserChatTurn {
   pub content: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct MuseBrowserPluginStatus {
+  pub enabled: bool,
+  pub running: bool,
+  pub connected: bool,
+  pub read_only: bool,
+  pub allow_all_muse_background: bool,
+  pub relay_mode: String,
+  pub enrolled_muse_count: usize,
+  #[serde(default)]
+  pub active_muse_tabs: usize,
+  #[serde(default)]
+  pub native_connected_uuids: Vec<String>,
+  pub last_activity: Option<String>,
+  pub last_error: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "action", rename_all = "lowercase", rename_all_fields = "camelCase", deny_unknown_fields)]
+pub enum MuseShareRequest {
+  Start {
+    account_uuid: String,
+    tab_id: String,
+    relay_url: String,
+    device_key: String,
+    #[serde(default)]
+    background: bool,
+    #[serde(default)]
+    read_only: bool,
+    #[serde(default)]
+    allow_all_muse: bool,
+  },
+  Stop,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BuiltinBrowserTabInfo {
   pub id: String,
   pub title: String,
   pub url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct BuiltinBrowserRecoverableTab {
+  pub id: String,
+  pub title: String,
+  pub url: String,
+  pub error: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -327,6 +372,14 @@ pub struct BuiltinBrowserState {
   pub active_tab_id: String,
   pub tabs: Vec<BuiltinBrowserTabInfo>,
   pub proxy_mode: String,
+  #[serde(default)]
+  pub muse_sharing: bool,
+  #[serde(default)]
+  pub muse_plugin_status: Option<MuseBrowserPluginStatus>,
+  #[serde(default)]
+  pub proxy_blocked_error: Option<String>,
+  #[serde(default)]
+  pub recoverable_tabs: Vec<BuiltinBrowserRecoverableTab>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -686,31 +739,32 @@ pub async fn wait_for_webview_ready(wv: &tauri::Webview, min_ms: u64, max_ms: u6
 }
 
 #[cfg(desktop)]
-pub async fn eval_webview_json(
+pub fn eval_webview_json(
   wv: &tauri::Webview,
   script: &str,
   timeout_ms: u64,
-) -> Result<Value, String> {
+) -> impl std::future::Future<Output = Result<Value, String>> + Send + 'static {
   let (tx, rx) = tokio::sync::oneshot::channel::<String>();
   let tx_cell = Arc::new(StdMutex::new(Some(tx)));
   let tx_inner = Arc::clone(&tx_cell);
-  wv.eval_with_callback(script, move |raw| {
+  let submitted = wv.eval_with_callback(script, move |raw| {
     if let Some(sender) = tx_inner.lock().unwrap_or_else(|e| e.into_inner()).take() {
       let _ = sender.send(raw);
     }
   })
-  .map_err(|e| format!("与内置浏览器通信失败: {e}"))?;
-
-  let raw = tokio::time::timeout(Duration::from_millis(timeout_ms), rx)
-    .await
-    .map_err(|_| "读取内置浏览器页面超时".to_string())?
-    .map_err(|_| "读取内置浏览器页面通道中断".to_string())?;
-
-  serde_json::from_str::<String>(&raw)
-    .ok()
-    .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-    .or_else(|| serde_json::from_str::<Value>(&raw).ok())
-    .ok_or_else(|| "解析内置浏览器页面数据失败".to_string())
+  .map_err(|e| format!("与内置浏览器通信失败: {e}"));
+  async move {
+    submitted?;
+    let raw = tokio::time::timeout(Duration::from_millis(timeout_ms), rx)
+      .await
+      .map_err(|_| "读取内置浏览器页面超时".to_string())?
+      .map_err(|_| "读取内置浏览器页面通道中断".to_string())?;
+    serde_json::from_str::<String>(&raw)
+      .ok()
+      .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+      .or_else(|| serde_json::from_str::<Value>(&raw).ok())
+      .ok_or_else(|| "解析内置浏览器页面数据失败".to_string())
+  }
 }
 
 #[cfg(desktop)]
@@ -905,11 +959,11 @@ fn attach_builtin_browser_tab_sync(
     .get_window("main")
     .ok_or_else(|| "主窗口不存在，无法打开内置浏览器".to_string())?;
 
-  let start_url_str = initial_url
-    .map(str::trim)
-    .filter(|s| !s.is_empty())
-    .and_then(|u| normalize_browser_url(u).ok())
-    .unwrap_or_else(|| DEFAULT_BUILTIN_BROWSER_URL.to_string());
+  let start_url_str = match initial_url.map(str::trim).filter(|s| !s.is_empty()) {
+    Some(u) if u.eq_ignore_ascii_case("about:blank") => "about:blank".to_string(),
+    Some(u) => normalize_browser_url(u).unwrap_or_else(|_| DEFAULT_BUILTIN_BROWSER_URL.to_string()),
+    None => DEFAULT_BUILTIN_BROWSER_URL.to_string(),
+  };
   #[cfg_attr(target_os = "macos", allow(unused_variables))]
   let parsed_url: url::Url = start_url_str
     .parse()
@@ -920,6 +974,7 @@ fn attach_builtin_browser_tab_sync(
   let app_win = app.clone();
   let tab_id_nav = tab_id.to_string();
   let tab_id_load = tab_id.to_string();
+  let tab_id_win = tab_id.to_string();
 
   #[cfg(target_os = "macos")]
   let initial_nav_url: url::Url = "about:blank"
@@ -979,20 +1034,27 @@ fn attach_builtin_browser_tab_sync(
     if scheme != "http" && scheme != "https" && url.as_str() != "about:blank" {
       return false;
     }
+    if crate::muse_native_bridge::is_tab_url_blocked(&tab_id_nav, url.as_str()) {
+      return false;
+    }
     true
   })
   .on_new_window(move |url, _features| {
     if crate::providers::is_silent_background_iframe_url(&url) {
       return tauri::webview::NewWindowResponse::Deny;
     }
+    if crate::muse_native_bridge::is_tab_url_blocked(&tab_id_win, url.as_str()) {
+      return tauri::webview::NewWindowResponse::Deny;
+    }
     let scheme = url.scheme().to_ascii_lowercase();
     if scheme == "http" || scheme == "https" {
       let app_t = app_win.clone();
+      let src_tab = tab_id_win.clone();
       let target = url.to_string();
       tauri::async_runtime::spawn(async move {
         if let Some(mgr) = app_t.try_state::<Arc<crate::session_manager::SessionManager>>() {
           let _ = mgr
-            .builtin_browser_tabs_action(&app_t, "new".to_string(), None, Some(target))
+            .handle_builtin_browser_popup(&app_t, &src_tab, target)
             .await;
         }
       });
@@ -1102,20 +1164,27 @@ pub async fn create_builtin_browser_tab_webview(
 
   #[cfg(target_os = "macos")]
   {
-    let start_url_str = initial_url
-      .map(str::trim)
-      .filter(|s| !s.is_empty())
-      .and_then(|u| normalize_browser_url(u).ok())
-      .unwrap_or_else(|| DEFAULT_BUILTIN_BROWSER_URL.to_string());
-    let target_url: url::Url = start_url_str
-      .parse()
-      .map_err(|_| "内置浏览器初始地址无效".to_string())?;
+    let start_url_str = match initial_url.map(str::trim).filter(|s| !s.is_empty()) {
+      Some(u) if u.eq_ignore_ascii_case("about:blank") => "about:blank".to_string(),
+      Some(u) => normalize_browser_url(u).unwrap_or_else(|_| DEFAULT_BUILTIN_BROWSER_URL.to_string()),
+      None => DEFAULT_BUILTIN_BROWSER_URL.to_string(),
+    };
     if let Err(err) = crate::platform::configure_desktop_proxy(&wv, proxy_url.cloned()).await {
       let _ = wv.close();
       return Err(format!("内置浏览器配置代理失败，已阻止直连: {err}"));
     }
+    // about:blank 也必须显式跳转一次：tauri-runtime-wry 创建视图时会跳过 about:blank，
+    // 视图于是从未加载；而 wry 在首次导航提交前只把脚本排队、丢掉回调，
+    // 所有 eval_with_callback 都会立刻报「通道中断」，Muse 新建的空白标签因此读不了页。
+    let target_url: url::Url = start_url_str
+      .parse()
+      .map_err(|_| "内置浏览器初始地址无效".to_string())?;
     wv.navigate(target_url)
       .map_err(|e| format!("内置浏览器导航失败: {e}"))?;
+    if start_url_str == "about:blank" {
+      // 空白标签几毫秒内就会提交；等它提交后再交给调用方，避免 Muse 的首次读页抢在前面。
+      wait_for_first_document_commit(&wv, Duration::from_secs(2)).await;
+    }
   }
   #[cfg(not(target_os = "macos"))]
   let _ = proxy_url;
@@ -1123,9 +1192,24 @@ pub async fn create_builtin_browser_tab_webview(
   Ok(wv)
 }
 
+/// wry 在首次导航提交前会丢掉 eval 回调（立即报「通道中断」），能拿到回调结果就说明文档已提交。
+/// 超时不报错：之后的读页会给出明确的失败原因。
+#[cfg(target_os = "macos")]
+async fn wait_for_first_document_commit(wv: &tauri::Webview, max_wait: Duration) {
+  let deadline = std::time::Instant::now() + max_wait;
+  loop {
+    if eval_webview_json(wv, "JSON.stringify(true)", 300).await.is_ok() {
+      return;
+    }
+    if std::time::Instant::now() >= deadline {
+      return;
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+  }
+}
+
 #[cfg(desktop)]
-pub async fn capture_builtin_browser_snapshot(wv: &tauri::Webview) -> Result<PageSnapshot, String> {
-  let js = r#"(() => {
+const BUILTIN_BROWSER_SNAPSHOT_JS: &str = r#"(() => {
     try {
       const vh = window.innerHeight || 760;
       const interactive = Array.from(document.querySelectorAll(
@@ -1166,11 +1250,11 @@ pub async fn capture_builtin_browser_snapshot(wv: &tauri::Webview) -> Result<Pag
         const id = 'e' + (seq++);
         el.setAttribute('data-maam-id', id);
         const role = el.getAttribute('role') || '';
-        const text = (el.innerText || el.value || '').replace(/\s+/g, ' ').trim().slice(0, 90);
+        const isPassword = type === 'password';
+        const text = (isPassword ? '' : el.innerText || el.value || '').replace(/\s+/g, ' ').trim().slice(0, 90);
         const placeholder = (el.getAttribute('placeholder') || '').slice(0, 60);
         const ariaLabel = (el.getAttribute('aria-label') || '').slice(0, 60);
         const href = tag === 'a' ? (el.getAttribute('href') || '').slice(0, 220) : '';
-        const isPassword = type === 'password';
         const val = !isPassword && (tag === 'input' || tag === 'textarea' || tag === 'select')
           ? String(el.value || '').slice(0, 60)
           : '';
@@ -1246,8 +1330,8 @@ pub async fn capture_builtin_browser_snapshot(wv: &tauri::Webview) -> Result<Pag
         cleanBody = ((mainEl && mainEl.innerText && mainEl.innerText.trim().length > 120 ? mainEl.innerText : (document.body && document.body.innerText)) || '').replace(/\n{3,}/g, '\n\n').trim();
       }
       const bodyText = (searchDigest + headingsDigest + cleanBody).slice(0, 5600);
-      let mut enrichedText = bodyText;
-      if enrichedText.trim().length < 260 {
+      let enrichedText = bodyText;
+      if (enrichedText.trim().length < 260) {
         try {
           const extras = [];
           const seenEx = new Set();
@@ -1275,16 +1359,18 @@ pub async fn capture_builtin_browser_snapshot(wv: &tauri::Webview) -> Result<Pag
         viewportHeight: vh,
         elements
       });
-    } catch (e) {
-      return JSON.stringify({ url: String(location.href || ''), title: String(document.title || ''), selection: '', text: '', scrollY: 0, scrollHeight: 0, viewportHeight: 760, elements: [] });
+    } catch (_) {
+      return JSON.stringify(null);
     }
   })()"#;
 
-  let dom_val = eval_webview_json(wv, js, 2500).await?;
+#[cfg(desktop)]
+pub async fn capture_builtin_browser_snapshot(wv: &tauri::Webview) -> Result<PageSnapshot, String> {
+  let dom_val = eval_webview_json(wv, BUILTIN_BROWSER_SNAPSHOT_JS, 2500).await?;
   let elements: Vec<PageElementInfo> = dom_val
     .get("elements")
     .and_then(|v| serde_json::from_value(v.clone()).ok())
-    .unwrap_or_default();
+    .ok_or_else(|| "读取内置浏览器页面失败，请刷新页面后重试".to_string())?;
   let url = dom_val
     .get("url")
     .and_then(|v| v.as_str())
@@ -2031,6 +2117,16 @@ pub fn build_builtin_browser_prompt(
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[cfg(desktop)]
+  #[test]
+  fn builtin_browser_snapshot_is_valid_javascript() {
+    let output = std::process::Command::new("node")
+      .args(["-e", "new (require('node:vm').Script)(process.argv[1])", BUILTIN_BROWSER_SNAPSHOT_JS])
+      .output()
+      .expect("Node.js is required to check the WebView script");
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+  }
 
   #[test]
   fn builtin_browser_evt_parser_handles_nav_and_selection() {

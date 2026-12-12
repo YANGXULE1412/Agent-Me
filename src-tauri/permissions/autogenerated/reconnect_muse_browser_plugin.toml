@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-reconnect-muse-browser-plugin"
+description = "Enables the reconnect_muse_browser_plugin command without any pre-configured scope."
+commands.allow = ["reconnect_muse_browser_plugin"]
+
+[[permission]]
+identifier = "deny-reconnect-muse-browser-plugin"
+description = "Denies the reconnect_muse_browser_plugin command without any pre-configured scope."
+commands.deny = ["reconnect_muse_browser_plugin"]

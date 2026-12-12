@@ -9,7 +9,8 @@ const USERNAME_RE = /^[a-z0-9._@-]{3,64}$/;
 const CORS_HEADERS = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, HEAD, OPTIONS",
-  "Access-Control-Allow-Headers": "Content-Type, Authorization",
+  "Access-Control-Allow-Headers": "Content-Type, Authorization, MCP-Protocol-Version, Mcp-Session-Id",
+  "Access-Control-Expose-Headers": "Mcp-Session-Id",
 };
 
 const BASE_HEADERS = {
@@ -192,6 +193,7 @@ export class SyncHubDO {
     this.env = env || {};
     this.sql = ctx.storage.sql;
     this.schemaReady = false;
+    this.browserShares = new Map();
   }
 
   ensureSchema() {
@@ -260,6 +262,23 @@ export class SyncHubDO {
         chunk_index INTEGER NOT NULL,
         chunk_data BLOB NOT NULL,
         PRIMARY KEY(user_id, sha256, chunk_index)
+      );
+
+      CREATE TABLE IF NOT EXISTS browser_pairings (
+        user_id TEXT PRIMARY KEY,
+        device_key_hash TEXT UNIQUE NOT NULL,
+        muse_key_hash TEXT UNIQUE NOT NULL,
+        read_only INTEGER NOT NULL DEFAULT 1,
+        background INTEGER NOT NULL DEFAULT 1,
+        updated_at_ms INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS browser_pairing_members (
+        user_id TEXT NOT NULL,
+        member_account TEXT NOT NULL,
+        muse_key_hash TEXT NOT NULL UNIQUE,
+        updated_at_ms INTEGER NOT NULL,
+        PRIMARY KEY(user_id, member_account)
       );
     `);
     this.schemaReady = true;
@@ -913,7 +932,477 @@ export class SyncHubDO {
       }
     }
 
+    if (path === "/v1/browser/device/register" && method === "POST") {
+      const auth = await this.authenticate(request, url);
+      if (auth.err) return auth.err;
+      const parsed = await readJsonBody(request, 32 * 1024);
+      if (parsed.err) return parsed.err;
+      const devKey = typeof parsed.data.deviceKey === "string" ? parsed.data.deviceKey.trim() : "";
+      const museKey = typeof parsed.data.museKey === "string" ? parsed.data.museKey.trim() : "";
+      const keyOk = (k) => /^[a-zA-Z0-9_-]{32,160}$/.test(k);
+      const callerOk = (a) => typeof a === "string" && /^[a-zA-Z0-9_-]{1,80}$/.test(a.trim());
+      if (!keyOk(devKey) || !keyOk(museKey) || constantTimeEqualText(devKey, museKey)) {
+        return jsonError(400, "invalid_keys", "deviceKey 与 museKey 须为不同的 32~160 位 URL 安全密钥");
+      }
+      const memberRows = [];
+      if (Array.isArray(parsed.data.members)) {
+        const seenAcc = new Set();
+        const seenKeys = new Set();
+        for (const m of parsed.data.members) {
+          const acc = m && typeof m.account === "string" ? m.account.trim() : "";
+          const mk = m && typeof m.museKey === "string" ? m.museKey.trim() : "";
+          if (!callerOk(acc)) {
+            return jsonError(400, "invalid_member", "成员账号标识格式无效");
+          }
+          if (!keyOk(mk) || constantTimeEqualText(devKey, mk)) {
+            return jsonError(400, "invalid_keys", "成员 museKey 格式无效");
+          }
+          const mh = await sha256HexText(mk);
+          if (seenAcc.has(acc) || seenKeys.has(mh)) {
+            return jsonError(400, "duplicate_member", "配对成员账号和密钥不可重复");
+          }
+          seenAcc.add(acc);
+          seenKeys.add(mh);
+          memberRows.push({ account: acc, museHash: mh });
+        }
+      } else if (typeof parsed.data.account === "string" && parsed.data.account.trim()) {
+        const acc = parsed.data.account.trim();
+        if (!callerOk(acc)) {
+          return jsonError(400, "invalid_member", "成员账号标识格式无效");
+        }
+        memberRows.push({ account: acc, museHash: await sha256HexText(museKey) });
+      }
+      const readOnly = parsed.data.readOnly !== false;
+      const background = parsed.data.background !== false;
+      const devHash = await sha256HexText(devKey);
+      const museHash = await sha256HexText(museKey);
+      const allHashes = [devHash, museHash, ...memberRows.map((m) => m.museHash)];
+      for (const h of allHashes) {
+        const c1 = this.sql
+          .exec(
+            "SELECT user_id FROM browser_pairings WHERE (device_key_hash = ? OR muse_key_hash = ?) AND user_id != ? LIMIT 1",
+            h,
+            h,
+            auth.userId
+          )
+          .toArray();
+        const c2 = this.sql
+          .exec(
+            "SELECT user_id FROM browser_pairing_members WHERE muse_key_hash = ? AND user_id != ? LIMIT 1",
+            h,
+            auth.userId
+          )
+          .toArray();
+        if (c1.length > 0 || c2.length > 0) {
+          return jsonError(409, "pairing_conflict", "密钥已被其他配对占用，请重新生成密钥后再试");
+        }
+      }
+      const prevSlot = this.browserShares.get(auth.userId);
+      if (prevSlot) {
+        this.closeBrowserShareSlot(prevSlot);
+        this.browserShares.delete(auth.userId);
+      }
+      this.sql.exec("DELETE FROM browser_pairing_members WHERE user_id = ?", auth.userId);
+      this.sql.exec("DELETE FROM browser_pairings WHERE user_id = ?", auth.userId);
+      const nowMs = Date.now();
+      try {
+        this.sql.exec(
+          "INSERT INTO browser_pairings (user_id, device_key_hash, muse_key_hash, read_only, background, updated_at_ms) VALUES (?, ?, ?, ?, ?, ?)",
+          auth.userId,
+          devHash,
+          museHash,
+          readOnly ? 1 : 0,
+          background ? 1 : 0,
+          nowMs
+        );
+        for (const m of memberRows) {
+          this.sql.exec(
+            "INSERT INTO browser_pairing_members (user_id, member_account, muse_key_hash, updated_at_ms) VALUES (?, ?, ?, ?)",
+            auth.userId,
+            m.account,
+            m.museHash,
+            nowMs
+          );
+        }
+      } catch (_err) {
+        return jsonError(409, "pairing_conflict", "保存浏览器插件配对信息失败");
+      }
+      return jsonResp(200, { ok: true, readOnly, background });
+    }
+
+    if (
+      path.startsWith("/browser/device/") ||
+      path === "/browser/mcp" ||
+      path === "/mcp" ||
+      path.startsWith("/browser/mcp/") ||
+      path.startsWith("/mcp/")
+    ) {
+      return this.handleBrowserRelayRequest(request, path, method);
+    }
+
     return jsonError(404, "not_found", "未知接口路径");
+  }
+
+  pruneBrowserInFlight(slot, now = Date.now()) {
+    if (!slot || !slot.inFlight) return;
+    const tombstones = [];
+    for (const [id, entry] of slot.inFlight.entries()) {
+      if (entry.timedOutAtMs != null) {
+        if (now - entry.timedOutAtMs > 300_000) {
+          slot.inFlight.delete(id);
+        } else {
+          tombstones.push([id, entry.timedOutAtMs]);
+        }
+      }
+    }
+    if (tombstones.length > 128) {
+      tombstones.sort((a, b) => a[1] - b[1]);
+      const excess = tombstones.length - 128;
+      for (let i = 0; i < excess; i += 1) {
+        slot.inFlight.delete(tombstones[i][0]);
+      }
+    }
+  }
+
+  closeBrowserShareSlot(slot) {
+    if (!slot) return;
+    const msg = "AgentMe desktop disconnected or stopped sharing.";
+    if (slot.inFlight) {
+      for (const call of slot.inFlight.values()) {
+        if (typeof call.resolve === "function") {
+          call.resolve({ isError: true, text: msg });
+        }
+      }
+      slot.inFlight.clear();
+    }
+    while (slot.queue.length > 0) {
+      slot.queue.shift().resolve({ isError: true, text: msg });
+    }
+    if (slot.pollResolve) {
+      slot.pollResolve([]);
+      slot.pollResolve = null;
+    }
+  }
+
+  drainQueuedBrowserJobs(slot) {
+    this.pruneBrowserInFlight(slot, Date.now());
+    const batch = [];
+    while (slot.queue.length > 0) {
+      const call = slot.queue.shift();
+      slot.inFlight.set(call.job.id, {
+        job: call.job,
+        resolve: call.resolve,
+        timedOutAtMs: null,
+      });
+      batch.push(call.job);
+    }
+    return batch;
+  }
+
+  wakeBrowserShareSlot(slot) {
+    if (slot && slot.pollResolve && slot.queue.length > 0) {
+      const resolve = slot.pollResolve;
+      slot.pollResolve = null;
+      resolve(this.drainQueuedBrowserJobs(slot));
+    }
+  }
+
+  async handleBrowserRelayRequest(request, path, method) {
+    if (method !== "POST") {
+      return jsonResp(405, { error: "method_not_allowed" });
+    }
+    let pathCaller = null;
+    if (path.startsWith("/browser/mcp/") || path.startsWith("/mcp/")) {
+      const rest = (path.startsWith("/browser/mcp/")
+        ? path.slice("/browser/mcp/".length)
+        : path.slice("/mcp/".length)
+      ).replace(/\/+$/, "");
+      if (!/^[A-Za-z0-9_-]{1,80}$/.test(rest)) {
+        return jsonError(400, "invalid_caller", "调用方标识格式无效");
+      }
+      pathCaller = rest;
+    }
+    const isDevice = path.startsWith("/browser/device/");
+    const authHeader = request.headers.get("authorization") || "";
+    const m = /^Bearer\s+([\w-]{32,160})$/.exec(authHeader.trim());
+    if (!m) {
+      return new Response(JSON.stringify({ error: "unauthorized" }), {
+        status: 401,
+        headers: { ...BASE_HEADERS, "WWW-Authenticate": 'Bearer realm="AgentMe browser"' },
+      });
+    }
+    const hash = await sha256HexText(m[1]);
+    let pairing = null;
+    if (!isDevice) {
+      const mRows = this.sql
+        .exec(
+          "SELECT p.user_id, p.read_only, p.background, m.member_account FROM browser_pairing_members m JOIN browser_pairings p ON p.user_id = m.user_id WHERE m.muse_key_hash = ?",
+          hash
+        )
+        .toArray();
+      if (mRows.length > 0) {
+        pairing = {
+          userId: String(mRows[0].user_id),
+          readOnly: Number(mRows[0].read_only) !== 0,
+          background: Number(mRows[0].background) !== 0,
+          memberAccount: String(mRows[0].member_account),
+        };
+      }
+    }
+    if (!pairing) {
+      const col = isDevice ? "device_key_hash" : "muse_key_hash";
+      const rows = this.sql
+        .exec(`SELECT user_id, read_only, background FROM browser_pairings WHERE ${col} = ?`, hash)
+        .toArray();
+      if (rows.length > 0) {
+        pairing = {
+          userId: String(rows[0].user_id),
+          readOnly: Number(rows[0].read_only) !== 0,
+          background: Number(rows[0].background) !== 0,
+          memberAccount: null,
+        };
+      }
+    }
+    if (!pairing) {
+      return new Response(JSON.stringify({ error: "unauthorized" }), {
+        status: 401,
+        headers: { ...BASE_HEADERS, "WWW-Authenticate": 'Bearer realm="AgentMe browser"' },
+      });
+    }
+    const parsed = await readJsonBody(request, 96 * 1024);
+    if (parsed.err) return parsed.err;
+    const body = parsed.data;
+    const now = Date.now();
+    const existing = this.browserShares.get(pairing.userId);
+    if (existing && now - existing.lastSeenMs > 35_000) {
+      this.closeBrowserShareSlot(existing);
+      this.browserShares.delete(pairing.userId);
+    }
+
+    if (isDevice) {
+      const lease = typeof body.lease === "string" ? body.lease : "";
+      if (!/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(lease)) {
+        return jsonError(400, "invalid_lease", "缺少有效的 lease");
+      }
+      if (path === "/browser/device/start") {
+        const prev = this.browserShares.get(pairing.userId);
+        if (prev && prev.leaseId !== lease) {
+          this.closeBrowserShareSlot(prev);
+          this.browserShares.delete(pairing.userId);
+        }
+        const slot = this.browserShares.get(pairing.userId) ?? {
+          leaseId: lease,
+          hostAccount: typeof body.account === "string" ? body.account : pairing.userId,
+          background: typeof body.background === "boolean" ? body.background : pairing.background,
+          readOnly: typeof body.readOnly === "boolean" ? body.readOnly : pairing.readOnly,
+          lastSeenMs: now,
+          inFlight: new Map(),
+          queue: [],
+          pollResolve: null,
+        };
+        slot.lastSeenMs = now;
+        this.browserShares.set(pairing.userId, slot);
+        const regMembers = this.sql
+          .exec(
+            "SELECT member_account FROM browser_pairing_members WHERE user_id = ? ORDER BY updated_at_ms ASC, member_account ASC",
+            pairing.userId
+          )
+          .toArray()
+          .map((r) => String(r.member_account));
+        return jsonResp(200, {
+          ok: true,
+          members: regMembers.length > 0 ? regMembers : [slot.hostAccount],
+        });
+      }
+      const slot = this.browserShares.get(pairing.userId);
+      if (!slot || slot.leaseId !== lease) {
+        return jsonResp(410, { error: "share_ended" });
+      }
+      slot.lastSeenMs = now;
+      if (path === "/browser/device/stop") {
+        this.browserShares.delete(pairing.userId);
+        this.closeBrowserShareSlot(slot);
+        return jsonResp(200, { ok: true });
+      }
+      if (path === "/browser/device/poll") {
+        if (slot.pollResolve) return jsonResp(409, { error: "poll_conflict" });
+        if (slot.queue.length > 0) {
+          const jobs = this.drainQueuedBrowserJobs(slot);
+          return jsonResp(200, { jobs, job: jobs[0] ?? null });
+        }
+        const jobs = await new Promise((resolve) => {
+          const timer = setTimeout(() => {
+            if (slot.pollResolve === done) slot.pollResolve = null;
+            resolve([]);
+          }, 10_000);
+          const done = (val) => {
+            clearTimeout(timer);
+            resolve(Array.isArray(val) ? val : []);
+          };
+          slot.pollResolve = done;
+          this.wakeBrowserShareSlot(slot);
+        });
+        return jsonResp(200, { jobs, job: jobs[0] ?? null });
+      }
+      if (path === "/browser/device/result") {
+        this.pruneBrowserInFlight(slot, now);
+        if (typeof body.id !== "string" || !slot.inFlight.has(body.id)) {
+          return jsonResp(409, { error: "stale_result" });
+        }
+        if (typeof body.isError !== "boolean" || typeof body.text !== "string") {
+          return jsonError(400, "invalid_result", "结果格式无效");
+        }
+        const finished = slot.inFlight.get(body.id);
+        slot.inFlight.delete(body.id);
+        if (typeof finished.resolve === "function") {
+          finished.resolve({ isError: body.isError, text: body.text });
+          this.wakeBrowserShareSlot(slot);
+          return jsonResp(200, { ok: true });
+        }
+        this.wakeBrowserShareSlot(slot);
+        return jsonResp(200, { ok: true, late: true });
+      }
+      return jsonError(404, "not_found", "未知设备路径");
+    }
+
+    // MCP endpoint (/browser/mcp or /mcp)
+    const protocols = ["2025-11-25", "2025-06-18", "2025-03-26"];
+    const rpcMethod = typeof body.method === "string" ? body.method : "";
+    if (body.jsonrpc !== "2.0" || !rpcMethod) {
+      return jsonResp(400, { error: "invalid_jsonrpc" });
+    }
+    if (body.id === undefined && rpcMethod.startsWith("notifications/")) {
+      return new Response(null, { status: 202, headers: BASE_HEADERS });
+    }
+    if (typeof body.id !== "number" && typeof body.id !== "string") {
+      return jsonResp(400, { error: "missing_id" });
+    }
+    const rpcId = body.id;
+    const params = body.params && typeof body.params === "object" ? body.params : {};
+    const reply = (result, extraHeaders = null) =>
+      new Response(JSON.stringify({ jsonrpc: "2.0", id: rpcId, result }), {
+        status: 200,
+        headers: extraHeaders ? { ...BASE_HEADERS, ...extraHeaders } : BASE_HEADERS,
+      });
+    const rpcErr = (code, message) => jsonResp(200, { jsonrpc: "2.0", id: rpcId, error: { code, message } });
+
+    const liveSlot = this.browserShares.get(pairing.userId);
+    const effReadOnly = liveSlot ? liveSlot.readOnly : pairing.readOnly;
+    const effBg = liveSlot ? liveSlot.background : pairing.background;
+    const strRule = (maxLength, extra = {}) => ({ type: "string", minLength: 1, maxLength, ...extra });
+    const makeTool = (action, description, properties, required, ro) => ({
+      name: `agentme_browser_${action}`,
+      description,
+      inputSchema: { type: "object", properties, required, additionalProperties: false },
+      annotations: { readOnlyHint: ro, destructiveHint: false, idempotentHint: ro, openWorldHint: true },
+    });
+    const tools = effReadOnly
+      ? [
+          makeTool("read", "Read the active AgentMe browser tab text and links.", {}, [], true),
+          makeTool("navigate", "Open an HTTP/HTTPS URL in the shared tab.", { url: strRule(2048) }, ["url"], true),
+          makeTool("search", "Search the web in AgentMe built-in browser.", { query: strRule(500), engine: { type: "string", enum: ["bing", "google", "baidu", "duckduckgo"] } }, ["query"], true),
+          makeTool("scroll", "Scroll vertically one viewport.", { direction: { type: "string", enum: ["up", "down"] } }, ["direction"], true),
+          makeTool("back", "Go back in history.", {}, [], true),
+          makeTool("list_tabs", "List shared tabs.", {}, [], true),
+          makeTool("open_tab", "Open a new shared tab.", { url: strRule(2048) }, ["url"], true),
+          makeTool("switch_tab", "Switch to a shared tab.", { tab: strRule(24) }, ["tab"], true),
+        ]
+      : [
+          makeTool("read", "Read the currently shared AgentMe tab.", {}, [], true),
+          makeTool("navigate", "Open a URL.", { observation: strRule(36), url: strRule(2048) }, ["observation", "url"], false),
+          makeTool("back", "Go back.", { observation: strRule(36) }, ["observation"], false),
+          makeTool("click", "Click an element.", { observation: strRule(36), element: strRule(5) }, ["observation", "element"], false),
+          makeTool("type", "Type text.", { observation: strRule(36), element: strRule(5), text: strRule(2000) }, ["observation", "element", "text"], false),
+          makeTool("select", "Select an option.", { observation: strRule(36), element: strRule(5), option: strRule(160) }, ["observation", "element", "option"], false),
+          makeTool("search", "Submit search.", { observation: strRule(36), element: strRule(5) }, ["observation", "element"], false),
+          makeTool("scroll", "Scroll viewport.", { observation: strRule(36), direction: { type: "string", enum: ["up", "down"] } }, ["observation", "direction"], false),
+          makeTool("list_tabs", "List shared tabs.", {}, [], true),
+          makeTool("open_tab", "Open a new tab.", { url: strRule(2048) }, ["url"], false),
+          makeTool("switch_tab", "Switch tab.", { tab: strRule(24) }, ["tab"], false),
+        ];
+
+    if (rpcMethod === "initialize") {
+      if (pairing.memberAccount && pathCaller && pathCaller !== pairing.memberAccount) {
+        return jsonError(403, "caller_mismatch", "路径调用方与当前配对成员身份不匹配");
+      }
+      // Mcp-Session-Id is routing-only and never encodes caller identity.
+      const sid = `sess_${crypto.randomUUID().replace(/-/g, "")}`;
+      return reply(
+        {
+          protocolVersion: protocols.includes(params.protocolVersion) ? params.protocolVersion : protocols[0],
+          capabilities: { tools: {} },
+          serverInfo: { name: "agentme-sync-browser", version: "1.0.0" },
+          instructions: "Use these tools to read and search the user's AgentMe built-in browser. Each connected Muse account receives its own dedicated browser tab and runs concurrently in parallel.",
+        },
+        { "Mcp-Session-Id": sid }
+      );
+    }
+    if (rpcMethod === "ping") return reply({});
+    if (rpcMethod === "tools/list") return reply({ tools });
+    if (rpcMethod === "tools/call") {
+      if (pairing.memberAccount && pathCaller && pathCaller !== pairing.memberAccount) {
+        return jsonError(403, "caller_mismatch", "路径调用方与当前配对成员身份不匹配");
+      }
+      const tool = tools.find((t) => t.name === params.name);
+      const args = params.arguments ?? {};
+      const argsValid =
+        tool &&
+        args &&
+        typeof args === "object" &&
+        !Array.isArray(args) &&
+        tool.inputSchema.required.every((k) => Object.prototype.hasOwnProperty.call(args, k)) &&
+        Object.keys(args).every((k) => Object.prototype.hasOwnProperty.call(tool.inputSchema.properties, k)) &&
+        Object.entries(args).every(([k, v]) => {
+          const r = tool.inputSchema.properties[k];
+          return typeof v === "string" && (!r.minLength || v.length >= r.minLength) && (!r.maxLength || v.length <= r.maxLength) && (!r.enum || r.enum.includes(v));
+        });
+      if (!argsValid) return rpcErr(-32602, "Unknown tool or invalid arguments.");
+      if (!liveSlot) {
+        return reply({
+          content: [{ type: "text", text: "AgentMe desktop is not connected or browser sharing is turned off." }],
+          isError: true,
+        });
+      }
+      const action = tool.name.slice("agentme_browser_".length);
+      const callerId = pairing.memberAccount
+        ? pairing.memberAccount
+        : pathCaller || (effBg ? "builtin_muse" : liveSlot.hostAccount);
+      const job = {
+        id: crypto.randomUUID(),
+        action,
+        args,
+        account: callerId,
+      };
+      const envTimeout = Number(this.env?.MCP_CALL_TIMEOUT_MS);
+      const callTimeoutMs = Number.isFinite(envTimeout) && envTimeout >= 20 ? envTimeout : 20_000;
+      const outcome = await new Promise((resolve) => {
+        const timer = setTimeout(() => {
+          const idx = liveSlot.queue.indexOf(call);
+          if (idx >= 0) {
+            liveSlot.queue.splice(idx, 1);
+          } else {
+            const inflightEntry = liveSlot.inFlight.get(job.id);
+            if (inflightEntry) {
+              inflightEntry.resolve = null;
+              inflightEntry.timedOutAtMs = Date.now();
+            }
+          }
+          this.pruneBrowserInFlight(liveSlot, Date.now());
+          resolve({ isError: true, text: "Call timed out. Read the tab before retrying." });
+        }, callTimeoutMs);
+        const call = {
+          job,
+          resolve: (res) => {
+            clearTimeout(timer);
+            resolve(res);
+          },
+        };
+        liveSlot.queue.push(call);
+        this.wakeBrowserShareSlot(liveSlot);
+      });
+      return reply({ content: [{ type: "text", text: outcome.text }], isError: outcome.isError });
+    }
+    return rpcErr(-32601, "Method not found");
   }
 }
 

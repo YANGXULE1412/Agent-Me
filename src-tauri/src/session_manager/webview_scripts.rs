@@ -1898,14 +1898,24 @@ __MAAM_AUTO_APPROVE_WATCHER__
 pub(super) const DOM_PAINT_READY_JS: &str = r#"(() => {
   try {
     if (location.href === 'about:blank') return false;
-    if (document.readyState !== 'complete') return false;
+    if (document.readyState === 'loading') return false;
     const body = document.body;
     if (!body) return false;
-    const sheets = document.querySelectorAll('link[rel~="stylesheet"]');
-    for (const l of sheets) {
-      if (l.disabled) continue;
-      if ((l.media || '').toLowerCase() === 'print') continue;
-      if (l.sheet === null) return false;
+    if (document.readyState !== 'complete') {
+      const sheets = document.querySelectorAll('link[rel~="stylesheet"]');
+      let missingSheet = false;
+      for (const l of sheets) {
+        if (l.disabled) continue;
+        if ((l.media || '').toLowerCase() === 'print') continue;
+        if (l.sheet === null) {
+          missingSheet = true;
+          break;
+        }
+      }
+      if (missingSheet) {
+        const bodyRect = body.getBoundingClientRect ? body.getBoundingClientRect() : null;
+        if (!bodyRect || bodyRect.height < 64) return false;
+      }
     }
     const host = (location.hostname || '').toLowerCase();
     const isHark = host === 'app.hark.com' || host.endsWith('.hark.com');

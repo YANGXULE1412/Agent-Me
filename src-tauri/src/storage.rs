@@ -214,6 +214,76 @@ fn default_builtin_browser_proxy_mode() -> String {
   "system".to_string()
 }
 
+pub const DEFAULT_MUSE_PLUGIN_LOCAL_PORT: u16 = 17892;
+
+fn default_muse_plugin_relay_mode() -> String {
+  "native_muse".to_string()
+}
+
+fn default_muse_plugin_local_port() -> u16 {
+  DEFAULT_MUSE_PLUGIN_LOCAL_PORT
+}
+
+pub fn is_valid_muse_plugin_secret(raw: &str) -> bool {
+  let len = raw.len();
+  (32..=160).contains(&len)
+    && raw
+      .bytes()
+      .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+pub fn normalize_muse_plugin_relay_mode(_raw: &str) -> String {
+  "native_muse".to_string()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MuseBrowserPluginConfig {
+  #[serde(default = "default_true")]
+  pub enabled: bool,
+  #[serde(default)]
+  pub read_only: bool,
+  #[serde(default = "default_true")]
+  pub allow_all_muse_background: bool,
+  #[serde(default = "default_muse_plugin_relay_mode")]
+  pub relay_mode: String,
+  #[serde(default)]
+  pub custom_relay_url: String,
+  #[serde(default)]
+  pub device_key: String,
+  #[serde(default)]
+  pub muse_key: String,
+  #[serde(default = "default_muse_plugin_local_port")]
+  pub local_port: u16,
+  #[serde(default)]
+  pub public_mcp_url: String,
+  #[serde(default)]
+  pub auto_start_tunnel: bool,
+  #[serde(default)]
+  pub user_configured: bool,
+  #[serde(default)]
+  pub bound_muse_uuids: Vec<String>,
+}
+
+impl Default for MuseBrowserPluginConfig {
+  fn default() -> Self {
+    Self {
+      enabled: true,
+      read_only: false,
+      allow_all_muse_background: true,
+      relay_mode: default_muse_plugin_relay_mode(),
+      custom_relay_url: String::new(),
+      device_key: String::new(),
+      muse_key: String::new(),
+      local_port: default_muse_plugin_local_port(),
+      public_mcp_url: String::new(),
+      auto_start_tunnel: false,
+      user_configured: false,
+      bound_muse_uuids: Vec::new(),
+    }
+  }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BuiltinBrowserBookmark {
@@ -439,6 +509,8 @@ pub struct AppSettings {
   pub builtin_browser_proxy_mode: String,
   #[serde(default)]
   pub builtin_browser_bookmarks: Vec<BuiltinBrowserBookmark>,
+  #[serde(default)]
+  pub muse_browser_plugin: MuseBrowserPluginConfig,
 }
 
 impl Default for AppSettings {
@@ -470,6 +542,7 @@ impl Default for AppSettings {
       im_channels: Vec::new(),
       builtin_browser_proxy_mode: default_builtin_browser_proxy_mode(),
       builtin_browser_bookmarks: Vec::new(),
+      muse_browser_plugin: MuseBrowserPluginConfig::default(),
     }
   }
 }
@@ -526,6 +599,10 @@ pub struct SubscriptionNode {
   pub outbound: serde_json::Value,
   #[serde(default = "default_sub_node_enabled")]
   pub enabled: bool,
+  /// 当前双内核（sing-box / Xray-core）均无法使用这个节点时的原因。这类节点保留在列表里供查看，
+  /// 但不启动、不参与自动选择，测速直接返回这个原因，不再等待超时。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub unsupported: Option<String>,
 }
 
 fn default_proxy_pool_bypass_tun() -> bool {
@@ -1073,6 +1150,8 @@ pub struct AccountsStoreFile {
   pub last_committed: Option<AccountKey>,
   pub pending_cleanup: Vec<AccountKey>,
   #[serde(default)]
+  pub pending_login_clear: Vec<AccountKey>,
+  #[serde(default)]
   pub group_chats: Vec<GroupChatRecord>,
   #[serde(default)]
   pub external_agents: Vec<ExternalAgentRecord>,
@@ -1101,6 +1180,7 @@ impl Default for AccountsStoreFile {
       accounts: Vec::new(),
       last_committed: None,
       pending_cleanup: Vec::new(),
+      pending_login_clear: Vec::new(),
       group_chats: Vec::new(),
       external_agents: Vec::new(),
       cue_direct_chats: Vec::new(),
@@ -1571,6 +1651,25 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
       {
         if !pending_cleanup.contains(&key) {
           pending_cleanup.push(key);
+        }
+      } else if !v.is_null() {
+        dirty = true;
+      }
+    }
+  }
+
+  let mut pending_login_clear = Vec::new();
+  if let Some(arr) = obj
+    .get("pendingLoginClear")
+    .or_else(|| obj.get("pending_login_clear"))
+    .and_then(|v| v.as_array())
+  {
+    for v in arr {
+      if let Some(key) = parse_key_or_legacy_muse(v)
+        .filter(|k| k.provider_id.is_builtin() || valid_custom_ids.contains(k.provider_id.as_str()))
+      {
+        if !pending_login_clear.contains(&key) {
+          pending_login_clear.push(key);
         }
       } else if !v.is_null() {
         dirty = true;
@@ -2638,6 +2737,7 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
       accounts,
       last_committed,
       pending_cleanup,
+      pending_login_clear,
       group_chats,
       external_agents,
       cue_direct_chats,

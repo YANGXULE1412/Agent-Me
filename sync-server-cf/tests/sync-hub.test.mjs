@@ -131,8 +131,8 @@ function createMockHarness(envOverrides = {}) {
     }
   };
 
-  async function req(method, path, { token, json, body } = {}) {
-    const headers = {};
+  async function req(method, path, { token, json, body, headers: extraHeaders } = {}) {
+    const headers = { ...(extraHeaders ?? {}) };
     if (token) headers.Authorization = `Bearer ${token}`;
     let payload = body;
     if (json !== undefined) {
@@ -337,4 +337,370 @@ test("ALLOW_REGISTER=true enforces INVITE_CODE", async () => {
     json: { username: "user1", password: "password123", inviteCode: "secret-invite" },
   });
   assert.equal(good.status, 200);
+});
+
+test("browser relay registration, read-only MCP tools/list, and FIFO device turn execution", async () => {
+  const { req } = createMockHarness({ ALLOW_REGISTER: "first_only" });
+  const u1 = await (
+    await req("POST", "/v1/auth/register", {
+      json: { username: "cfuser", password: "password123" },
+    })
+  ).json();
+
+  const deviceKey = "dev_" + "a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6";
+  const museKey = "muse_" + "z9y8x7w6v5u4t3s2r1q0p9o8n7m6l5k4";
+  const reg = await req("POST", "/v1/browser/device/register", {
+    token: u1.accessToken,
+    json: { deviceKey, museKey, readOnly: true, background: true },
+  });
+  assert.equal(reg.status, 200);
+
+  const lease = crypto.randomUUID();
+  const start = await req("POST", "/browser/device/start", {
+    token: deviceKey,
+    json: { lease, account: crypto.randomUUID(), background: true, readOnly: true },
+  });
+  assert.equal(start.status, 200);
+
+  const listResp = await (
+    await req("POST", "/browser/mcp", {
+      token: museKey,
+      json: { jsonrpc: "2.0", id: 1, method: "tools/list" },
+    })
+  ).json();
+  assert.equal(
+    listResp.result.tools.every((t) => t.annotations.readOnlyHint === true),
+    true
+  );
+  assert.equal(
+    listResp.result.tools.some((t) => t.name === "agentme_browser_search"),
+    true
+  );
+  assert.equal(
+    listResp.result.tools.some((t) => t.name === "agentme_browser_click"),
+    false
+  );
+
+  const callPromise = req("POST", "/browser/mcp", {
+    token: museKey,
+    json: {
+      jsonrpc: "2.0",
+      id: 2,
+      method: "tools/call",
+      params: { name: "agentme_browser_search", arguments: { query: "cloud sync" } },
+    },
+  });
+
+  const poll = await (
+    await req("POST", "/browser/device/poll", {
+      token: deviceKey,
+      json: { lease },
+    })
+  ).json();
+  assert.equal(poll.job.action, "search");
+  assert.equal(poll.job.args.query, "cloud sync");
+  assert.equal(poll.job.account, "builtin_muse");
+
+  const done = await req("POST", "/browser/device/result", {
+    token: deviceKey,
+    json: { lease, id: poll.job.id, isError: false, text: "ok-cf-search" },
+  });
+  assert.equal(done.status, 200);
+
+  const callJson = await (await callPromise).json();
+  assert.equal(callJson.result.content[0].text, "ok-cf-search");
+
+  const stop = await req("POST", "/browser/device/stop", {
+    token: deviceKey,
+    json: { lease },
+  });
+  assert.equal(stop.status, 200);
+});
+
+test("browser relay batches parallel caller jobs and resolves out of order", async () => {
+  const { req } = createMockHarness({ ALLOW_REGISTER: "first_only" });
+  const u1 = await (
+    await req("POST", "/v1/auth/register", {
+      json: { username: "cfparallel", password: "password123" },
+    })
+  ).json();
+
+  const deviceKey = "dev_" + "11112222333344445555666677778888";
+  const museKey = "muse_" + "99990000aaaabbbbccccddddeeeeffff";
+  await req("POST", "/v1/browser/device/register", {
+    token: u1.accessToken,
+    json: { deviceKey, museKey, readOnly: true, background: true },
+  });
+
+  const lease = crypto.randomUUID();
+  await req("POST", "/browser/device/start", {
+    token: deviceKey,
+    json: { lease, account: crypto.randomUUID(), background: true, readOnly: true },
+  });
+
+  const initResp = await req("POST", "/browser/mcp", {
+    token: museKey,
+    json: { jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-11-25" } },
+  });
+  assert.equal(initResp.status, 200);
+  const sid = initResp.headers.get("mcp-session-id");
+  assert.ok(sid && sid.startsWith("sess_"));
+
+  const p1 = req("POST", "/browser/mcp/muse-1", {
+    token: museKey,
+    json: {
+      jsonrpc: "2.0",
+      id: 2,
+      method: "tools/call",
+      params: { name: "agentme_browser_search", arguments: { query: "q1" } },
+    },
+  });
+  const p2 = req("POST", "/browser/mcp/muse-2", {
+    token: museKey,
+    json: {
+      jsonrpc: "2.0",
+      id: 3,
+      method: "tools/call",
+      params: { name: "agentme_browser_search", arguments: { query: "q2" } },
+    },
+  });
+
+  const poll = await (
+    await req("POST", "/browser/device/poll", {
+      token: deviceKey,
+      json: { lease },
+    })
+  ).json();
+  assert.equal(Array.isArray(poll.jobs), true);
+  assert.equal(poll.jobs.length, 2);
+
+  const j1 = poll.jobs.find((j) => j.account === "muse-1");
+  const j2 = poll.jobs.find((j) => j.account === "muse-2");
+  assert.ok(j1 && j2);
+
+  // Resolve j2 before j1 (out of order)
+  const res2 = await req("POST", "/browser/device/result", {
+    token: deviceKey,
+    json: { lease, id: j2.id, isError: false, text: "ans-2" },
+  });
+  assert.equal(res2.status, 200);
+  const res1 = await req("POST", "/browser/device/result", {
+    token: deviceKey,
+    json: { lease, id: j1.id, isError: false, text: "ans-1" },
+  });
+  assert.equal(res1.status, 200);
+
+  const [out1, out2] = await Promise.all([p1.then((r) => r.json()), p2.then((r) => r.json())]);
+  assert.equal(out1.result.content[0].text, "ans-1");
+  assert.equal(out2.result.content[0].text, "ans-2");
+
+  const stop = await req("POST", "/browser/device/stop", {
+    token: deviceKey,
+    json: { lease },
+  });
+  assert.equal(stop.status, 200);
+});
+
+test("browser relay registration rejects key collision without evicting existing user", async () => {
+  const { req } = createMockHarness({ ALLOW_REGISTER: "true" });
+  const u1 = await (
+    await req("POST", "/v1/auth/register", {
+      json: { username: "alice", password: "password123" },
+    })
+  ).json();
+  const u2 = await (
+    await req("POST", "/v1/auth/register", {
+      json: { username: "bob", password: "password123" },
+    })
+  ).json();
+
+  const aliceDev = "dev_" + "aaaa1111bbbb2222cccc3333dddd4444";
+  const aliceMuse = "muse_" + "eeee5555ffff66660000777788889999";
+  const bobDev = "dev_" + "12341234123412341234123412341234";
+
+  const reg1 = await req("POST", "/v1/browser/device/register", {
+    token: u1.accessToken,
+    json: { deviceKey: aliceDev, museKey: aliceMuse, readOnly: false, background: true },
+  });
+  assert.equal(reg1.status, 200);
+
+  // Bob collides with Alice's museKey -> must receive 409 and NOT delete Alice's pairing
+  const reg2 = await req("POST", "/v1/browser/device/register", {
+    token: u2.accessToken,
+    json: { deviceKey: bobDev, museKey: aliceMuse, readOnly: false, background: true },
+  });
+  assert.equal(reg2.status, 409);
+
+  // Alice's pairing still works
+  const startAlice = await req("POST", "/browser/device/start", {
+    token: aliceDev,
+    json: { lease: crypto.randomUUID(), account: "acc-alice", background: true, readOnly: false },
+  });
+  assert.equal(startAlice.status, 200);
+});
+
+test("default /browser/mcp ignores generated sess_ session header as Muse caller ID", async () => {
+  const { req } = createMockHarness({ ALLOW_REGISTER: "first_only" });
+  const u1 = await (
+    await req("POST", "/v1/auth/register", {
+      json: { username: "cfsess", password: "password123" },
+    })
+  ).json();
+
+  const deviceKey = "dev_" + "bbbb2222cccc3333dddd4444eeee5555";
+  const museKey = "muse_" + "ffff66667777888899990000aaaa1111";
+  await req("POST", "/v1/browser/device/register", {
+    token: u1.accessToken,
+    json: { deviceKey, museKey, readOnly: false, background: true },
+  });
+  const lease = crypto.randomUUID();
+  await req("POST", "/browser/device/start", {
+    token: deviceKey,
+    json: { lease, account: "acc-host", background: true, readOnly: false },
+  });
+
+  const initResp = await req("POST", "/browser/mcp", {
+    token: museKey,
+    json: { jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-11-25" } },
+  });
+  const sid = initResp.headers.get("mcp-session-id");
+  assert.ok(sid && sid.startsWith("sess_"));
+
+  const callP = req("POST", "/browser/mcp", {
+    token: museKey,
+    headers: { "mcp-session-id": sid },
+    json: {
+      jsonrpc: "2.0",
+      id: 2,
+      method: "tools/call",
+      params: { name: "agentme_browser_read", arguments: {} },
+    },
+  });
+
+  const poll = await (
+    await req("POST", "/browser/device/poll", {
+      token: deviceKey,
+      json: { lease },
+    })
+  ).json();
+  assert.equal(poll.job.account, "builtin_muse");
+
+  await req("POST", "/browser/device/result", {
+    token: deviceKey,
+    json: { lease, id: poll.job.id, isError: false, text: "ok-sess" },
+  });
+  const out = await (await callP).json();
+  assert.equal(out.result.content[0].text, "ok-sess");
+});
+
+test("pairing member keys isolate MCP identities and late dispatched results succeed cleanly", async () => {
+  const { req } = createMockHarness({ ALLOW_REGISTER: "first_only", MCP_CALL_TIMEOUT_MS: 80 });
+  const u1 = await (
+    await req("POST", "/v1/auth/register", {
+      json: { username: "cfmember", password: "password123" },
+    })
+  ).json();
+
+  const deviceKey = "dev_" + "11112222333344445555666677778888";
+  const musePrimary = "muse_" + "99998888777766665555444433332222";
+  const museKeyA = "muse_a_" + "aaaa1111bbbb2222cccc3333dddd4444";
+  const museKeyB = "muse_b_" + "eeee5555ffff6666aaaa7777bbbb8888";
+
+  const reg = await req("POST", "/v1/browser/device/register", {
+    token: u1.accessToken,
+    json: {
+      deviceKey,
+      museKey: musePrimary,
+      readOnly: true,
+      background: true,
+      members: [
+        { account: "acc_alpha", museKey: museKeyA },
+        { account: "acc_beta", museKey: museKeyB },
+      ],
+    },
+  });
+  assert.equal(reg.status, 200);
+
+  const lease = crypto.randomUUID();
+  const start = await (
+    await req("POST", "/browser/device/start", {
+      token: deviceKey,
+      json: { lease, account: "acc_alpha", background: true, readOnly: true },
+    })
+  ).json();
+  assert.deepEqual(start.members, ["acc_alpha", "acc_beta"]);
+
+  const initA = await req("POST", "/mcp", {
+    token: museKeyA,
+    json: { jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-11-25" } },
+  });
+  const sidA = initA.headers.get("mcp-session-id");
+  assert.ok(sidA && sidA.startsWith("sess_"));
+
+  // Explicit mismatched path caller is forbidden.
+  const mismatch = await req("POST", "/mcp/acc_beta", {
+    token: museKeyA,
+    json: {
+      jsonrpc: "2.0",
+      id: 2,
+      method: "tools/call",
+      params: { name: "agentme_browser_read", arguments: {} },
+    },
+  });
+  assert.equal(mismatch.status, 403);
+
+  // Calling with museKeyB + sidA still attributes strictly to acc_beta.
+  const callB = req("POST", "/mcp", {
+    token: museKeyB,
+    headers: { "mcp-session-id": sidA },
+    json: {
+      jsonrpc: "2.0",
+      id: 3,
+      method: "tools/call",
+      params: { name: "agentme_browser_read", arguments: {} },
+    },
+  });
+
+  const poll1 = await (
+    await req("POST", "/browser/device/poll", {
+      token: deviceKey,
+      json: { lease },
+    })
+  ).json();
+  assert.equal(poll1.job.account, "acc_beta");
+
+  const timeoutJson = await (await callB).json();
+  assert.equal(timeoutJson.result.isError, true);
+
+  // Late result after 80ms timeout must return 200 { ok: true, late: true }
+  const lateRes = await req("POST", "/browser/device/result", {
+    token: deviceKey,
+    json: { lease, id: poll1.job.id, isError: false, text: "late-cf" },
+  });
+  assert.equal(lateRes.status, 200);
+  assert.deepEqual(await lateRes.json(), { ok: true, late: true });
+
+  // Subsequent call on same lease succeeds.
+  const callA = req("POST", "/mcp", {
+    token: museKeyA,
+    json: {
+      jsonrpc: "2.0",
+      id: 4,
+      method: "tools/call",
+      params: { name: "agentme_browser_read", arguments: {} },
+    },
+  });
+  const poll2 = await (
+    await req("POST", "/browser/device/poll", {
+      token: deviceKey,
+      json: { lease },
+    })
+  ).json();
+  assert.equal(poll2.job.account, "acc_alpha");
+  await req("POST", "/browser/device/result", {
+    token: deviceKey,
+    json: { lease, id: poll2.job.id, isError: false, text: "fresh-cf" },
+  });
+  const outA = await (await callA).json();
+  assert.equal(outA.result.content[0].text, "fresh-cf");
 });

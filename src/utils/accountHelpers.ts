@@ -365,6 +365,12 @@ export function sanitizeProxyDisplay(raw: string | null | undefined): string {
   }
 }
 
+export function redactProxyCredentialsInText(raw: string | null | undefined): string {
+  const txt = raw ?? "";
+  if (!txt) return "";
+  return txt.replace(/\b([a-zA-Z0-9+.-]+:\/\/)[^\s/@"'<>]+@/g, "$1***@");
+}
+
 export function resolveAccountKeepReadyBadge(
   state: ManagerSnapshot,
   acc: AccountRecord

@@ -756,7 +756,9 @@ async fn install_macos_update(
     use tauri::Manager as _;
     tokio::time::sleep(std::time::Duration::from_millis(350)).await;
     if let Some(mgr) = app_clone.try_state::<std::sync::Arc<crate::session_manager::SessionManager>>() {
-      mgr.flush_pending_store_save_blocking();
+      if let Err(err) = mgr.flush_pending_store_save().await {
+        eprintln!("[updater] 重启前保存配置失败: {err}");
+      }
     }
     crate::mark_quit_requested();
     crate::cleanup_tray_before_exit(&app_clone);
@@ -806,7 +808,9 @@ async fn install_windows_update(
     use tauri::Manager as _;
     tokio::time::sleep(std::time::Duration::from_millis(350)).await;
     if let Some(mgr) = app_clone.try_state::<std::sync::Arc<crate::session_manager::SessionManager>>() {
-      mgr.flush_pending_store_save_blocking();
+      if let Err(err) = mgr.flush_pending_store_save().await {
+        eprintln!("[updater] 重启前保存配置失败: {err}");
+      }
     }
     crate::mark_quit_requested();
     crate::cleanup_tray_before_exit(&app_clone);

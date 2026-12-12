@@ -6,6 +6,10 @@ mod group_orchestrator;
 mod group_transport;
 #[cfg(desktop)]
 mod im_channel;
+#[cfg(desktop)]
+mod memory_pressure;
+#[cfg(desktop)]
+mod muse_native_bridge;
 mod note_agent;
 mod platform;
 mod protocol_client;
@@ -525,7 +529,11 @@ fn handle_menu_action(app_handle: &AppHandle, raw_id: &str) {
     }
     "tray_quit" => {
       if let Some(mgr) = app_handle.try_state::<Arc<SessionManager>>() {
-        mgr.flush_pending_store_save_blocking();
+        #[cfg(desktop)]
+        mgr.shutdown_muse_browser_plugin_sync();
+        if let Err(err) = mgr.flush_pending_store_save_blocking() {
+          eprintln!("[tray_quit] 退出保存配置失败: {err}");
+        }
       }
       mark_quit_requested();
       cleanup_tray_before_exit(app_handle);
@@ -2045,6 +2053,82 @@ async fn builtin_browser_control(
   {
     let _ = (app, mgr, action);
     Err("内置分屏浏览器仅支持桌面端".to_string())
+  }
+}
+
+#[tauri::command]
+async fn set_muse_browser_share(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  request: builtin_browser::MuseShareRequest,
+) -> Result<builtin_browser::BuiltinBrowserState, String> {
+  if webview.label() != "manager" {
+    return Err("仅本地管理页可以共享浏览器标签页".into());
+  }
+  #[cfg(desktop)]
+  { mgr.set_muse_browser_share(&app, request).await }
+  #[cfg(not(desktop))]
+  { let _ = (app, mgr, request); Err("共享浏览器仅支持桌面端".into()) }
+}
+
+#[tauri::command]
+async fn get_muse_browser_plugin_status(
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+) -> Result<builtin_browser::MuseBrowserPluginStatus, String> {
+  if webview.label() != "manager" {
+    return Err("仅本地管理页可以读取插件状态".to_string());
+  }
+  #[cfg(desktop)]
+  {
+    Ok(mgr.get_muse_browser_plugin_status().await)
+  }
+  #[cfg(not(desktop))]
+  {
+    let _ = mgr;
+    Err("内置浏览器插件仅支持桌面端".to_string())
+  }
+}
+
+#[tauri::command]
+async fn update_muse_browser_plugin_config(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  config: storage::MuseBrowserPluginConfig,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅本地管理页可以修改插件设置".to_string());
+  }
+  #[cfg(desktop)]
+  {
+    mgr.update_muse_browser_plugin_config(&app, config).await
+  }
+  #[cfg(not(desktop))]
+  {
+    let _ = (app, mgr, config);
+    Err("内置浏览器插件仅支持桌面端".to_string())
+  }
+}
+
+#[tauri::command]
+async fn reconnect_muse_browser_plugin(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+) -> Result<builtin_browser::MuseBrowserPluginStatus, String> {
+  if webview.label() != "manager" {
+    return Err("仅本地管理页可以重连 Muse 插件".to_string());
+  }
+  #[cfg(desktop)]
+  {
+    Ok(mgr.reconnect_muse_browser_plugin(&app).await)
+  }
+  #[cfg(not(desktop))]
+  {
+    let _ = (app, mgr);
+    Err("内置浏览器插件仅支持桌面端".to_string())
   }
 }
 
@@ -3771,6 +3855,10 @@ pub fn run() {
       builtin_browser_navigate,
       builtin_browser_control,
       builtin_browser_get_state,
+      set_muse_browser_share,
+      get_muse_browser_plugin_status,
+      update_muse_browser_plugin_config,
+      reconnect_muse_browser_plugin,
       run_builtin_browser_chat,
       stop_builtin_browser_task,
       builtin_browser_set_paused,
@@ -3797,7 +3885,11 @@ pub fn run() {
     .run(|app_handle, event| {
       if matches!(event, tauri::RunEvent::Exit) {
         if let Some(mgr) = app_handle.try_state::<Arc<SessionManager>>() {
-          mgr.flush_pending_store_save_blocking();
+          #[cfg(desktop)]
+          mgr.shutdown_muse_browser_plugin_sync();
+          if let Err(err) = mgr.flush_pending_store_save_blocking() {
+            eprintln!("[RunEvent::Exit] 退出保存配置失败: {err}");
+          }
         }
         #[cfg(desktop)]
         cleanup_tray_before_exit(app_handle);

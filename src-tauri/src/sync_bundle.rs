@@ -103,6 +103,8 @@ pub struct SyncImportSummary {
   pub merged_external_agents: usize,
   #[serde(default)]
   pub merged_proxy_pools: usize,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub keep_ready_conflicts: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]

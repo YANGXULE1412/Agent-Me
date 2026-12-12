@@ -34,8 +34,59 @@ const SERVICE_SENTINEL: u64 = 1;
 static MUSE_CREDS_CACHE: OnceLock<Mutex<HashMap<String, (MuseGatewayCreds, Instant)>>> = OnceLock::new();
 static MUSE_CONN_POOL: OnceLock<Mutex<HashMap<String, (MuseNoiseConn, Instant)>>> = OnceLock::new();
 static MUSE_APPROVAL_CONN_POOL: OnceLock<Mutex<HashMap<String, (MuseNoiseConn, Instant)>>> = OnceLock::new();
-static MUSE_PRIORITY_BY_ACCOUNT: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+static MUSE_PRIORITY_BY_ACCOUNT: OnceLock<Mutex<HashMap<String, (u64, Option<String>)>>> = OnceLock::new();
+static MUSE_CONN_LOCKS: OnceLock<Mutex<HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>> =
+  OnceLock::new();
+static MUSE_IN_FLIGHT_SENDS: OnceLock<Mutex<HashMap<String, usize>>> = OnceLock::new();
 static MUSE_SUB_ACTION_ID: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+
+fn muse_pool_key_lock(pool_key: &str) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+  let cell = MUSE_CONN_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+  let mut guard = cell.lock().unwrap_or_else(|e| e.into_inner());
+  if guard.len() > 256 {
+    guard.retain(|_, lock| std::sync::Arc::strong_count(lock) > 1);
+  }
+  std::sync::Arc::clone(
+    guard
+      .entry(pool_key.to_string())
+      .or_insert_with(|| std::sync::Arc::new(tokio::sync::Mutex::new(()))),
+  )
+}
+
+struct InFlightMuseSendGuard(String);
+
+impl InFlightMuseSendGuard {
+  fn enter(pool_key: &str) -> Self {
+    let cell = MUSE_IN_FLIGHT_SENDS.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(mut guard) = cell.lock() {
+      *guard.entry(pool_key.to_string()).or_insert(0) += 1;
+    }
+    Self(pool_key.to_string())
+  }
+}
+
+impl Drop for InFlightMuseSendGuard {
+  fn drop(&mut self) {
+    let cell = MUSE_IN_FLIGHT_SENDS.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(mut guard) = cell.lock() {
+      if let Some(cnt) = guard.get_mut(&self.0) {
+        *cnt = cnt.saturating_sub(1);
+        if *cnt == 0 {
+          guard.remove(&self.0);
+        }
+      }
+    }
+  }
+}
+
+fn has_in_flight_muse_send(pool_key: &str) -> bool {
+  let Some(cell) = MUSE_IN_FLIGHT_SENDS.get() else {
+    return false;
+  };
+  cell
+    .lock()
+    .is_ok_and(|guard| guard.get(pool_key).copied().unwrap_or(0) > 0)
+}
 
 #[derive(Debug, Clone)]
 pub struct MuseAccountStatus {
@@ -823,6 +874,7 @@ fn encrypt_noise_request(
   service: u64,
   verb: &str,
   path: &str,
+  extra_headers: &[(&str, &str)],
   body: &[u8],
 ) -> Result<Vec<Vec<u8>>, String> {
   let mut app = PbWriter::new()
@@ -841,6 +893,15 @@ fn encrypt_noise_request(
       &PbWriter::new()
         .string(1, "content-type")
         .string(2, "application/json")
+        .finish(),
+    );
+  }
+  for (hk, hv) in extra_headers {
+    app = app.bytes(
+      3,
+      &PbWriter::new()
+        .string(1, hk)
+        .string(2, hv)
         .finish(),
     );
   }
@@ -948,6 +1009,7 @@ struct MuseNoiseConn {
   queued_sub_lines: VecDeque<String>,
   ended_stream_ids: HashSet<u64>,
   subscribed: bool,
+  extra_headers: &'static [(&'static str, &'static str)],
 }
 
 fn current_priority_pool_keys() -> HashSet<String> {
@@ -956,12 +1018,18 @@ fn current_priority_pool_keys() -> HashSet<String> {
   };
   map
     .lock()
-    .map(|guard| guard.values().cloned().collect())
+    .map(|guard| {
+      guard
+        .values()
+        .filter_map(|(_, pk)| pk.clone())
+        .collect()
+    })
     .unwrap_or_default()
 }
 
-pub fn sync_muse_priority_account_pool_key(
+pub fn sync_muse_priority_account_pool_key_gen(
   account_uuid: &str,
+  gen: u64,
   cookie_header: Option<&str>,
   proxy_url: Option<&url::Url>,
 ) {
@@ -971,15 +1039,26 @@ pub fn sync_muse_priority_account_pool_key(
   }
   let map = MUSE_PRIORITY_BY_ACCOUNT.get_or_init(|| Mutex::new(HashMap::new()));
   if let Ok(mut guard) = map.lock() {
-    if let Some(cookie) = cookie_header.map(str::trim).filter(|s| !s.is_empty()) {
-      guard.insert(
-        clean_uuid.to_string(),
-        muse_creds_cache_key(cookie, proxy_url),
-      );
-    } else {
-      guard.remove(clean_uuid);
+    if let Some((prev_gen, _)) = guard.get(clean_uuid) {
+      if *prev_gen > gen {
+        return;
+      }
     }
+    let pool_key = cookie_header
+      .map(str::trim)
+      .filter(|s| !s.is_empty())
+      .map(|cookie| muse_creds_cache_key(cookie, proxy_url));
+    guard.insert(clean_uuid.to_string(), (gen, pool_key));
   }
+}
+
+#[allow(dead_code)]
+pub fn sync_muse_priority_account_pool_key(
+  account_uuid: &str,
+  cookie_header: Option<&str>,
+  proxy_url: Option<&url::Url>,
+) {
+  sync_muse_priority_account_pool_key_gen(account_uuid, 0, cookie_header, proxy_url);
 }
 
 fn take_pooled_entry<V>(
@@ -1099,6 +1178,17 @@ pub async fn ensure_muse_channel_ready(
     return Ok(false);
   }
   let pool_key = muse_creds_cache_key(cookie_header, proxy_url);
+  // If a foreground send is currently active for this account key, don't compete for its
+  // connection or trigger redundant reconnects.
+  if has_in_flight_muse_send(&pool_key) {
+    return Ok(true);
+  }
+  let key_lock = muse_pool_key_lock(&pool_key);
+  let _key_guard = key_lock.lock().await;
+  if has_in_flight_muse_send(&pool_key) {
+    return Ok(true);
+  }
+
   let existing_conn = {
     let pool = MUSE_CONN_POOL.get_or_init(|| Mutex::new(HashMap::new()));
     let mut guard = pool.lock().map_err(|_| "Muse 连接池锁异常".to_string())?;
@@ -1138,8 +1228,8 @@ pub async fn ensure_muse_channel_ready(
 }
 
 #[cfg_attr(not(desktop), allow(dead_code))]
-pub async fn prewarm_muse_channel(proxy_url: Option<&url::Url>, cookie_header: &str) {
-  let _ = ensure_muse_channel_ready(proxy_url, cookie_header, false).await;
+pub async fn prewarm_muse_channel(proxy_url: Option<&url::Url>, cookie_header: &str) -> Result<bool, String> {
+  ensure_muse_channel_ready(proxy_url, cookie_header, false).await
 }
 
 pub async fn keep_muse_vm_warm(
@@ -1302,6 +1392,7 @@ impl MuseNoiseConn {
       service,
       verb,
       path,
+      self.extra_headers,
       body,
     )?;
     for f in frames {
@@ -1324,6 +1415,10 @@ impl MuseNoiseConn {
       let next_msg = tokio::time::timeout(deadline - now, self.ws.next()).await;
       let raw_ws = match next_msg {
         Ok(Some(Ok(Message::Binary(b)))) => b,
+        Ok(Some(Ok(Message::Ping(payload)))) => {
+          let _ = self.ws.send(Message::Pong(payload)).await;
+          continue;
+        }
         Ok(Some(Ok(_))) => continue,
         Ok(_) => return Err(MuseReadErr::Fatal("Muse Noise 连接已关闭".to_string())),
         Err(_) => return Err(MuseReadErr::Timeout),
@@ -2172,55 +2267,17 @@ async fn connect_muse_noise(
     }
   }
 
-  let Some(mut ws) = connected_ws else {
-    return ProtocolOutcome::FallbackWebView(
-      last_ws_err.unwrap_or_else(|| "Muse Noise WS 连接失败".to_string()),
-    );
+  let ws = connected_ws.ok_or_else(|| {
+    last_ws_err.unwrap_or_else(|| "Muse Noise WS 连接失败".to_string())
+  });
+  let mut ws = match ws {
+    Ok(w) => w,
+    Err(e) => return ProtocolOutcome::FallbackWebView(e),
   };
 
-  let builder = snow::Builder::new(NOISE_PATTERN.parse().unwrap());
-  let keypair = match builder.generate_keypair() {
-    Ok(kp) => kp,
-    Err(e) => return ProtocolOutcome::FallbackWebView(format!("Noise 密钥生成失败: {e}")),
-  };
-  let mut hs = match builder.local_private_key(&keypair.private).build_initiator() {
-    Ok(h) => h,
-    Err(e) => return ProtocolOutcome::FallbackWebView(format!("Noise 初始化失败: {e}")),
-  };
-
-  let mut buf = vec![0u8; 65535];
-  let len1 = match hs.write_message(&[], &mut buf) {
-    Ok(n) => n,
-    Err(e) => return ProtocolOutcome::FallbackWebView(format!("Noise Msg1 失败: {e}")),
-  };
-  if ws.send(Message::Binary(buf[..len1].to_vec().into())).await.is_err() {
-    return ProtocolOutcome::FallbackWebView("Muse Noise Msg1 发送失败".to_string());
-  }
-
-  let msg2 = match tokio::time::timeout(Duration::from_secs(10), ws.next()).await {
-    Ok(Some(Ok(Message::Binary(b)))) => b,
-    _ => return ProtocolOutcome::FallbackWebView("Muse Noise Msg2 读取失败".to_string()),
-  };
-  let len2 = match hs.read_message(&msg2, &mut buf) {
-    Ok(n) => n,
-    Err(e) => return ProtocolOutcome::FallbackWebView(format!("Noise Msg2 解密失败: {e}")),
-  };
-  let payload2 = &buf[..len2];
-  if payload2.windows(12).any(|w| w == b"confidential") {
-    return ProtocolOutcome::FallbackWebView("Muse CVM 机密实例需走网页端".to_string());
-  }
-
-  let len3 = match hs.write_message(&[], &mut buf) {
-    Ok(n) => n,
-    Err(e) => return ProtocolOutcome::FallbackWebView(format!("Noise Msg3 失败: {e}")),
-  };
-  if ws.send(Message::Binary(buf[..len3].to_vec().into())).await.is_err() {
-    return ProtocolOutcome::FallbackWebView("Muse Noise Msg3 发送失败".to_string());
-  }
-
-  let transport = match hs.into_stateless_transport_mode() {
+  let transport = match perform_noise_xx_handshake(&mut ws).await {
     Ok(t) => t,
-    Err(e) => return ProtocolOutcome::FallbackWebView(format!("Noise 切换传输态失败: {e}")),
+    Err(msg) => return ProtocolOutcome::FallbackWebView(msg),
   };
 
   ProtocolOutcome::Ok(MuseNoiseConn {
@@ -2234,7 +2291,230 @@ async fn connect_muse_noise(
     queued_sub_lines: VecDeque::new(),
     ended_stream_ids: HashSet::new(),
     subscribed: false,
+    extra_headers: &[],
   })
+}
+
+async fn perform_noise_xx_handshake(
+  ws: &mut WebSocketStream<MaybeTlsStream<TcpStream>>,
+) -> Result<snow::StatelessTransportState, String> {
+  let builder = snow::Builder::new(NOISE_PATTERN.parse().unwrap());
+  let keypair = builder
+    .generate_keypair()
+    .map_err(|e| format!("Noise 密钥生成失败: {e}"))?;
+  let mut hs = builder
+    .local_private_key(&keypair.private)
+    .build_initiator()
+    .map_err(|e| format!("Noise 初始化失败: {e}"))?;
+
+  let mut buf = vec![0u8; 65535];
+  let len1 = hs
+    .write_message(&[], &mut buf)
+    .map_err(|e| format!("Noise Msg1 失败: {e}"))?;
+  ws.send(Message::Binary(buf[..len1].to_vec().into()))
+    .await
+    .map_err(|_| "Muse Noise Msg1 发送失败".to_string())?;
+
+  let msg2 = match tokio::time::timeout(Duration::from_secs(10), ws.next()).await {
+    Ok(Some(Ok(Message::Binary(b)))) => b,
+    _ => return Err("Muse Noise Msg2 读取失败".to_string()),
+  };
+  let len2 = hs
+    .read_message(&msg2, &mut buf)
+    .map_err(|e| format!("Noise Msg2 解密失败: {e}"))?;
+  if buf[..len2].windows(12).any(|w| w == b"confidential") {
+    return Err("Muse CVM 机密实例需走网页端".to_string());
+  }
+
+  let len3 = hs
+    .write_message(&[], &mut buf)
+    .map_err(|e| format!("Noise Msg3 失败: {e}"))?;
+  ws.send(Message::Binary(buf[..len3].to_vec().into()))
+    .await
+    .map_err(|_| "Muse Noise Msg3 发送失败".to_string())?;
+
+  hs.into_stateless_transport_mode()
+    .map_err(|e| format!("Noise 切换传输态失败: {e}"))
+}
+
+pub enum MuseExtensionConnectOutcome {
+  Connected(MuseExtensionNoiseConn),
+  NeedsAuth(String),
+  Failed(String),
+}
+
+pub struct MuseExtensionNoiseConn {
+  inner: MuseNoiseConn,
+}
+
+impl MuseExtensionNoiseConn {
+  pub async fn connect(
+    proxy_url: Option<&url::Url>,
+    cookie_header: &str,
+  ) -> MuseExtensionConnectOutcome {
+    if cookie_header.trim().is_empty() {
+      return MuseExtensionConnectOutcome::NeedsAuth("缺少 Muse 登录 Cookie".to_string());
+    }
+    let Ok(client) = build_protocol_http_client(proxy_url, 18) else {
+      return MuseExtensionConnectOutcome::Failed("创建 Muse HTTP 客户端失败".to_string());
+    };
+    match connect_muse_noise(&client, proxy_url, cookie_header).await {
+      ProtocolOutcome::Ok(inner) => MuseExtensionConnectOutcome::Connected(Self { inner }),
+      ProtocolOutcome::NeedsAuth(msg) => MuseExtensionConnectOutcome::NeedsAuth(msg),
+      ProtocolOutcome::FallbackWebView(msg) => MuseExtensionConnectOutcome::Failed(msg),
+      ProtocolOutcome::NeedsApproval { .. } => {
+        MuseExtensionConnectOutcome::Failed("Muse 网关通道需要页面确认".to_string())
+      }
+    }
+  }
+
+  pub async fn daemon_post_json(
+    &mut self,
+    path: &str,
+    payload: &Value,
+    timeout: Duration,
+  ) -> Result<(u64, Value), String> {
+    let body = serde_json::to_vec(payload).map_err(|e| format!("JSON 序列化失败: {e}"))?;
+    self
+      .inner
+      .unary_json(SERVICE_DAEMON, "POST", path, &body, timeout)
+      .await
+  }
+
+  pub async fn start_chat_subscribe(&mut self, timeout: Duration) -> Result<(), String> {
+    self
+      .inner
+      .send_request_with_id(1, SERVICE_DAEMON, "POST", "/chat/subscribe", b"{}")
+      .await?;
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+      let now = tokio::time::Instant::now();
+      if now >= deadline {
+        return Err("Muse 扩展通道 /chat/subscribe 确认超时".to_string());
+      }
+      match self.inner.read_next_event(deadline - now).await {
+        Ok(MuseStreamEvent::Response {
+          stream_id: 1,
+          status,
+          body,
+          end_body,
+        }) => {
+          if status >= 400 {
+            let preview = String::from_utf8_lossy(&body);
+            return Err(format!("Muse /chat/subscribe HTTP {status}: {preview}"));
+          }
+          if end_body {
+            self.inner.ended_stream_ids.insert(1);
+            return Err("Muse /chat/subscribe 提前结束".to_string());
+          }
+          self.inner.subscribed = true;
+          self.inner.push_sub_bytes(&body);
+          return Ok(());
+        }
+        Ok(MuseStreamEvent::Response {
+          stream_id,
+          body,
+          end_body,
+          ..
+        }) => {
+          if end_body {
+            self.inner.ended_stream_ids.insert(stream_id);
+          }
+          self.inner.push_sub_bytes(&body);
+        }
+        Ok(MuseStreamEvent::BodyChunk {
+          stream_id,
+          data,
+          end_body,
+        }) => {
+          if end_body {
+            self.inner.ended_stream_ids.insert(stream_id);
+          }
+          self.inner.push_sub_bytes(&data);
+        }
+        Ok(MuseStreamEvent::Reset {
+          stream_id: 1,
+          code,
+          reason,
+        }) => {
+          return Err(format!("Muse /chat/subscribe 重置({code}): {reason}"));
+        }
+        Ok(MuseStreamEvent::Reset { stream_id, .. }) => {
+          self.inner.ended_stream_ids.insert(stream_id);
+        }
+        Err(MuseReadErr::Timeout) => {
+          return Err("Muse 扩展通道 /chat/subscribe 超时".to_string());
+        }
+        Err(MuseReadErr::Fatal(m)) => return Err(m),
+      }
+    }
+  }
+
+  pub async fn read_next_sub_event(&mut self, timeout: Duration) -> Result<Option<Value>, String> {
+    if let Some(line) = self.inner.queued_sub_lines.pop_front() {
+      if let Ok(v) = serde_json::from_str::<Value>(&line) {
+        return Ok(Some(v));
+      }
+    }
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+      let now = tokio::time::Instant::now();
+      if now >= deadline {
+        return Ok(None);
+      }
+      match self.inner.read_next_event(deadline - now).await {
+        Ok(MuseStreamEvent::Response {
+          stream_id,
+          body,
+          end_body,
+          ..
+        }) => {
+          if end_body {
+            self.inner.ended_stream_ids.insert(stream_id);
+          }
+          self.inner.push_sub_bytes(&body);
+        }
+        Ok(MuseStreamEvent::BodyChunk {
+          stream_id,
+          data,
+          end_body,
+        }) => {
+          if end_body {
+            self.inner.ended_stream_ids.insert(stream_id);
+          }
+          self.inner.push_sub_bytes(&data);
+        }
+        Ok(MuseStreamEvent::Reset {
+          stream_id: 1,
+          code,
+          reason,
+        }) => {
+          return Err(format!("Muse /chat/subscribe 已重置({code}): {reason}"));
+        }
+        Ok(MuseStreamEvent::Reset { stream_id, .. }) => {
+          self.inner.ended_stream_ids.insert(stream_id);
+        }
+        Err(MuseReadErr::Timeout) => return Ok(None),
+        Err(MuseReadErr::Fatal(m)) => return Err(m),
+      }
+      while let Some(line) = self.inner.queued_sub_lines.pop_front() {
+        if let Ok(v) = serde_json::from_str::<Value>(&line) {
+          return Ok(Some(v));
+        }
+      }
+    }
+  }
+
+  pub async fn send_keepalive_ping(&mut self) -> Result<(), String> {
+    self
+      .daemon_post_json(
+        "/api/ping",
+        &serde_json::json!({ "presence": "away" }),
+        Duration::from_secs(10),
+      )
+      .await?;
+    Ok(())
+  }
 }
 
 fn is_muse_idle_activity(code: &str) -> bool {
@@ -4921,11 +5201,17 @@ pub async fn send_and_stream_reply_with_auto_approve(
   };
 
   let pool_key = muse_creds_cache_key(cookie_header, proxy_url);
+  let _in_flight_send_guard = InFlightMuseSendGuard::enter(&pool_key);
 
   for pool_try in 0..2usize {
     let mut from_pool = false;
     let mut conn = if pool_try == 0 {
-      if let Some(pooled) = take_pooled_muse_conn(&pool_key) {
+      let pooled_opt = {
+        let key_lock = muse_pool_key_lock(&pool_key);
+        let _key_guard = key_lock.lock().await;
+        take_pooled_muse_conn(&pool_key)
+      };
+      if let Some(pooled) = pooled_opt {
         from_pool = true;
         pooled
       } else {
@@ -5756,8 +6042,33 @@ mod tests {
       queued_sub_lines: VecDeque::new(),
       ended_stream_ids: HashSet::new(),
       subscribed: true,
+      extra_headers: &[],
     };
     assert!(conn.ping_alive(Duration::from_secs(2)).await.is_ok());
     srv.abort();
+  }
+
+  #[tokio::test]
+  async fn muse_in_flight_guard_tracks_send_and_gen_monotonic_update() {
+    let pk = format!("muse-test-pk-{}", uuid::Uuid::new_v4());
+    assert!(!has_in_flight_muse_send(&pk));
+    {
+      let _guard = InFlightMuseSendGuard::enter(&pk);
+      assert!(has_in_flight_muse_send(&pk));
+    }
+    assert!(!has_in_flight_muse_send(&pk));
+
+    let acc_id = format!("muse-gen-{}", uuid::Uuid::new_v4());
+    sync_muse_priority_account_pool_key_gen(&acc_id, 5, Some("sid=new"), None);
+    let expected = muse_creds_cache_key("sid=new", None);
+    assert!(current_priority_pool_keys().contains(&expected));
+
+    // Stale generation (3 < 5) must NOT overwrite or clear generation 5.
+    sync_muse_priority_account_pool_key_gen(&acc_id, 3, None, None);
+    assert!(current_priority_pool_keys().contains(&expected));
+
+    // Newer generation (6 > 5) clears it.
+    sync_muse_priority_account_pool_key_gen(&acc_id, 6, None, None);
+    assert!(!current_priority_pool_keys().contains(&expected));
   }
 }

@@ -8,7 +8,12 @@ import {
   ICON_REFRESH,
 } from "../constants/ui";
 import { escapeHtml, t, tHtml } from "../i18n";
-import type { BuiltinBrowserTabInfo, ManagerSnapshot } from "../types";
+import type {
+  BuiltinBrowserRecoverableTab,
+  BuiltinBrowserTabInfo,
+  ManagerSnapshot,
+  MuseBrowserPluginStatus,
+} from "../types";
 
 const BB_FORCE_PREFIX_RE = /^(?:\/(?:web|browser|浏览器)\s+|@浏览器\s*|浏览器[:：]\s*)/i;
 const BB_URL_OR_DOMAIN_RE =
@@ -26,14 +31,22 @@ const BB_READ_PAGE_RE =
 const BB_SHORT_FOLLOWUP_RE =
   /^(?:点第?[一二三四五六七八九十\d]+个?|打开第[一二三四五六七八九十\d]+个?|看第[一二三四五六七八九十\d]+个?|下一页|上一页|往下翻|往上翻|往下滑|往上滑|再往下|继续往下|继续翻|返回|后退|刷新|搜.+|打开.+|点击.+)$/;
 
-export function shouldTriggerBuiltinBrowserControl(raw: string): {
+export function shouldTriggerBuiltinBrowserControl(
+  raw: string,
+  autoControlEnabled = true
+): {
   matched: boolean;
   cleanText: string;
 } {
   const txt = String(raw || "").trim();
   if (!txt) return { matched: false, cleanText: "" };
+  if (BB_FORCE_PREFIX_RE.test(txt)) {
+    return { matched: true, cleanText: txt.replace(BB_FORCE_PREFIX_RE, "").trim() || txt };
+  }
+  if (!autoControlEnabled) {
+    return { matched: false, cleanText: txt };
+  }
   const matched =
-    BB_FORCE_PREFIX_RE.test(txt) ||
     BB_URL_OR_DOMAIN_RE.test(txt) ||
     BB_PAGE_WORD_RE.test(txt) ||
     BB_ACTION_UI_RE.test(txt) ||
@@ -42,7 +55,7 @@ export function shouldTriggerBuiltinBrowserControl(raw: string): {
     BB_READ_PAGE_RE.test(txt) ||
     (txt.length <= 24 && BB_SHORT_FOLLOWUP_RE.test(txt));
   if (!matched) return { matched: false, cleanText: txt };
-  return { matched: true, cleanText: txt.replace(BB_FORCE_PREFIX_RE, "").trim() || txt };
+  return { matched: true, cleanText: txt };
 }
 
 export function normalizeBbUrlForCompare(raw: string): string {
@@ -56,13 +69,20 @@ export interface BuiltinBrowserPaneRenderOpts {
   title: string;
   tabs: BuiltinBrowserTabInfo[];
   activeTabId: string;
-  directControl: boolean;
+  museSharing: boolean;
+  pluginStatus?: MuseBrowserPluginStatus | null;
+  pluginPanelOpen: boolean;
+  pluginBusy: boolean;
   running: boolean;
   paused?: boolean;
   step?: number;
   maxSteps?: number;
   statusText: string;
   statusError: boolean;
+  proxyBlockedError?: string | null;
+  recoverableTabs?: BuiltinBrowserRecoverableTab[];
+  autoControlEnabled?: boolean;
+  showAutoControlToggle?: boolean;
 }
 
 export function renderBuiltinBrowserSidePane(opts: BuiltinBrowserPaneRenderOpts): string {
@@ -73,13 +93,19 @@ export function renderBuiltinBrowserSidePane(opts: BuiltinBrowserPaneRenderOpts)
     title,
     tabs: rawTabs,
     activeTabId: rawActiveTabId,
-    directControl,
+    pluginStatus = null,
+    pluginPanelOpen,
+    pluginBusy,
     running,
     paused = false,
     step = 0,
     maxSteps = 0,
     statusText,
     statusError,
+    proxyBlockedError = null,
+    recoverableTabs = [],
+    autoControlEnabled = true,
+    showAutoControlToggle = false,
   } = opts;
   const progressPct =
     running && maxSteps > 0 ? Math.max(4, Math.min(100, Math.round((step / maxSteps) * 100))) : 0;
@@ -101,6 +127,30 @@ export function renderBuiltinBrowserSidePane(opts: BuiltinBrowserPaneRenderOpts)
           },
         ];
   const activeTabId = rawActiveTabId || tabs[0]?.id || "tab_1";
+  const hasAnyMuse = state.accounts.some((a) => a.providerId === "muse");
+  const pluginCfg = state.settings.museBrowserPlugin ?? {
+    enabled: true,
+    readOnly: false,
+    allowAllMuseBackground: true,
+    relayMode: "native_muse",
+    customRelayUrl: "",
+    deviceKey: "",
+    museKey: "",
+    localPort: 17892,
+    publicMcpUrl: "",
+    autoStartTunnel: false,
+    userConfigured: false,
+    boundMuseUuids: [],
+  };
+  const authedMuseAccounts = state.accounts.filter(
+    (a) => a.providerId === "muse" && a.authState === "authenticated"
+  );
+  const nativeConnectedSet = new Set<string>(pluginStatus?.nativeConnectedUuids ?? []);
+  const pluginRunning = Boolean(pluginStatus?.running || opts.museSharing);
+  const pluginConnected = Boolean(pluginStatus?.connected || opts.museSharing);
+  const pluginHasError = Boolean(pluginStatus?.lastError && pluginCfg.enabled && !pluginConnected);
+  const nativeReadyCount = nativeConnectedSet.size;
+  const activeMuseTabs = pluginStatus?.activeMuseTabs ?? 0;
 
   return `
     <div id="bb-split-resizer" class="bb-split-resizer" role="separator" aria-orientation="vertical" title="${tHtml("左右拖拽调整分屏宽度 · 双击恢复 50/50")}"></div>
@@ -120,10 +170,16 @@ export function renderBuiltinBrowserSidePane(opts: BuiltinBrowserPaneRenderOpts)
               `;
             })
             .join("")}
-          <button id="bb-tab-new-btn" class="bb-tab-add" type="button" title="${tHtml("新建标签页")}" ${tabs.length >= 8 ? "disabled" : ""}>+</button>
+          <button id="bb-tab-new-btn" class="bb-tab-add" type="button" title="${tHtml("新建标签页")}" ${tabs.length >= 16 ? "disabled" : ""}>+</button>
         </div>
         <div class="bb-tab-bar-actions">
-          <button id="bb-direct-ctrl-btn" class="wx-hdr-btn bb-direct-toggle ${directControl ? "active" : ""}" type="button" title="${tHtml("自动识别模式：日常闲聊正常对话，提到打开/搜索/点击/总结右侧网页等指令时自动操控右侧浏览器；点此可随时暂停")}">${directControl ? tHtml("智能控网页") : tHtml("控网页已关")}</button>
+          ${
+            showAutoControlToggle
+              ? `<button id="bb-auto-control-btn" class="wx-hdr-btn bb-direct-toggle ${autoControlEnabled ? "active" : ""}" type="button" title="${autoControlEnabled ? tHtml("关闭后仅响应 /web 或 /browser 指令，普通聊天不再自动控页") : tHtml("已关闭自动控页（仍可使用 /web 或 /browser 指令）")}">${autoControlEnabled ? tHtml("自动控页 · 开") : tHtml("自动控页 · 关")}</button>`
+              : ""
+          }
+          ${hasAnyMuse || pluginCfg.enabled || opts.museSharing ? `<button id="bb-muse-share" class="wx-hdr-btn bb-direct-toggle ${pluginConnected ? "is-online active" : pluginRunning ? "active" : ""}${pluginHasError ? " has-error" : ""}" type="button"
+            aria-expanded="${pluginPanelOpen}" title="${escapeHtml(pluginStatus?.lastError || pluginStatus?.lastActivity || t("Muse 原生浏览器插件（打开即自动连接）"))}"><span class="bb-plugin-dot ${pluginConnected ? "ok" : pluginHasError ? "err" : pluginRunning ? "warn" : ""}"></span>${pluginConnected ? tHtml("Muse 插件 · {0} 在线", Math.max(nativeReadyCount, 1)) : pluginRunning ? tHtml("Muse 插件 · 连接中") : pluginCfg.enabled ? tHtml("Muse 插件 · 待机") : tHtml("Muse 插件 · 已关闭")}</button>` : ""}
           ${running ? `<button id="bb-pause-btn" class="mini-btn bb-pause-btn ${paused ? "is-paused" : ""}" type="button">${paused ? tHtml("继续") : tHtml("暂停")}</button>` : ""}
           ${running ? `<button id="bb-stop-btn" class="btn danger mini-test-btn" type="button">${tHtml("停止")}</button>` : ""}
           <button id="bb-close-btn" class="wx-hdr-btn icon-only" type="button" title="${tHtml("收起内置浏览器")}">×</button>
@@ -143,6 +199,79 @@ export function renderBuiltinBrowserSidePane(opts: BuiltinBrowserPaneRenderOpts)
         <button id="bb-proxy-btn" class="wx-hdr-btn bb-icon-btn bb-proxy-btn ${proxyCustomActive ? "active" : ""}" type="button" title="${tHtml("切换内置浏览器代理（当前：{0}）", escapeHtml(proxyMode === "active_account" ? t("跟随当前账号") : proxyMode === "system" ? t("跟随系统") : proxyMode))}">${ICON_PROXY_STATUS}</button>
       </header>
       ${
+        pluginPanelOpen
+          ? `<div id="bb-muse-plugin-panel" class="bb-muse-plugin-panel">
+               <div class="bb-plugin-head">
+                 <div class="bb-plugin-title-wrap">
+                   <span class="bb-plugin-dot ${pluginConnected ? "ok" : pluginHasError ? "err" : pluginRunning ? "warn" : ""}"></span>
+                   <strong class="bb-plugin-title">${tHtml("Muse 原生浏览器插件")}</strong>
+                   <span class="bb-plugin-badge ${pluginConnected ? "ok" : pluginHasError ? "err" : pluginRunning ? "warn" : ""}">
+                     ${pluginConnected ? tHtml("已直连 · {0}/{1}", nativeReadyCount, Math.max(authedMuseAccounts.length, nativeReadyCount)) : pluginRunning ? tHtml("正在连接") : pluginCfg.enabled ? tHtml("待机中") : tHtml("已关闭")}
+                   </span>
+                 </div>
+                 <div class="bb-plugin-head-actions">
+                   <button id="bb-plugin-reconnect-all" class="bb-plugin-reconn-btn" type="button" ${pluginBusy || !pluginCfg.enabled ? "disabled" : ""}>${pluginBusy ? tHtml("重连中…") : tHtml("全部重连")}</button>
+                   <button id="bb-plugin-close" class="bb-status-dismiss" type="button" title="${tHtml("收起")}">×</button>
+                 </div>
+               </div>
+
+               <div class="bb-plugin-switch-group">
+                 <label class="bb-plugin-switch-row" for="bb-plugin-enabled">
+                   <div class="bb-plugin-switch-meta">
+                     <span class="bb-plugin-switch-title">${tHtml("开启官方原生直连")}</span>
+                     <span class="bb-plugin-switch-desc">${tHtml("软件启动后自动连接所有已登录 Muse，支持网页浏览、点击与填表等完整交互")}</span>
+                   </div>
+                   <span class="bb-switch">
+                     <input id="bb-plugin-enabled" type="checkbox" ${pluginCfg.enabled ? "checked" : ""} ${pluginBusy ? "disabled" : ""} />
+                     <span class="bb-switch-slider"></span>
+                   </span>
+                 </label>
+               </div>
+
+               <div class="bb-plugin-accounts">
+                 <div class="bb-plugin-accounts-head">
+                   <span class="bb-plugin-accounts-title">${tHtml("已登录 Muse 通道状态")}</span>
+                   <div class="bb-plugin-accounts-chips">
+                     <span class="bb-plugin-chip">${tHtml("{0}/{1} 在线", nativeReadyCount, authedMuseAccounts.length)}</span>
+                     ${activeMuseTabs > 0 ? `<span class="bb-plugin-chip accent">${tHtml("{0} 独立标签页", activeMuseTabs)}</span>` : ""}
+                   </div>
+                 </div>
+                 ${
+                   authedMuseAccounts.length > 0
+                     ? `<div class="bb-plugin-account-list">
+                          ${authedMuseAccounts
+                            .map((acc) => {
+                              const online = nativeConnectedSet.has(acc.uuid);
+                              const stateCls = online ? "bound" : pluginRunning && pluginCfg.enabled ? "connecting" : "unbound";
+                              const stateLabel = online ? tHtml("原生直连在线") : pluginRunning && pluginCfg.enabled ? tHtml("正在连接…") : tHtml("未连接");
+                              return `
+                                <div class="bb-plugin-account-row">
+                                  <span class="bb-plugin-acc-avatar">${escapeHtml((acc.alias || "M").slice(0, 1).toUpperCase())}</span>
+                                  <span class="bb-plugin-acc-name" title="${escapeHtml(acc.alias)}">${escapeHtml(acc.alias)}</span>
+                                  <span class="bb-plugin-acc-status ${stateCls}">
+                                    <span class="bb-plugin-dot ${online ? "ok" : pluginRunning && pluginCfg.enabled ? "warn" : ""}"></span>
+                                    ${stateLabel}
+                                  </span>
+                                </div>
+                              `;
+                            })
+                            .join("")}
+                        </div>`
+                     : `<div class="bb-plugin-accounts-empty">${tHtml("请先在左侧登录至少一个 Muse 账号，登录后将自动直连")}</div>`
+                 }
+               </div>
+
+               ${
+                 pluginStatus?.lastError
+                   ? `<div class="bb-plugin-status-line err">${escapeHtml(pluginStatus.lastError)}</div>`
+                   : pluginStatus?.lastActivity
+                     ? `<div class="bb-plugin-status-line ok">${escapeHtml(pluginStatus.lastActivity)}</div>`
+                     : ""
+               }
+             </div>`
+          : ""
+      }
+      ${
         bookmarks.length > 0
           ? `<div class="bb-bookmarks-bar">
               ${bookmarks
@@ -156,6 +285,34 @@ export function renderBuiltinBrowserSidePane(opts: BuiltinBrowserPaneRenderOpts)
                 )
                 .join("")}
             </div>`
+          : ""
+      }
+      ${
+        proxyBlockedError
+          ? `<div class="bb-proxy-blocked-banner" role="alert">
+               <span class="bb-proxy-blocked-text">${escapeHtml(proxyBlockedError)}</span>
+               <button id="bb-proxy-fix-btn" class="mini-btn" type="button">${tHtml("检查代理")}</button>
+             </div>`
+          : ""
+      }
+      ${
+        recoverableTabs.length > 0
+          ? `<div class="bb-recoverable-bar">
+               <span class="bb-recoverable-label">${tHtml("部分标签恢复失败（{0}）：", recoverableTabs.length)}</span>
+               <div class="bb-recoverable-list">
+                 ${recoverableTabs
+                   .map(
+                     (rt) => `
+                       <div class="bb-recoverable-item" title="${escapeHtml(rt.error || rt.url)}">
+                         <span class="bb-recoverable-title">${escapeHtml((rt.title || rt.url || rt.id).replace(/^https?:\/\//i, ""))}</span>
+                         <button class="mini-btn" data-bb-rec-retry="${escapeHtml(rt.id)}" type="button">${tHtml("重试")}</button>
+                         <button class="bb-status-dismiss" data-bb-rec-dismiss="${escapeHtml(rt.id)}" type="button" title="${tHtml("忽略")}">×</button>
+                       </div>
+                     `
+                   )
+                   .join("")}
+               </div>
+             </div>`
           : ""
       }
       <div id="builtin-browser-mount-hole" class="bb-mount-hole"></div>
@@ -320,7 +477,7 @@ export function patchBuiltinBrowserTabsDom(
         `;
       })
       .join("")}
-    <button id="bb-tab-new-btn" class="bb-tab-add" type="button" title="${tHtml("新建标签页")}" ${tabs.length >= 8 ? "disabled" : ""}>+</button>
+    <button id="bb-tab-new-btn" class="bb-tab-add" type="button" title="${tHtml("新建标签页")}" ${tabs.length >= 16 ? "disabled" : ""}>+</button>
   `;
 
   container.querySelectorAll<HTMLElement>("[data-bb-tab-close]").forEach((closeBtn) => {

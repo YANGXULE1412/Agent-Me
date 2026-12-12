@@ -689,6 +689,7 @@ impl SessionManager {
     } else if key.provider_id.is_muse() {
       self
         .send_muse_protocol_with_tracking(
+          app,
           key,
           proxy_url.as_ref(),
           &cookie_header,
@@ -763,10 +764,29 @@ impl SessionManager {
     }
   }
 
+  pub(crate) fn should_execute_queued_auto_task(
+    task: &ScheduledTaskRecord,
+    expected_last_run: Option<u64>,
+    now_ms: u64,
+  ) -> bool {
+    task.enabled
+      && task.last_run_at_ms == expected_last_run
+      && is_scheduled_task_due_with_clock(task, now_ms, current_local_clock)
+  }
+
   pub async fn run_scheduled_task_now(
     self: &Arc<Self>,
     app: &AppHandle,
     task_id: &str,
+  ) -> Result<ManagerSnapshot, String> {
+    self.run_scheduled_task_internal(app, task_id, None).await
+  }
+
+  async fn run_scheduled_task_internal(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    task_id: &str,
+    auto_expected_last_run: Option<Option<u64>>,
   ) -> Result<ManagerSnapshot, String> {
     let clean_id = task_id.trim().to_string();
     let Some(_task_run_guard) = ScheduledTaskRunGuard::try_acquire(&clean_id) else {
@@ -781,6 +801,11 @@ impl SessionManager {
         .find(|t| t.id == clean_id)
         .cloned()
         .ok_or_else(|| "未找到对应的定时任务".to_string())?;
+      if let Some(expected_last_run) = auto_expected_last_run {
+        if !Self::should_execute_queued_auto_task(&t, expected_last_run, now_ms()) {
+          return Ok(Self::snapshot_from_locked(&locked));
+        }
+      }
       let allow = t.auto_failover_on_limit && locked.store.settings.auto_failover_enabled;
       let thresh = locked.store.settings.low_quota_alert_threshold_pct;
       (t, allow, thresh)
@@ -1250,7 +1275,7 @@ impl SessionManager {
       return;
     }
     let now = now_ms();
-    let due_ids: Vec<String> = {
+    let due_tasks: Vec<(String, Option<u64>)> = {
       let locked = self.inner.lock().await;
       locked
         .store
@@ -1260,11 +1285,11 @@ impl SessionManager {
           !ScheduledTaskRunGuard::is_running(&t.id)
             && is_scheduled_task_due_with_clock(t, now, current_local_clock)
         })
-        .map(|t| t.id.clone())
+        .map(|t| (t.id.clone(), t.last_run_at_ms))
         .collect()
     };
 
-    if due_ids.is_empty() {
+    if due_tasks.is_empty() {
       SCHEDULE_TICK_BUSY.store(false, Ordering::SeqCst);
       return;
     }
@@ -1272,8 +1297,10 @@ impl SessionManager {
     let mgr = Arc::clone(self);
     let app_h = app.clone();
     tauri::async_runtime::spawn(async move {
-      for id in due_ids {
-        let _ = mgr.run_scheduled_task_now(&app_h, &id).await;
+      for (id, expected_last_run) in due_tasks {
+        let _ = mgr
+          .run_scheduled_task_internal(&app_h, &id, Some(expected_last_run))
+          .await;
       }
       SCHEDULE_TICK_BUSY.store(false, Ordering::SeqCst);
     });
@@ -1522,5 +1549,22 @@ mod scheduler_tests {
     drop(g1);
     assert!(!ScheduledTaskRunGuard::is_running("task-lock-test"));
     assert!(ScheduledTaskRunGuard::try_acquire("task-lock-test").is_some());
+  }
+
+  #[test]
+  fn queued_auto_task_skips_when_already_ran_or_disabled() {
+    let mut t = make_task(ScheduledTaskSchedule::Interval { every_mins: 60 });
+    t.last_run_at_ms = Some(1_000_000);
+    let now = 1_000_000 + 61 * 60_000;
+    assert!(SessionManager::should_execute_queued_auto_task(&t, Some(1_000_000), now));
+
+    // Simulates manual run finishing while the auto task was queued.
+    t.last_run_at_ms = Some(now - 5_000);
+    assert!(!SessionManager::should_execute_queued_auto_task(&t, Some(1_000_000), now));
+
+    // Simulates user disabling the task before lock acquisition.
+    t.last_run_at_ms = Some(1_000_000);
+    t.enabled = false;
+    assert!(!SessionManager::should_execute_queued_auto_task(&t, Some(1_000_000), now));
   }
 }

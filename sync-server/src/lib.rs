@@ -25,6 +25,8 @@ use tokio::sync::mpsc;
 use tower_http::cors::{Any, CorsLayer};
 use uuid::Uuid;
 
+mod browser_relay;
+
 const PASSWORD_PBKDF2_ITERS: u32 = 200_000;
 const MAX_EVENTS_BATCH: usize = 200;
 
@@ -111,9 +113,14 @@ pub struct AppState {
   config: ServerConfig,
   ws_clients: Mutex<HashMap<String, Vec<WsClientHandle>>>,
   next_conn_id: AtomicU64,
+  browser_relay: browser_relay::BrowserRelayHub,
 }
 
 impl AppState {
+  pub fn set_browser_call_timeout_ms_for_test(&self, ms: u64) {
+    self.browser_relay.set_call_timeout_ms_for_test(ms);
+  }
+
   pub fn new(config: ServerConfig) -> Result<Arc<Self>, String> {
     std::fs::create_dir_all(&config.data_dir)
       .map_err(|e| format!("failed to create data dir: {e}"))?;
@@ -184,6 +191,25 @@ impl AppState {
           PRIMARY KEY(user_id, sha256),
           FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
         );
+
+        CREATE TABLE IF NOT EXISTS browser_pairings (
+          user_id TEXT PRIMARY KEY,
+          device_key_hash TEXT UNIQUE NOT NULL,
+          muse_key_hash TEXT UNIQUE NOT NULL,
+          read_only INTEGER NOT NULL DEFAULT 1,
+          background INTEGER NOT NULL DEFAULT 1,
+          updated_at_ms INTEGER NOT NULL,
+          FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
+        );
+
+        CREATE TABLE IF NOT EXISTS browser_pairing_members (
+          user_id TEXT NOT NULL,
+          member_account TEXT NOT NULL,
+          muse_key_hash TEXT NOT NULL UNIQUE,
+          updated_at_ms INTEGER NOT NULL,
+          PRIMARY KEY(user_id, member_account),
+          FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
+        );
         "#,
       )
       .map_err(|e| format!("failed to initialize sqlite schema: {e}"))?;
@@ -194,6 +220,7 @@ impl AppState {
       config,
       ws_clients: Mutex::new(HashMap::new()),
       next_conn_id: AtomicU64::new(1),
+      browser_relay: browser_relay::BrowserRelayHub::default(),
     }))
   }
 
@@ -247,7 +274,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
   let cors = CorsLayer::new()
     .allow_origin(Any)
     .allow_methods(Any)
-    .allow_headers(Any);
+    .allow_headers(Any)
+    .expose_headers([axum::http::header::HeaderName::from_static("mcp-session-id")]);
 
   Router::new()
     .route("/health", get(health_handler))
@@ -263,6 +291,18 @@ pub fn build_router(state: Arc<AppState>) -> Router {
       "/v1/blobs/:sha256",
       get(get_blob_handler).put(put_blob_handler).head(head_blob_handler),
     )
+    .route(
+      "/v1/browser/device/register",
+      post(browser_relay::register_browser_device_handler),
+    )
+    .route("/browser/device/start", post(browser_relay::device_start_handler))
+    .route("/browser/device/poll", post(browser_relay::device_poll_handler))
+    .route("/browser/device/result", post(browser_relay::device_result_handler))
+    .route("/browser/device/stop", post(browser_relay::device_stop_handler))
+    .route("/browser/mcp", post(browser_relay::muse_mcp_handler))
+    .route("/browser/mcp/:caller", post(browser_relay::muse_mcp_caller_handler))
+    .route("/mcp", post(browser_relay::muse_mcp_handler))
+    .route("/mcp/:caller", post(browser_relay::muse_mcp_caller_handler))
     .layer(DefaultBodyLimit::max(max_body))
     .layer(cors)
     .with_state(state)

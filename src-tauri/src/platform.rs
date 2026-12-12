@@ -2954,13 +2954,25 @@ pub async fn delete_desktop_profile(
 
   #[cfg(not(target_os = "macos"))]
   {
-    let _ = (app, parsed);
-    let profile_dir = app_data_dir.join("profiles").join(uuid_str);
-    if profile_dir.exists() {
-      std::fs::remove_dir_all(&profile_dir)
-        .map_err(|e| format!("清理资料目录被占用或失败: {e}"))?;
+    let _ = app;
+    let profiles_root = app_data_dir.join("profiles");
+    let uuid_clean = uuid_str.trim();
+    if uuid_clean.contains('/') || uuid_clean.contains('\\') || uuid_clean.contains("..") {
+      return Err("非法资料目录路径".to_string());
     }
-    Ok(())
+    let profile_dir = profiles_root.join(parsed.hyphenated().to_string());
+    let alt_dir = (uuid_clean != parsed.hyphenated().to_string()).then(|| profiles_root.join(uuid_clean));
+    tokio::task::spawn_blocking(move || {
+      for dir in [Some(profile_dir), alt_dir].into_iter().flatten() {
+        if dir.parent() == Some(profiles_root.as_path()) && dir.exists() {
+          std::fs::remove_dir_all(&dir)
+            .map_err(|e| format!("清理资料目录被占用或失败: {e}"))?;
+        }
+      }
+      Ok(())
+    })
+    .await
+    .map_err(|e| format!("后台清理资料目录任务异常: {e}"))?
   }
 }
 

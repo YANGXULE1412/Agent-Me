@@ -8,15 +8,16 @@ import type {
   ProviderInfo,
   ProxyPool,
   ProxyTestResult,
-  SubscriptionNode,
 } from "../types";
 import {
   localizeAccountAlias,
   localizeProviderName,
+  redactProxyCredentialsInText,
   renderProviderLogo,
   sanitizeProxyDisplay,
   supportsAccountProxy,
 } from "../utils/accountHelpers";
+import { renderRoutePickerTrigger } from "./routePicker";
 
 export interface PoolsPanelParams {
   state: ManagerSnapshot;
@@ -44,33 +45,6 @@ export interface PoolsPanelParams {
     state: ManagerSnapshot,
     acc: AccountRecord
   ) => { poolName: string; pinnedNodeName: string | null } | null;
-}
-
-function getPoolNodeLatency(
-  nodeLatencyMap: Map<string, ProxyPoolSubLatency>,
-  poolId: string,
-  optKey: string
-): ProxyPoolSubLatency | undefined {
-  return nodeLatencyMap.get(`${poolId}:${optKey}`) ?? nodeLatencyMap.get(optKey);
-}
-
-function compareNodeOptionsByLatency<T extends { optKey: string; label: string }>(
-  a: T,
-  b: T,
-  poolId: string,
-  nodeLatencyMap: Map<string, ProxyPoolSubLatency>
-): number {
-  const la = getPoolNodeLatency(nodeLatencyMap, poolId, a.optKey);
-  const lb = getPoolNodeLatency(nodeLatencyMap, poolId, b.optKey);
-  const rank = (lat: ProxyPoolSubLatency | undefined): number => {
-    if (!lat) return 1_000_000;
-    if (lat.ok) return lat.latencyMs;
-    return 2_000_000;
-  };
-  const ra = rank(la);
-  const rb = rank(lb);
-  if (ra !== rb) return ra - rb;
-  return a.label.localeCompare(b.label);
 }
 
 export function renderPoolsPanel(params: PoolsPanelParams): string {
@@ -275,16 +249,20 @@ export function renderPoolsPanel(params: PoolsPanelParams): string {
                     const prov = providerMap.get(acc.providerId);
                     const isLogged = acc.authState === "authenticated";
                     const curPool = acc.proxyPoolId ? poolMap.get(acc.proxyPoolId) : undefined;
+                    const rawNodeId = (acc.proxyPoolNodeId ?? "").trim();
                     const curNodeName = curPool
                       ? resolvePoolNodeDisplayName(curPool, acc.proxyPoolNodeId)
                       : null;
+                    const hasInvalidPinnedNode = Boolean(curPool && rawNodeId && !curNodeName);
                     const currentValue = curPool
                       ? `pool:${curPool.id}|${acc.proxyPoolNodeId ?? ""}`
                       : acc.proxyUrl
                         ? "custom"
                         : "direct";
                     const routeBadge = curPool
-                      ? curNodeName || t("{0}·自动", curPool.name)
+                      ? hasInvalidPinnedNode
+                        ? t("{0} · 失效节点", curPool.name)
+                        : curNodeName || t("{0}·自动", curPool.name)
                       : acc.proxyUrl
                         ? t("独立")
                         : t("直连");
@@ -301,75 +279,19 @@ export function renderPoolsPanel(params: PoolsPanelParams): string {
                           <span class="wx-brand-tag wx-route-badge" title="${escapeHtml(routeBadge)}">${escapeHtml(routeBadge)}</span>
                         </div>
                         <div class="wx-pool-route-controls">
-                          <select class="wx-account-node-select" data-route-provider="${escapeHtml(acc.providerId)}" data-route-uuid="${escapeHtml(acc.uuid)}" ${isAssigning ? "disabled" : ""}>
-                            <option value="direct" ${currentValue === "direct" ? "selected" : ""}>${tHtml("直连")}</option>
-                            ${
-                              currentValue === "custom" && acc.proxyUrl
-                                ? `<option value="custom" selected>${escapeHtml(sanitizeProxyDisplay(acc.proxyUrl))}</option>`
-                                : ""
-                            }
-                            ${pools
-                              .map((pool) => {
-                                const enabledSubNodes: SubscriptionNode[] = (
-                                  pool.subscriptionNodes ?? []
-                                ).filter((n) => n.enabled);
-                                const subItems = enabledSubNodes
-                                  .map((n) => ({
-                                    optKey: n.id,
-                                    optVal: `pool:${pool.id}|${n.id}`,
-                                    label: `[${n.protocol.toUpperCase()}] ${n.name}`,
-                                  }))
-                                  .sort((a, b) =>
-                                    compareNodeOptionsByLatency(a, b, pool.id, nodeLatencyMap)
-                                  );
-                                const manualItems = pool.proxies
-                                  .map((proxyAddr) => ({
-                                    optKey: proxyAddr,
-                                    optVal: `pool:${pool.id}|manual:${proxyAddr}`,
-                                    label: `[手动] ${sanitizeProxyDisplay(proxyAddr)}`,
-                                  }))
-                                  .sort((a, b) =>
-                                    compareNodeOptionsByLatency(a, b, pool.id, nodeLatencyMap)
-                                  );
-                                const autoVal = `pool:${pool.id}|`;
-                                return `
-                                  <optgroup label="${escapeHtml(pool.name)}">
-                                    <option value="${escapeHtml(autoVal)}" ${currentValue === autoVal ? "selected" : ""}>${tHtml("自动 · {0}", escapeHtml(pool.name))}</option>
-                                    ${subItems
-                                      .map((item) => {
-                                        const lat = getPoolNodeLatency(
-                                          nodeLatencyMap,
-                                          pool.id,
-                                          item.optKey
-                                        );
-                                        const latSuffix = lat
-                                          ? lat.ok
-                                            ? ` · ${lat.latencyMs}ms`
-                                            : ` · ✕`
-                                          : "";
-                                        return `<option value="${escapeHtml(item.optVal)}" ${currentValue === item.optVal ? "selected" : ""}>${escapeHtml(item.label + latSuffix)}</option>`;
-                                      })
-                                      .join("")}
-                                    ${manualItems
-                                      .map((item) => {
-                                        const lat = getPoolNodeLatency(
-                                          nodeLatencyMap,
-                                          pool.id,
-                                          item.optKey
-                                        );
-                                        const latSuffix = lat
-                                          ? lat.ok
-                                            ? ` · ${lat.latencyMs}ms`
-                                            : ` · ✕`
-                                          : "";
-                                        return `<option value="${escapeHtml(item.optVal)}" ${currentValue === item.optVal ? "selected" : ""}>${escapeHtml(item.label + latSuffix)}</option>`;
-                                      })
-                                      .join("")}
-                                  </optgroup>
-                                `;
-                              })
-                              .join("")}
-                          </select>
+                          ${renderRoutePickerTrigger({
+                            kind: "pools-account",
+                            providerId: acc.providerId,
+                            uuid: acc.uuid,
+                            currentValue,
+                            pools,
+                            nodeLatencyMap,
+                            directLabel: t("直连"),
+                            customLabel: acc.proxyUrl ? sanitizeProxyDisplay(acc.proxyUrl) : undefined,
+                            hasInvalidPinnedNode,
+                            disabled: isAssigning,
+                            extraClass: "wx-account-route-trigger",
+                          })}
                           <button class="wx-pool-icon-btn ${isTestingIp ? "spinning" : ""}" data-test-account-route="${escapeHtml(keyStr)}" title="${tHtml("测速并查看当前出口 IP")}" type="button" ${isAssigning || isTestingIp ? "disabled" : ""}>${ICON_GAUGE}</button>
                         </div>
                         ${
@@ -377,10 +299,10 @@ export function renderPoolsPanel(params: PoolsPanelParams): string {
                             ? `<div class="wx-pools-status ${ipRes.ok ? "ok" : "err"}">${escapeHtml(
                                 ipRes.ok
                                   ? `${ipRes.latencyMs}ms${ipRes.exitLocation ? ` · ${ipRes.exitLocation}` : ""}${ipRes.exitIp ? ` · ${ipRes.exitIp}` : ""}`
-                                  : tBackend(ipRes.message)
+                                  : redactProxyCredentialsInText(tBackend(ipRes.message))
                               )}</div>`
                             : fb
-                              ? `<div class="wx-pools-status ${fb.ok ? "ok" : "err"}">${escapeHtml(tBackend(fb.text))}</div>`
+                              ? `<div class="wx-pools-status ${fb.ok ? "ok" : "err"}">${escapeHtml(redactProxyCredentialsInText(tBackend(fb.text)))}</div>`
                               : ""
                         }
                       </div>

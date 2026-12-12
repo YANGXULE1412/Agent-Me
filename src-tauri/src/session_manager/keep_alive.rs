@@ -390,21 +390,6 @@ impl SessionManager {
         if !scope_matches_account(&scope, &key, acc.keep_ready) {
           continue;
         }
-        let state_opt = locked.muse_vm_keep_alive_state.get(&key);
-        let vm_due = force_vm_all || should_run_muse_vm_keep_alive_state(state_opt, now);
-        // For keep_ready Muse accounts, maintain their active send WebSocket/Noise channel even between VM lease checks.
-        if !vm_due && !acc.keep_ready {
-          continue;
-        }
-        let Some(spec) = resolve_provider(&key.provider_id) else {
-          continue;
-        };
-        if !spec.info.enabled {
-          continue;
-        }
-        let Ok(entry_url) = Url::parse(&spec.info.entry_url) else {
-          continue;
-        };
         let proxy_url = match Self::resolve_account_effective_proxy_strict(&locked.store, acc) {
           Ok(p) => p,
           Err(err) => {
@@ -417,6 +402,26 @@ impl SessionManager {
             proxy_failed.push((key, acc.keep_ready, err));
             continue;
           }
+        };
+        let state_opt = locked.muse_vm_keep_alive_state.get(&key);
+        let cur_fp = Self::proxy_url_fingerprint(proxy_url.as_ref());
+        let route_changed = state_opt.is_none_or(|s| s.route_fingerprint.as_deref() != Some(cur_fp.as_str()));
+        let vm_due = force_vm_all
+          || route_changed
+          || (acc.keep_ready && !state_opt.is_some_and(|s| s.vm_ready) && state_opt.is_none_or(|s| now >= s.next_retry_after_ms))
+          || should_run_muse_vm_keep_alive_state(state_opt, now);
+        // For keep_ready Muse accounts, maintain their active send WebSocket/Noise channel even between VM lease checks.
+        if !vm_due && !acc.keep_ready {
+          continue;
+        }
+        let Some(spec) = resolve_provider(&key.provider_id) else {
+          continue;
+        };
+        if !spec.info.enabled {
+          continue;
+        }
+        let Ok(entry_url) = Url::parse(&spec.info.entry_url) else {
+          continue;
         };
         #[cfg(desktop)]
         let warm_label = locked
@@ -441,6 +446,10 @@ impl SessionManager {
       for (k, is_kr, err) in &proxy_failed {
         let entry = locked.muse_vm_keep_alive_state.entry(k.clone()).or_default();
         entry.last_attempt_ms = now;
+        entry.vm_ready = false;
+        entry.channel_ready = false;
+        entry.channel_last_verified_ms = 0;
+        entry.route_fingerprint = None;
         record_muse_vm_keep_alive_outcome(entry, now, false);
         if *is_kr {
           locked.keep_ready_errors.insert(k.clone(), err.clone());
@@ -452,6 +461,7 @@ impl SessionManager {
           entry.last_attempt_ms = now;
         }
       }
+      out.sort_by_key(|t| std::cmp::Reverse(t.keep_ready));
       (out, proxy_failed)
     };
 
@@ -463,8 +473,19 @@ impl SessionManager {
       return 0;
     }
 
-    let results: Vec<(AccountKey, bool, bool, bool, Option<String>)> = stream::iter(targets)
+    struct MuseVmOutcome {
+      key: AccountKey,
+      keep_ready_gen: u64,
+      route_fp: String,
+      vm_ok: Option<bool>,
+      channel_ok: bool,
+      still_keep_ready: bool,
+      err: Option<String>,
+    }
+
+    let results: Vec<MuseVmOutcome> = stream::iter(targets)
       .map(|t| async move {
+        let route_fp = Self::proxy_url_fingerprint(t.proxy_url.as_ref());
         let base_specs = match self
           .read_cookie_specs_for_vault(app, &t.key, &t.allowed_hosts, &t.entry_url)
           .await
@@ -472,12 +493,30 @@ impl SessionManager {
           Some(specs) => specs,
           None => match cookie_vault::load_account_cookies(&t.app_data_dir, &t.key) {
             Some(entry) => entry.cookies,
-            None => return (t.key, t.vm_due, false, t.keep_ready, Some("缺少 Muse 登录 Cookie".to_string())),
+            None => {
+              return MuseVmOutcome {
+                key: t.key,
+                keep_ready_gen: t.keep_ready_gen,
+                route_fp,
+                vm_ok: t.vm_due.then_some(false),
+                channel_ok: false,
+                still_keep_ready: t.keep_ready,
+                err: Some("缺少 Muse 登录 Cookie".to_string()),
+              };
+            }
           },
         };
         let cookie_header = cookie_vault::cookie_specs_to_header(&base_specs, "muse.ai");
         if cookie_header.is_empty() {
-          return (t.key, t.vm_due, false, t.keep_ready, Some("缺少 Muse 登录 Cookie".to_string()));
+          return MuseVmOutcome {
+            key: t.key,
+            keep_ready_gen: t.keep_ready_gen,
+            route_fp,
+            vm_ok: t.vm_due.then_some(false),
+            channel_ok: false,
+            still_keep_ready: t.keep_ready,
+            err: Some("缺少 Muse 登录 Cookie".to_string()),
+          };
         }
         let still_keep_ready = if t.keep_ready {
           let locked = self.inner.lock().await;
@@ -492,8 +531,9 @@ impl SessionManager {
           false
         };
         if still_keep_ready {
-          crate::protocol_muse::sync_muse_priority_account_pool_key(
+          crate::protocol_muse::sync_muse_priority_account_pool_key_gen(
             &t.key.uuid,
+            t.keep_ready_gen,
             Some(&cookie_header),
             t.proxy_url.as_ref(),
           );
@@ -550,7 +590,15 @@ impl SessionManager {
         }
         #[cfg(not(desktop))]
         let _ = t.warm_label;
-        (t.key, t.vm_due, overall_ok, still_keep_ready, last_err)
+        MuseVmOutcome {
+          key: t.key,
+          keep_ready_gen: t.keep_ready_gen,
+          route_fp,
+          vm_ok: t.vm_due.then_some(vm_ok),
+          channel_ok,
+          still_keep_ready,
+          err: last_err,
+        }
       })
       .buffer_unordered(4)
       .collect()
@@ -561,32 +609,74 @@ impl SessionManager {
     let snap_opt = {
       let mut locked = self.inner.lock().await;
       let mut status_changed = !proxy_failed_keys.is_empty();
-      for (key, vm_due, ok, still_kr, err_opt) in results {
-        if vm_due || !ok {
-          let entry = locked.muse_vm_keep_alive_state.entry(key.clone()).or_default();
-          record_muse_vm_keep_alive_outcome(entry, done_at, ok);
+      for res in results {
+        let cur_gen = locked.account_keep_ready_gen.get(&res.key).copied().unwrap_or(0);
+        let cur_acc = locked
+          .store
+          .accounts
+          .iter()
+          .find(|a| a.provider_id == res.key.provider_id && a.uuid == res.key.uuid)
+          .cloned();
+        let Some(cur_acc) = cur_acc else {
+          continue;
+        };
+        if cur_gen != res.keep_ready_gen || (res.still_keep_ready && !cur_acc.keep_ready) {
+          // Stale probe from an earlier keep_ready/proxy generation; ignore completely.
+          continue;
         }
-        if still_kr {
-          let is_still_current = locked
-            .store
-            .accounts
-            .iter()
-            .any(|a| a.provider_id == key.provider_id && a.uuid == key.uuid && a.keep_ready);
-          if is_still_current {
-            if ok {
-              if locked.keep_ready_errors.remove(&key).is_some() {
-                status_changed = true;
-              }
-              locked.keep_ready_waiting_reasons.remove(&key);
-            } else if let Some(err) = err_opt {
-              if locked.keep_ready_errors.get(&key) != Some(&err) {
-                locked.keep_ready_errors.insert(key.clone(), err);
-                status_changed = true;
-              }
+        if !res.still_keep_ready && cur_acc.keep_ready {
+          continue;
+        }
+        let cur_fp = Self::account_route_fingerprint_locked(&locked.store, &cur_acc);
+        let was_ready = Self::is_lightweight_muse_channel_ready(
+          locked.muse_vm_keep_alive_state.get(&res.key),
+          cur_fp.as_deref(),
+          done_at,
+        );
+        let overall_ok = res.vm_ok.unwrap_or(true) && res.channel_ok;
+        let entry = locked.muse_vm_keep_alive_state.entry(res.key.clone()).or_default();
+        if entry.route_fingerprint.as_deref() != Some(res.route_fp.as_str()) {
+          entry.vm_ready = false;
+          entry.channel_ready = false;
+          entry.channel_last_verified_ms = 0;
+          entry.route_fingerprint = Some(res.route_fp.clone());
+        }
+        if let Some(v_ok) = res.vm_ok {
+          entry.vm_ready = v_ok;
+          record_muse_vm_keep_alive_outcome(entry, done_at, overall_ok);
+        } else if !overall_ok {
+          record_muse_vm_keep_alive_outcome(entry, done_at, false);
+        }
+        if res.still_keep_ready {
+          entry.channel_ready = res.channel_ok;
+          if res.channel_ok {
+            entry.channel_last_verified_ms = done_at;
+          } else {
+            entry.channel_last_verified_ms = 0;
+          }
+          let now_ready = Self::is_lightweight_muse_channel_ready(
+            Some(entry),
+            cur_fp.as_deref(),
+            done_at,
+          );
+          if was_ready != now_ready {
+            status_changed = true;
+          }
+          if overall_ok {
+            if locked.keep_ready_errors.remove(&res.key).is_some() {
+              status_changed = true;
+            }
+            if locked.keep_ready_waiting_reasons.remove(&res.key).is_some() {
+              status_changed = true;
+            }
+          } else if let Some(err) = res.err {
+            if locked.keep_ready_errors.get(&res.key) != Some(&err) {
+              locked.keep_ready_errors.insert(res.key.clone(), err);
+              status_changed = true;
             }
           }
         }
-        if ok {
+        if overall_ok {
           warmed_count += 1;
         }
       }

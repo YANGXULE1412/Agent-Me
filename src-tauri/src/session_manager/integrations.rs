@@ -1,5 +1,23 @@
 use super::*;
 
+#[cfg(windows)]
+enum WindowsBuiltinRebuildOutcome {
+  NoTabs,
+  Succeeded {
+    rebuilt_count: usize,
+  },
+  PartialFailure {
+    rebuilt_count: usize,
+    failed_count: usize,
+    first_error: String,
+  },
+  AllFailed {
+    failed_count: usize,
+    first_error: String,
+  },
+  Superseded,
+}
+
 impl SessionManager {
   #[cfg(desktop)]
   pub async fn get_browser_bridge_status(&self) -> crate::storage::BrowserBridgeStatus {
@@ -145,6 +163,7 @@ impl SessionManager {
   pub(super) fn builtin_browser_state_from_locked(
     locked: &InnerState,
   ) -> crate::builtin_browser::BuiltinBrowserState {
+    Self::revoke_invalid_muse_share(locked);
     let active_tab = locked
       .builtin_browser_active_tab_id
       .as_deref()
@@ -168,11 +187,209 @@ impl SessionManager {
         .map(|t| t.url.clone())
         .unwrap_or_else(|| crate::builtin_browser::DEFAULT_BUILTIN_BROWSER_URL.to_string()),
       title: active_tab.map(|t| t.title.clone()).unwrap_or_default(),
-      ready: active_tab.is_some(),
+      ready: active_tab.is_some() && locked.builtin_browser_proxy_blocked_error.is_none(),
       active_tab_id: active_tab.map(|t| t.id.clone()).unwrap_or_default(),
       tabs,
       proxy_mode: locked.store.settings.builtin_browser_proxy_mode.clone(),
+      muse_sharing: Self::muse_share_connected_for_active_tab(locked),
+      muse_plugin_status: Some(Self::muse_plugin_status_from_locked(locked)),
+      proxy_blocked_error: locked.builtin_browser_proxy_blocked_error.clone(),
+      recoverable_tabs: locked.builtin_browser_recoverable_tabs.clone(),
     }
+  }
+
+  #[cfg(desktop)]
+  fn close_webview_labels(app: &AppHandle, labels: &[String]) {
+    for lbl in labels {
+      if let Some(wv) = app.get_webview(lbl) {
+        let _ = wv.hide();
+        let _ = wv.close();
+      }
+    }
+  }
+
+  #[cfg(desktop)]
+  fn block_builtin_browser_tabs_locked(
+    app: &AppHandle,
+    locked: &mut InnerState,
+    err: &str,
+  ) -> Vec<String> {
+    let old_tabs = std::mem::take(&mut locked.builtin_browser_tabs);
+    let mut closed_labels = Vec::with_capacity(old_tabs.len());
+    for tab in old_tabs {
+      closed_labels.push(tab.label);
+      if !locked
+        .builtin_browser_blocked_tabs
+        .iter()
+        .any(|(u, _)| u == &tab.url)
+      {
+        locked.builtin_browser_blocked_tabs.push((tab.url, tab.title));
+      }
+    }
+    locked.builtin_browser_active_tab_id = None;
+    locked.builtin_browser_proxy_blocked_error = Some(err.to_string());
+    locked.builtin_browser_applied_proxy = Some("__proxy_blocked__".to_string());
+    Self::apply_desktop_layout_locked(app, locked);
+    closed_labels
+  }
+
+  #[cfg(desktop)]
+  async fn restore_blocked_builtin_browser_tabs(
+    &self,
+    app: &AppHandle,
+    proxy_url: Option<&Url>,
+    rebuild_seq: Option<u64>,
+  ) {
+    let (blocked_tabs, rect, dir, zoom) = {
+      let locked = self.inner.lock().await;
+      if let Some(expected) = rebuild_seq {
+        if self.builtin_browser_proxy_rebuild_seq.load(Ordering::SeqCst) != expected {
+          return;
+        }
+      }
+      if locked.builtin_browser_blocked_tabs.is_empty() {
+        return;
+      }
+      (
+        locked.builtin_browser_blocked_tabs.clone(),
+        locked.builtin_browser_rect,
+        locked.app_data_dir.clone(),
+        self.ui_zoom_factor(),
+      )
+    };
+    let (px, py, pw, ph) = rect.unwrap_or((420.0, 52.0, 760.0, 680.0));
+    let mut restored_urls: HashSet<String> = HashSet::new();
+    let mut failed_items: Vec<crate::builtin_browser::BuiltinBrowserRecoverableTab> = Vec::new();
+    let mut first_err: Option<String> = None;
+
+    for (target_u, target_title) in blocked_tabs {
+      if let Some(expected) = rebuild_seq {
+        if self.builtin_browser_proxy_rebuild_seq.load(Ordering::SeqCst) != expected {
+          return;
+        }
+      }
+      let (tab_id, tab_label) = {
+        let mut locked = self.inner.lock().await;
+        let seq = locked.builtin_browser_next_tab_seq.max(1);
+        locked.builtin_browser_next_tab_seq = seq + 1;
+        let tid = format!("tab_{seq}");
+        let lbl = format!("builtin_browser_tab_{seq}");
+        locked.builtin_browser_tabs.push(BuiltinBrowserTabEntry {
+          id: tid.clone(),
+          label: lbl.clone(),
+          url: target_u.clone(),
+          title: target_title.clone(),
+        });
+        if locked.builtin_browser_active_tab_id.is_none() {
+          locked.builtin_browser_active_tab_id = Some(tid.clone());
+        }
+        (tid, lbl)
+      };
+      let mut created_err = None;
+      #[cfg(windows)]
+      {
+        for attempt in 0..4u32 {
+          match crate::builtin_browser::create_builtin_browser_tab_webview(
+            app,
+            &dir,
+            &tab_id,
+            &tab_label,
+            tauri::LogicalPosition::new(px.max(0.0), py.max(0.0)),
+            tauri::LogicalSize::new(pw.max(41.0), ph.max(41.0)),
+            Some(&target_u),
+            proxy_url,
+            zoom,
+          )
+          .await
+          {
+            Ok(_) => {
+              created_err = None;
+              break;
+            }
+            Err(err) => {
+              if attempt < 3 && platform::windows_webview_options_in_use_msg(&err) {
+                tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+                continue;
+              }
+              created_err = Some(err);
+              break;
+            }
+          }
+        }
+      }
+      #[cfg(not(windows))]
+      {
+        if let Err(err) = crate::builtin_browser::create_builtin_browser_tab_webview(
+          app,
+          &dir,
+          &tab_id,
+          &tab_label,
+          tauri::LogicalPosition::new(px.max(0.0), py.max(0.0)),
+          tauri::LogicalSize::new(pw.max(41.0), ph.max(41.0)),
+          Some(&target_u),
+          proxy_url,
+          zoom,
+        )
+        .await
+        {
+          created_err = Some(err);
+        }
+      }
+      if let Some(err) = created_err {
+        if first_err.is_none() {
+          first_err = Some(err.clone());
+        }
+        let rec_seq = {
+          let mut locked = self.inner.lock().await;
+          locked.builtin_browser_tabs.retain(|t| t.id != tab_id);
+          if locked.builtin_browser_active_tab_id.as_deref() == Some(tab_id.as_str()) {
+            locked.builtin_browser_active_tab_id =
+              locked.builtin_browser_tabs.first().map(|t| t.id.clone());
+          }
+          let s = locked.builtin_browser_next_tab_seq.max(1);
+          locked.builtin_browser_next_tab_seq = s + 1;
+          s
+        };
+        failed_items.push(crate::builtin_browser::BuiltinBrowserRecoverableTab {
+          id: format!("rec_{rec_seq}"),
+          url: target_u,
+          title: target_title,
+          error: err,
+        });
+      } else {
+        restored_urls.insert(target_u);
+      }
+    }
+
+    let (bb_state, err_snap) = {
+      let mut locked = self.inner.lock().await;
+      locked
+        .builtin_browser_blocked_tabs
+        .retain(|(u, _)| !restored_urls.contains(u) && !failed_items.iter().any(|f| &f.url == u));
+      for item in failed_items {
+        if let Some(existing) = locked
+          .builtin_browser_recoverable_tabs
+          .iter_mut()
+          .find(|r| r.url == item.url)
+        {
+          existing.error = item.error;
+        } else {
+          locked.builtin_browser_recoverable_tabs.push(item);
+        }
+      }
+      locked.builtin_browser_proxy_blocked_error = None;
+      locked.builtin_browser_applied_proxy = proxy_url.map(|u| u.to_string());
+      let es = first_err.map(|err| {
+        locked.notice = Some(format!("内置浏览器恢复标签页部分失败：{err}"));
+        Self::snapshot_from_locked(&locked)
+      });
+      Self::apply_desktop_layout_locked(app, &locked);
+      (Self::builtin_browser_state_from_locked(&locked), es)
+    };
+    if let Some(snap) = err_snap {
+      self.emit_snapshot(app, &snap);
+    }
+    let _ = app.emit_to("manager", "builtin-browser-state", &bb_state);
   }
 
   #[cfg(desktop)]
@@ -332,7 +549,7 @@ impl SessionManager {
       .builtin_browser_proxy_rebuild_seq
       .fetch_add(1, Ordering::SeqCst)
       + 1;
-    let (is_follow, proxy_res, labels, needs_windows_rebuild) = {
+    let (is_follow, proxy_res, labels, needs_rebuild, has_blocked) = {
       let locked = self.inner.lock().await;
       let follow = locked
         .store
@@ -340,7 +557,9 @@ impl SessionManager {
         .builtin_browser_proxy_mode
         .trim()
         .eq_ignore_ascii_case("active_account");
-      if !follow || locked.builtin_browser_tabs.is_empty() {
+      let has_live = !locked.builtin_browser_tabs.is_empty();
+      let has_blocked = !locked.builtin_browser_blocked_tabs.is_empty();
+      if !follow || (!has_live && !has_blocked) {
         return;
       }
       let active_key = locked.active_slot.as_ref().map(|s| &s.account_key);
@@ -348,56 +567,98 @@ impl SessionManager {
       let desired_str = match &proxy_res {
         Ok(Some(u)) => Some(u.to_string()),
         Ok(None) => None,
-        Err(_) => Some("__proxy_error__".to_string()),
+        Err(_) => Some("__proxy_blocked__".to_string()),
       };
-      let changed = locked.builtin_browser_applied_proxy != desired_str;
+      let changed = locked.builtin_browser_applied_proxy != desired_str
+        || locked.builtin_browser_proxy_blocked_error.is_some();
       let labs: Vec<String> = locked
         .builtin_browser_tabs
         .iter()
         .map(|t| t.label.clone())
         .collect();
-      (follow, proxy_res, labs, changed)
+      (follow, proxy_res, labs, changed, has_blocked)
     };
-    if !is_follow || !needs_windows_rebuild {
+    if !is_follow || !needs_rebuild {
       return;
     }
     let proxy_opt = match proxy_res {
       Ok(p) => p,
       Err(err) => {
-        let snap = {
+        let block_msg = format!("内置浏览器切换账号代理失败，已阻断旧标签联网：{err}");
+        let (closed_labels, snap, bb_state) = {
           let mut locked = self.inner.lock().await;
-          locked.builtin_browser_applied_proxy = None;
-          locked.notice = Some(format!("内置浏览器切换账号代理失败，已阻止直连：{err}"));
-          Self::snapshot_from_locked(&locked)
+          let closed = Self::block_builtin_browser_tabs_locked(app, &mut locked, &block_msg);
+          locked.notice = Some(block_msg);
+          (
+            closed,
+            Self::snapshot_from_locked(&locked),
+            Self::builtin_browser_state_from_locked(&locked),
+          )
         };
+        Self::close_webview_labels(app, &closed_labels);
         self.emit_snapshot(app, &snap);
+        let _ = app.emit_to("manager", "builtin-browser-state", &bb_state);
         return;
       }
     };
+
+    if has_blocked && labels.is_empty() {
+      self
+        .restore_blocked_builtin_browser_tabs(app, proxy_opt.as_ref(), Some(rebuild_seq))
+        .await;
+      return;
+    }
+
     #[cfg(target_os = "macos")]
     {
-      for lbl in labels {
-        if let Some(wv) = app.get_webview(&lbl) {
+      for lbl in &labels {
+        if let Some(wv) = app.get_webview(lbl) {
           if let Err(err) = crate::platform::configure_desktop_proxy(&wv, proxy_opt.clone()).await {
-            let mut locked = self.inner.lock().await;
-            locked.builtin_browser_applied_proxy = None;
-            locked.notice = Some(format!("内置浏览器应用代理失败：{err}"));
+            let block_msg = format!("内置浏览器应用代理失败，已阻断旧标签联网：{err}");
+            let (closed_labels, snap, bb_state) = {
+              let mut locked = self.inner.lock().await;
+              let closed = Self::block_builtin_browser_tabs_locked(app, &mut locked, &block_msg);
+              locked.notice = Some(block_msg);
+              (
+                closed,
+                Self::snapshot_from_locked(&locked),
+                Self::builtin_browser_state_from_locked(&locked),
+              )
+            };
+            Self::close_webview_labels(app, &closed_labels);
+            self.emit_snapshot(app, &snap);
+            let _ = app.emit_to("manager", "builtin-browser-state", &bb_state);
             return;
           }
           break;
         }
       }
       if self.builtin_browser_proxy_rebuild_seq.load(Ordering::SeqCst) == rebuild_seq {
-        let mut locked = self.inner.lock().await;
-        locked.builtin_browser_applied_proxy = proxy_opt.map(|u| u.to_string());
+        let bb_state = {
+          let mut locked = self.inner.lock().await;
+          locked.builtin_browser_proxy_blocked_error = None;
+          locked.builtin_browser_applied_proxy = proxy_opt.as_ref().map(|u| u.to_string());
+          Self::builtin_browser_state_from_locked(&locked)
+        };
+        let _ = app.emit_to("manager", "builtin-browser-state", &bb_state);
+        if has_blocked {
+          self
+            .restore_blocked_builtin_browser_tabs(app, proxy_opt.as_ref(), Some(rebuild_seq))
+            .await;
+        }
       }
     }
     #[cfg(windows)]
     {
       let _ = labels;
-      self
+      let _ = self
         .rebuild_windows_builtin_browser_tabs(app, proxy_opt.as_ref(), rebuild_seq)
         .await;
+      if has_blocked {
+        self
+          .restore_blocked_builtin_browser_tabs(app, proxy_opt.as_ref(), Some(rebuild_seq))
+          .await;
+      }
     }
     #[cfg(not(any(target_os = "macos", windows)))]
     let _ = (app, proxy_opt, labels, rebuild_seq);
@@ -409,13 +670,14 @@ impl SessionManager {
     app: &AppHandle,
     proxy_url: Option<&Url>,
     rebuild_seq: u64,
-  ) {
+  ) -> WindowsBuiltinRebuildOutcome {
     let (old_tabs, active_prev_id, rect, dir, zoom) = {
       let locked = self.inner.lock().await;
-      if self.builtin_browser_proxy_rebuild_seq.load(Ordering::SeqCst) != rebuild_seq
-        || locked.builtin_browser_tabs.is_empty()
-      {
-        return;
+      if self.builtin_browser_proxy_rebuild_seq.load(Ordering::SeqCst) != rebuild_seq {
+        return WindowsBuiltinRebuildOutcome::Superseded;
+      }
+      if locked.builtin_browser_tabs.is_empty() {
+        return WindowsBuiltinRebuildOutcome::NoTabs;
       }
       (
         locked.builtin_browser_tabs.clone(),
@@ -428,7 +690,7 @@ impl SessionManager {
     let mut scroll_positions: Vec<(f64, f64)> = Vec::with_capacity(old_tabs.len());
     for tab in &old_tabs {
       if self.builtin_browser_proxy_rebuild_seq.load(Ordering::SeqCst) != rebuild_seq {
-        return;
+        return WindowsBuiltinRebuildOutcome::Superseded;
       }
       let pos = if let Some(wv) = app.get_webview(&tab.label) {
         crate::builtin_browser::eval_webview_json(
@@ -451,7 +713,7 @@ impl SessionManager {
       scroll_positions.push(pos);
     }
     if self.builtin_browser_proxy_rebuild_seq.load(Ordering::SeqCst) != rebuild_seq {
-      return;
+      return WindowsBuiltinRebuildOutcome::Superseded;
     }
     for tab in &old_tabs {
       if let Some(wv) = app.get_webview(&tab.label) {
@@ -461,9 +723,11 @@ impl SessionManager {
     }
     let (px, py, pw, ph) = rect.unwrap_or((420.0, 52.0, 760.0, 680.0));
     let mut rebuilt: Vec<BuiltinBrowserTabEntry> = Vec::with_capacity(old_tabs.len());
-    let mut recoverable: Vec<(String, String)> = Vec::new();
+    let mut recoverable: Vec<crate::builtin_browser::BuiltinBrowserRecoverableTab> = Vec::new();
     let mut next_active = None;
     let mut restore_targets: Vec<(String, f64, f64)> = Vec::new();
+    let mut migrated_labels: Vec<(String, String)> = Vec::new();
+    let mut failed_tab_ids: Vec<String> = Vec::new();
     let mut first_err: Option<String> = None;
 
     let close_created_orphans = |tabs: &[BuiltinBrowserTabEntry]| {
@@ -478,7 +742,7 @@ impl SessionManager {
     for (idx, tab) in old_tabs.into_iter().enumerate() {
       if self.builtin_browser_proxy_rebuild_seq.load(Ordering::SeqCst) != rebuild_seq {
         close_created_orphans(&rebuilt);
-        return;
+        return WindowsBuiltinRebuildOutcome::Superseded;
       }
       let seq = {
         let mut locked = self.inner.lock().await;
@@ -486,19 +750,21 @@ impl SessionManager {
         locked.builtin_browser_next_tab_seq = s + 1;
         s
       };
-      let new_id = format!("tab_{seq}");
+      let preserved_id = tab.id.clone();
       let new_label = format!("builtin_browser_tab_{seq}");
       let (sx, sy) = scroll_positions.get(idx).copied().unwrap_or((0.0, 0.0));
-      let mut created_ok = false;
+      let mut tab_err: Option<String> = None;
       for attempt in 0..4u32 {
+        #[cfg(not(windows))]
+        let _ = attempt;
         if self.builtin_browser_proxy_rebuild_seq.load(Ordering::SeqCst) != rebuild_seq {
           close_created_orphans(&rebuilt);
-          return;
+          return WindowsBuiltinRebuildOutcome::Superseded;
         }
         match crate::builtin_browser::create_builtin_browser_tab_webview(
           app,
           &dir,
-          &new_id,
+          &preserved_id,
           &new_label,
           tauri::LogicalPosition::new(px.max(0.0), py.max(0.0)),
           tauri::LogicalSize::new(pw.max(41.0), ph.max(41.0)),
@@ -509,7 +775,7 @@ impl SessionManager {
         .await
         {
           Ok(_) => {
-            created_ok = true;
+            tab_err = None;
             break;
           }
           Err(err) => {
@@ -517,13 +783,12 @@ impl SessionManager {
               tokio::time::sleep(std::time::Duration::from_millis(80)).await;
               continue;
             }
-            if first_err.is_none() {
-              first_err = Some(err);
-            }
+            tab_err = Some(err);
             break;
           }
         }
       }
+      let created_ok = tab_err.is_none();
       if self.builtin_browser_proxy_rebuild_seq.load(Ordering::SeqCst) != rebuild_seq {
         if created_ok {
           if let Some(wv) = app.get_webview(&new_label) {
@@ -532,51 +797,103 @@ impl SessionManager {
           }
         }
         close_created_orphans(&rebuilt);
-        return;
+        return WindowsBuiltinRebuildOutcome::Superseded;
       }
       if created_ok {
-        if active_prev_id.as_deref() == Some(tab.id.as_str()) {
-          next_active = Some(new_id.clone());
+        if active_prev_id.as_deref() == Some(preserved_id.as_str()) {
+          next_active = Some(preserved_id.clone());
         }
         if sx > 2.0 || sy > 2.0 {
           restore_targets.push((new_label.clone(), sx, sy));
         }
+        migrated_labels.push((preserved_id.clone(), new_label.clone()));
         rebuilt.push(BuiltinBrowserTabEntry {
-          id: new_id,
+          id: preserved_id,
           label: new_label,
           url: tab.url,
           title: tab.title,
         });
       } else {
-        recoverable.push((tab.url, tab.title));
+        failed_tab_ids.push(preserved_id);
+        let err_msg = tab_err.unwrap_or_else(|| "重建标签页失败".to_string());
+        if first_err.is_none() {
+          first_err = Some(err_msg.clone());
+        }
+        recoverable.push(crate::builtin_browser::BuiltinBrowserRecoverableTab {
+          id: format!("rec_{seq}"),
+          url: tab.url,
+          title: tab.title,
+          error: err_msg,
+        });
       }
     }
-    let (bb_state, err_snap) = {
+    let rebuilt_count = rebuilt.len();
+    let failed_count = recoverable.len();
+    let (outcome, bb_state, err_snap) = {
       let mut locked = self.inner.lock().await;
       if self.builtin_browser_proxy_rebuild_seq.load(Ordering::SeqCst) != rebuild_seq {
         drop(locked);
         close_created_orphans(&rebuilt);
-        return;
+        return WindowsBuiltinRebuildOutcome::Superseded;
       }
       locked.builtin_browser_tabs = rebuilt;
-      locked.builtin_browser_recoverable_tabs = recoverable.clone();
+      Self::migrate_muse_tab_labels_locked(&mut locked, &migrated_labels);
+      for failed_tid in &failed_tab_ids {
+        Self::forget_muse_tab(&mut locked, failed_tid);
+        Self::forget_plugin_tab_locked(&mut locked, failed_tid);
+      }
+      locked.builtin_browser_proxy_blocked_error = None;
+      for item in recoverable {
+        if let Some(existing) = locked
+          .builtin_browser_recoverable_tabs
+          .iter_mut()
+          .find(|r| r.url == item.url)
+        {
+          existing.error = item.error;
+          if !item.title.trim().is_empty() {
+            existing.title = item.title;
+          }
+        } else {
+          locked.builtin_browser_recoverable_tabs.push(item);
+        }
+      }
       locked.builtin_browser_active_tab_id = next_active.or_else(|| {
         locked.builtin_browser_tabs.first().map(|t| t.id.clone())
       });
-      locked.builtin_browser_applied_proxy = if first_err.is_none() {
-        proxy_url.map(|u| u.to_string())
+      let outcome = if let Some(err_msg) = first_err {
+        if rebuilt_count == 0 {
+          locked.builtin_browser_applied_proxy = Some("__proxy_error__".to_string());
+          locked.notice = Some(format!(
+            "内置浏览器重建全部失败（已保留 {failed_count} 个待恢复标签）：{err_msg}"
+          ));
+          WindowsBuiltinRebuildOutcome::AllFailed {
+            failed_count,
+            first_error: err_msg,
+          }
+        } else {
+          locked.builtin_browser_applied_proxy = proxy_url.map(|u| u.to_string());
+          locked.notice = Some(format!(
+            "内置浏览器重建部分失败（成功 {rebuilt_count} 个，待恢复 {failed_count} 个）：{err_msg}"
+          ));
+          WindowsBuiltinRebuildOutcome::PartialFailure {
+            rebuilt_count,
+            failed_count,
+            first_error: err_msg,
+          }
+        }
       } else {
-        None
+        locked.builtin_browser_applied_proxy = proxy_url.map(|u| u.to_string());
+        WindowsBuiltinRebuildOutcome::Succeeded { rebuilt_count }
       };
-      let es = if let Some(ref err) = first_err {
-        locked.notice = Some(format!("内置浏览器重建部分失败（已保留可恢复标签）：{err}"));
+      let es = if !matches!(outcome, WindowsBuiltinRebuildOutcome::Succeeded { .. }) {
         Some(Self::snapshot_from_locked(&locked))
       } else {
         None
       };
       Self::apply_desktop_layout_locked(app, &locked);
-      (Self::builtin_browser_state_from_locked(&locked), es)
+      (outcome, Self::builtin_browser_state_from_locked(&locked), es)
     };
+    crate::muse_native_bridge::migrate_native_tab_labels(&migrated_labels).await;
     if let Some(snap) = err_snap {
       self.emit_snapshot(app, &snap);
     }
@@ -594,6 +911,7 @@ impl SessionManager {
         }
       });
     }
+    outcome
   }
 
   #[cfg(desktop)]
@@ -650,12 +968,28 @@ impl SessionManager {
       } else {
         None
       };
+      Self::revoke_invalid_muse_share(&locked);
       let active_key = locked.active_slot.as_ref().map(|s| &s.account_key);
-      let proxy = Self::resolve_builtin_browser_proxy_locked(&locked.store, active_key)?;
+      let proxy = match Self::resolve_builtin_browser_proxy_locked(&locked.store, active_key) {
+        Ok(p) => p,
+        Err(err) => {
+          let block_msg = format!("内置浏览器代理不可用，已阻止旧标签联网：{err}");
+          let closed = Self::block_builtin_browser_tabs_locked(app, &mut locked, &block_msg);
+          let bb_state = Self::builtin_browser_state_from_locked(&locked);
+          drop(locked);
+          Self::close_webview_labels(app, &closed);
+          let _ = app.emit_to("manager", "builtin-browser-state", &bb_state);
+          return Err(block_msg);
+        }
+      };
+      locked.builtin_browser_proxy_blocked_error = None;
       let zoom = self.ui_zoom_factor();
       (
         locked.app_data_dir.clone(),
-        visible && width > 40.0 && height > 40.0 && locked.builtin_browser_tabs.is_empty(),
+        visible
+          && width > 40.0
+          && height > 40.0
+          && (locked.builtin_browser_tabs.is_empty() || !locked.builtin_browser_blocked_tabs.is_empty()),
         active_lbl,
         proxy,
         zoom,
@@ -665,62 +999,128 @@ impl SessionManager {
     let _ = skip_noop;
 
     if need_create_tab {
-      let recoverable_list = {
-        let mut locked = self.inner.lock().await;
-        if url.as_deref().map(str::trim).is_some_and(|s| !s.is_empty()) {
-          locked.builtin_browser_recoverable_tabs.clear();
-          Vec::new()
-        } else {
-          std::mem::take(&mut locked.builtin_browser_recoverable_tabs)
-        }
+      let has_blocked = {
+        let locked = self.inner.lock().await;
+        !locked.builtin_browser_blocked_tabs.is_empty()
       };
-      let targets_to_create: Vec<(String, String)> = if !recoverable_list.is_empty() {
-        recoverable_list
-      } else {
-        let start = url
-          .as_deref()
-          .map(str::trim)
-          .filter(|s| !s.is_empty())
-          .and_then(|u| crate::builtin_browser::normalize_browser_url(u).ok())
-          .unwrap_or_else(|| crate::builtin_browser::DEFAULT_BUILTIN_BROWSER_URL.to_string());
-        vec![(start, "新标签页".to_string())]
-      };
-      for (target_u, target_title) in targets_to_create {
-        let (tab_id, tab_label) = {
-          let mut locked = self.inner.lock().await;
-          let seq = locked.builtin_browser_next_tab_seq.max(1);
-          locked.builtin_browser_next_tab_seq = seq + 1;
-          let tid = format!("tab_{seq}");
-          let lbl = format!("builtin_browser_tab_{seq}");
-          locked.builtin_browser_tabs.push(BuiltinBrowserTabEntry {
-            id: tid.clone(),
-            label: lbl.clone(),
-            url: target_u.clone(),
-            title: target_title,
-          });
-          locked.builtin_browser_active_tab_id = Some(tid.clone());
-          locked.builtin_browser_applied_proxy = proxy_url.as_ref().map(|u| u.to_string());
-          (tid, lbl)
-        };
-        if let Err(err) = crate::builtin_browser::create_builtin_browser_tab_webview(
-          app,
-          &app_data_dir,
-          &tab_id,
-          &tab_label,
-          tauri::LogicalPosition::new(x.max(0.0), y.max(0.0)),
-          tauri::LogicalSize::new(width.max(41.0), height.max(41.0)),
-          Some(&target_u),
-          proxy_url.as_ref(),
-          zoom_factor,
+      if has_blocked {
+        self
+          .restore_blocked_builtin_browser_tabs(app, proxy_url.as_ref(), None)
+          .await;
+      }
+      let (existing_empty, recoverable_list, blocked_err_opt) = {
+        let locked = self.inner.lock().await;
+        (
+          locked.builtin_browser_tabs.is_empty(),
+          if url.as_deref().map(str::trim).is_some_and(|s| !s.is_empty()) {
+            Vec::new()
+          } else {
+            locked.builtin_browser_recoverable_tabs.clone()
+          },
+          locked.builtin_browser_proxy_blocked_error.clone(),
         )
-        .await
-        {
-          let mut locked = self.inner.lock().await;
-          locked.builtin_browser_tabs.retain(|t| t.id != tab_id);
-          locked.builtin_browser_active_tab_id =
-            locked.builtin_browser_tabs.first().map(|t| t.id.clone());
-          locked.builtin_browser_applied_proxy = None;
-          return Err(err);
+      };
+      if let Some(err) = blocked_err_opt {
+        return Err(err);
+      }
+      if existing_empty {
+        if !recoverable_list.is_empty() {
+          for rec in recoverable_list {
+            let (tab_id, tab_label) = {
+              let mut locked = self.inner.lock().await;
+              let seq = locked.builtin_browser_next_tab_seq.max(1);
+              locked.builtin_browser_next_tab_seq = seq + 1;
+              let tid = format!("tab_{seq}");
+              let lbl = format!("builtin_browser_tab_{seq}");
+              locked.builtin_browser_tabs.push(BuiltinBrowserTabEntry {
+                id: tid.clone(),
+                label: lbl.clone(),
+                url: rec.url.clone(),
+                title: rec.title.clone(),
+              });
+              locked.builtin_browser_active_tab_id = Some(tid.clone());
+              locked.builtin_browser_applied_proxy = proxy_url.as_ref().map(|u| u.to_string());
+              (tid, lbl)
+            };
+            if let Err(err) = crate::builtin_browser::create_builtin_browser_tab_webview(
+              app,
+              &app_data_dir,
+              &tab_id,
+              &tab_label,
+              tauri::LogicalPosition::new(x.max(0.0), y.max(0.0)),
+              tauri::LogicalSize::new(width.max(41.0), height.max(41.0)),
+              Some(&rec.url),
+              proxy_url.as_ref(),
+              zoom_factor,
+            )
+            .await
+            {
+              let bb_state = {
+                let mut locked = self.inner.lock().await;
+                locked.builtin_browser_tabs.retain(|t| t.id != tab_id);
+                locked.builtin_browser_active_tab_id =
+                  locked.builtin_browser_tabs.first().map(|t| t.id.clone());
+                if let Some(entry) = locked
+                  .builtin_browser_recoverable_tabs
+                  .iter_mut()
+                  .find(|r| r.id == rec.id)
+                {
+                  entry.error = err.clone();
+                }
+                Self::apply_desktop_layout_locked(app, &locked);
+                Self::builtin_browser_state_from_locked(&locked)
+              };
+              let _ = app.emit_to("manager", "builtin-browser-state", &bb_state);
+              return Err(err);
+            }
+            let mut locked = self.inner.lock().await;
+            locked
+              .builtin_browser_recoverable_tabs
+              .retain(|r| r.id != rec.id);
+          }
+        } else {
+          let start = url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|u| crate::builtin_browser::normalize_browser_url(u).ok())
+            .unwrap_or_else(|| crate::builtin_browser::DEFAULT_BUILTIN_BROWSER_URL.to_string());
+          let (tab_id, tab_label) = {
+            let mut locked = self.inner.lock().await;
+            let seq = locked.builtin_browser_next_tab_seq.max(1);
+            locked.builtin_browser_next_tab_seq = seq + 1;
+            let tid = format!("tab_{seq}");
+            let lbl = format!("builtin_browser_tab_{seq}");
+            locked.builtin_browser_tabs.push(BuiltinBrowserTabEntry {
+              id: tid.clone(),
+              label: lbl.clone(),
+              url: start.clone(),
+              title: "新标签页".to_string(),
+            });
+            locked.builtin_browser_active_tab_id = Some(tid.clone());
+            locked.builtin_browser_applied_proxy = proxy_url.as_ref().map(|u| u.to_string());
+            (tid, lbl)
+          };
+          if let Err(err) = crate::builtin_browser::create_builtin_browser_tab_webview(
+            app,
+            &app_data_dir,
+            &tab_id,
+            &tab_label,
+            tauri::LogicalPosition::new(x.max(0.0), y.max(0.0)),
+            tauri::LogicalSize::new(width.max(41.0), height.max(41.0)),
+            Some(&start),
+            proxy_url.as_ref(),
+            zoom_factor,
+          )
+          .await
+          {
+            let mut locked = self.inner.lock().await;
+            locked.builtin_browser_tabs.retain(|t| t.id != tab_id);
+            locked.builtin_browser_active_tab_id =
+              locked.builtin_browser_tabs.first().map(|t| t.id.clone());
+            locked.builtin_browser_applied_proxy = None;
+            return Err(err);
+          }
         }
       }
     } else if visible {
@@ -780,11 +1180,40 @@ impl SessionManager {
   }
 
   #[cfg(desktop)]
+  pub(super) async fn ensure_builtin_browser_route_unblocked(&self, app: &AppHandle) -> Result<Option<Url>, String> {
+    let mut locked = self.inner.lock().await;
+    let active_key = locked.active_slot.as_ref().map(|s| &s.account_key);
+    match Self::resolve_builtin_browser_proxy_locked(&locked.store, active_key) {
+      Ok(proxy) => {
+        if let Some(err) = locked.builtin_browser_proxy_blocked_error.clone() {
+          // Proxy just became valid again; clear block error when tabs aren't stale.
+          if locked.builtin_browser_tabs.is_empty() && locked.builtin_browser_blocked_tabs.is_empty() {
+            locked.builtin_browser_proxy_blocked_error = None;
+          } else {
+            return Err(err);
+          }
+        }
+        Ok(proxy)
+      }
+      Err(err) => {
+        let block_msg = format!("内置浏览器当前代理不可用，已阻止旧标签联网：{err}");
+        let closed = Self::block_builtin_browser_tabs_locked(app, &mut locked, &block_msg);
+        let bb_state = Self::builtin_browser_state_from_locked(&locked);
+        drop(locked);
+        Self::close_webview_labels(app, &closed);
+        let _ = app.emit_to("manager", "builtin-browser-state", &bb_state);
+        Err(block_msg)
+      }
+    }
+  }
+
+  #[cfg(desktop)]
   pub async fn builtin_browser_navigate(
     self: &Arc<Self>,
     app: &AppHandle,
     raw_url: String,
   ) -> Result<crate::builtin_browser::BuiltinBrowserState, String> {
+    let _ = self.ensure_builtin_browser_route_unblocked(app).await?;
     let normalized = crate::builtin_browser::normalize_browser_url(&raw_url)?;
     let parsed: url::Url = normalized
       .parse()
@@ -812,6 +1241,7 @@ impl SessionManager {
 
   #[cfg(desktop)]
   pub async fn builtin_browser_control(&self, app: &AppHandle, action: String) -> Result<(), String> {
+    let _ = self.ensure_builtin_browser_route_unblocked(app).await?;
     let Some(lbl) = self.active_builtin_browser_tab_label().await else {
       return Err("内置浏览器尚未就绪".to_string());
     };
@@ -820,13 +1250,13 @@ impl SessionManager {
     };
     match action.trim() {
       "back" => {
-        let _ = wv.eval("history.back();");
+        wv.eval("history.back();").map_err(|e| format!("后退失败: {e}"))?;
       }
       "forward" => {
-        let _ = wv.eval("history.forward();");
+        wv.eval("history.forward();").map_err(|e| format!("前进失败: {e}"))?;
       }
       "reload" => {
-        let _ = wv.eval("location.reload();");
+        wv.eval("location.reload();").map_err(|e| format!("刷新失败: {e}"))?;
       }
       "home" => {
         let parsed: url::Url = crate::builtin_browser::DEFAULT_BUILTIN_BROWSER_URL
@@ -847,10 +1277,32 @@ impl SessionManager {
     tab_id: Option<String>,
     url: Option<String>,
   ) -> Result<crate::builtin_browser::BuiltinBrowserState, String> {
+    self.builtin_browser_tabs_action_scoped(app, action, tab_id, url, None).await
+  }
+
+  #[cfg(desktop)]
+  pub(super) async fn builtin_browser_tabs_action_scoped(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    action: String,
+    tab_id: Option<String>,
+    url: Option<String>,
+    muse: Option<(&str, &str)>,
+  ) -> Result<crate::builtin_browser::BuiltinBrowserState, String> {
     match action.trim() {
-      "new" => {
+      "new" | "popup" => {
+        let proxy = self.ensure_builtin_browser_route_unblocked(app).await?;
         let capped_target = {
           let mut locked = self.inner.lock().await;
+          if let Some((lease, actor)) = muse {
+            Self::validate_muse_tab_change(&locked, lease, actor, None)?;
+            if locked.builtin_browser_tabs.len() >= crate::builtin_browser::MAX_BUILTIN_BROWSER_TABS {
+              return Err("内置浏览器已达到标签页上限".into());
+            }
+          }
+          if action == "popup" && Self::muse_sharing(&locked) {
+            return Ok(Self::builtin_browser_state_from_locked(&locked));
+          }
           let target_url = url
             .as_deref()
             .map(str::trim)
@@ -858,10 +1310,15 @@ impl SessionManager {
             .and_then(|u| crate::builtin_browser::normalize_browser_url(u).ok())
             .unwrap_or_else(|| crate::builtin_browser::DEFAULT_BUILTIN_BROWSER_URL.to_string());
           if locked.builtin_browser_tabs.len() >= crate::builtin_browser::MAX_BUILTIN_BROWSER_TABS {
+            if action == "popup"
+              && tab_id
+                .as_deref()
+                .is_some_and(|sid| locked.builtin_browser_active_tab_id.as_deref() != Some(sid))
+            {
+              return Err("内置浏览器已达到标签页上限，后台标签页无法覆盖当前页".into());
+            }
             Some(target_url)
           } else {
-            let active_key = locked.active_slot.as_ref().map(|s| &s.account_key);
-            let proxy = Self::resolve_builtin_browser_proxy_locked(&locked.store, active_key)?;
             let seq = locked.builtin_browser_next_tab_seq.max(1);
             locked.builtin_browser_next_tab_seq = seq + 1;
             let new_id = format!("tab_{seq}");
@@ -872,7 +1329,22 @@ impl SessionManager {
               url: target_url.clone(),
               title: "新标签页".to_string(),
             });
-            locked.builtin_browser_active_tab_id = Some(new_id.clone());
+            if let Some((lease, _)) = muse {
+              Self::add_muse_tab(&mut locked, lease, &new_id, &new_label);
+            }
+            let previous = locked.builtin_browser_active_tab_id.clone();
+            let update_user_active = if muse.is_some()
+              && (locked.modal_active || !locked.builtin_browser_visible)
+            {
+              if locked.builtin_browser_active_tab_id.is_none() {
+                locked.builtin_browser_active_tab_id = Some(new_id.clone());
+              }
+              false
+            } else {
+              locked.builtin_browser_active_tab_id = Some(new_id.clone());
+              true
+            };
+            locked.builtin_browser_applied_proxy = proxy.as_ref().map(|u| u.to_string());
             let r = locked.builtin_browser_rect;
             let (px, py, pw, ph) = r.unwrap_or((420.0, 52.0, 760.0, 680.0));
             let dir = locked.app_data_dir.clone();
@@ -893,8 +1365,13 @@ impl SessionManager {
             {
               let mut locked = self.inner.lock().await;
               locked.builtin_browser_tabs.retain(|t| t.id != new_id);
-              locked.builtin_browser_active_tab_id =
-                locked.builtin_browser_tabs.last().map(|t| t.id.clone());
+              Self::forget_muse_tab(&mut locked, &new_id);
+              if update_user_active && locked.builtin_browser_active_tab_id.as_ref() == Some(&new_id) {
+                locked.builtin_browser_active_tab_id = previous.filter(|id| locked.builtin_browser_tabs.iter().any(|t| &t.id == id))
+                  .or_else(|| locked.builtin_browser_tabs.last().map(|t| t.id.clone()));
+              }
+              Self::apply_desktop_layout_locked(app, &locked);
+              let _ = app.emit_to("manager", "builtin-browser-state", Self::builtin_browser_state_from_locked(&locked));
               return Err(err);
             }
             let locked = self.inner.lock().await;
@@ -918,6 +1395,7 @@ impl SessionManager {
         self.builtin_browser_get_state(app).await
       }
       "switch" => {
+        let _ = self.ensure_builtin_browser_route_unblocked(app).await?;
         let tid = tab_id
           .as_deref()
           .map(str::trim)
@@ -925,10 +1403,20 @@ impl SessionManager {
           .ok_or_else(|| "缺少标签页 ID".to_string())?;
         let st = {
           let mut locked = self.inner.lock().await;
+          if let Some((lease, actor)) = muse {
+            Self::validate_muse_tab_change(&locked, lease, actor, Some(tid))?;
+          }
           if !locked.builtin_browser_tabs.iter().any(|t| t.id == tid) {
             return Err("目标标签页已关闭".to_string());
           }
-          locked.builtin_browser_active_tab_id = Some(tid.to_string());
+          if let Some((lease, _)) = muse {
+            Self::set_muse_active_tab(&mut locked, lease, tid);
+            if !locked.modal_active && locked.builtin_browser_visible {
+              locked.builtin_browser_active_tab_id = Some(tid.to_string());
+            }
+          } else {
+            locked.builtin_browser_active_tab_id = Some(tid.to_string());
+          }
           Self::apply_desktop_layout_locked(app, &locked);
           Self::builtin_browser_state_from_locked(&locked)
         };
@@ -941,6 +1429,114 @@ impl SessionManager {
             title: st.title.clone(),
           },
         );
+        Ok(st)
+      }
+      "retry_recoverable" => {
+        let proxy = self.ensure_builtin_browser_route_unblocked(app).await?;
+        let target_rec_id = tab_id
+          .as_deref()
+          .map(str::trim)
+          .filter(|s| !s.is_empty())
+          .ok_or_else(|| "缺少待恢复标签页 ID".to_string())?;
+        let (rec, new_id, new_label, px, py, pw, ph, dir, zoom) = {
+          let mut locked = self.inner.lock().await;
+          if locked.builtin_browser_tabs.len() >= crate::builtin_browser::MAX_BUILTIN_BROWSER_TABS {
+            return Err(format!(
+              "当前已达到最大标签页数（{} 个），请先关闭一个标签后再重试恢复",
+              crate::builtin_browser::MAX_BUILTIN_BROWSER_TABS
+            ));
+          }
+          let rec = locked
+            .builtin_browser_recoverable_tabs
+            .iter()
+            .find(|r| r.id == target_rec_id)
+            .cloned()
+            .ok_or_else(|| "未找到对应的待恢复标签页".to_string())?;
+          let seq = locked.builtin_browser_next_tab_seq.max(1);
+          locked.builtin_browser_next_tab_seq = seq + 1;
+          let nid = format!("tab_{seq}");
+          let nlbl = format!("builtin_browser_tab_{seq}");
+          let (px, py, pw, ph) = locked
+            .builtin_browser_rect
+            .unwrap_or((420.0, 52.0, 760.0, 680.0));
+          (
+            rec,
+            nid,
+            nlbl,
+            px,
+            py,
+            pw,
+            ph,
+            locked.app_data_dir.clone(),
+            self.ui_zoom_factor(),
+          )
+        };
+        if let Err(err) = crate::builtin_browser::create_builtin_browser_tab_webview(
+          app,
+          &dir,
+          &new_id,
+          &new_label,
+          tauri::LogicalPosition::new(px.max(0.0), py.max(0.0)),
+          tauri::LogicalSize::new(pw.max(41.0), ph.max(41.0)),
+          Some(&rec.url),
+          proxy.as_ref(),
+          zoom,
+        )
+        .await
+        {
+          let bb_state = {
+            let mut locked = self.inner.lock().await;
+            if let Some(entry) = locked
+              .builtin_browser_recoverable_tabs
+              .iter_mut()
+              .find(|r| r.id == rec.id)
+            {
+              entry.error = err.clone();
+            }
+            Self::builtin_browser_state_from_locked(&locked)
+          };
+          let _ = app.emit_to("manager", "builtin-browser-state", &bb_state);
+          return Err(err);
+        }
+        let st = {
+          let mut locked = self.inner.lock().await;
+          locked
+            .builtin_browser_recoverable_tabs
+            .retain(|r| r.id != rec.id);
+          locked.builtin_browser_tabs.push(BuiltinBrowserTabEntry {
+            id: new_id.clone(),
+            label: new_label,
+            url: rec.url,
+            title: rec.title,
+          });
+          locked.builtin_browser_active_tab_id = Some(new_id);
+          locked.builtin_browser_applied_proxy = proxy.as_ref().map(|u| u.to_string());
+          Self::apply_desktop_layout_locked(app, &locked);
+          Self::builtin_browser_state_from_locked(&locked)
+        };
+        let _ = app.emit_to("manager", "builtin-browser-state", &st);
+        let _ = app.emit_to(
+          "manager",
+          "builtin-browser-nav",
+          crate::builtin_browser::BuiltinBrowserNavEvent {
+            url: st.url.clone(),
+            title: st.title.clone(),
+          },
+        );
+        Ok(st)
+      }
+      "dismiss_recoverable" => {
+        let st = {
+          let mut locked = self.inner.lock().await;
+          match tab_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some("*") | None => locked.builtin_browser_recoverable_tabs.clear(),
+            Some(tid) => locked
+              .builtin_browser_recoverable_tabs
+              .retain(|r| r.id != tid),
+          }
+          Self::builtin_browser_state_from_locked(&locked)
+        };
+        let _ = app.emit_to("manager", "builtin-browser-state", &st);
         Ok(st)
       }
       "close" => {
@@ -964,6 +1560,8 @@ impl SessionManager {
             return Ok(Self::builtin_browser_state_from_locked(&locked));
           };
           let removed = locked.builtin_browser_tabs.remove(pos);
+          Self::forget_muse_tab(&mut locked, &removed.id);
+          Self::forget_plugin_tab_locked(&mut locked, &removed.id);
           if locked.builtin_browser_active_tab_id.as_deref() == Some(removed.id.as_str()) {
             let next_idx = pos.min(locked.builtin_browser_tabs.len().saturating_sub(1));
             locked.builtin_browser_active_tab_id =
@@ -989,6 +1587,485 @@ impl SessionManager {
       }
       other => Err(format!("不支持的标签页动作: {other}")),
     }
+  }
+
+  #[cfg(desktop)]
+  pub(super) fn forget_plugin_tab_locked(locked: &mut InnerState, tab_id: &str) {
+    let rt = &mut locked.muse_plugin_state;
+    rt.tab_last_used_ms.remove(tab_id);
+    for list in rt.caller_tabs.values_mut() {
+      list.retain(|t| t != tab_id);
+    }
+    rt.caller_tabs.retain(|_, list| !list.is_empty());
+    let cleared_callers: Vec<String> = rt
+      .caller_active_tab
+      .iter()
+      .filter_map(|(k, v)| (v == tab_id).then(|| k.clone()))
+      .collect();
+    for caller in cleared_callers {
+      if let Some(next_tab) = rt.caller_tabs.get(&caller).and_then(|l| l.first()).cloned() {
+        rt.caller_active_tab.insert(caller, next_tab);
+      } else {
+        rt.caller_active_tab.remove(&caller);
+      }
+    }
+  }
+
+  #[cfg(desktop)]
+  pub(crate) async fn close_builtin_browser_tab_internal(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    tab_id: &str,
+  ) {
+    let closed_label = {
+      let mut locked = self.inner.lock().await;
+      let Some(pos) = locked
+        .builtin_browser_tabs
+        .iter()
+        .position(|t| t.id == tab_id)
+      else {
+        return;
+      };
+      let removed = locked.builtin_browser_tabs.remove(pos);
+      Self::forget_muse_tab(&mut locked, &removed.id);
+      Self::forget_plugin_tab_locked(&mut locked, &removed.id);
+      locked.builtin_browser_discarded_tabs.remove(&removed.id);
+      locked.builtin_browser_tab_last_active_ms.remove(&removed.id);
+      if locked.builtin_browser_active_tab_id.as_deref() == Some(removed.id.as_str()) {
+        let next_idx = pos.min(locked.builtin_browser_tabs.len().saturating_sub(1));
+        locked.builtin_browser_active_tab_id = locked
+          .builtin_browser_tabs
+          .get(next_idx)
+          .map(|t| t.id.clone());
+      }
+      Self::apply_desktop_layout_locked(app, &locked);
+      removed.label
+    };
+    if let Some(wv) = app.get_webview(&closed_label) {
+      let _ = wv.hide();
+      let _ = wv.close();
+    }
+    let st = {
+      let locked = self.inner.lock().await;
+      Self::builtin_browser_state_from_locked(&locked)
+    };
+    let _ = app.emit_to("manager", "builtin-browser-state", &st);
+  }
+
+  /// 选出可以卸载网页的后台标签（纯逻辑，便于测试）：不是当前标签、尚未卸载、不归 Muse 操作、
+  /// 是普通网页，且闲置超过 `idle_ms`（为 None 时表示内存紧张，不看闲置时长）。
+  #[cfg_attr(not(desktop), allow(dead_code))]
+  pub(super) fn pick_discardable_builtin_tabs(
+    tabs: &[(String, String, String)],
+    active_tab_id: Option<&str>,
+    already_discarded: &HashSet<String>,
+    protected: &HashSet<String>,
+    last_active_ms: &HashMap<String, u64>,
+    now: u64,
+    idle_ms: Option<u64>,
+  ) -> Vec<(String, String)> {
+    tabs
+      .iter()
+      .filter(|(id, _, url)| {
+        Some(id.as_str()) != active_tab_id
+          && !already_discarded.contains(id)
+          && !protected.contains(id)
+          && (url.starts_with("http://") || url.starts_with("https://"))
+      })
+      .filter(|(id, _, _)| match idle_ms {
+        None => true,
+        Some(ms) => last_active_ms
+          .get(id)
+          .is_some_and(|last| now.saturating_sub(*last) >= ms),
+      })
+      .map(|(id, label, _)| (id.clone(), label.clone()))
+      .collect()
+  }
+
+  /// 卸载闲置后台标签的网页以释放内存（每个约 300–500MB）：标签、标题和地址保留，切回时重新加载。
+  /// 与 Muse 共享期间不卸载，Muse 正在操作的标签也不卸载。返回卸载数量。
+  #[cfg(desktop)]
+  pub(super) fn discard_idle_builtin_tabs_locked(
+    app: &AppHandle,
+    locked: &mut InnerState,
+    now: u64,
+    idle_ms: Option<u64>,
+  ) -> usize {
+    let active = locked
+      .builtin_browser_active_tab_id
+      .clone()
+      .or_else(|| locked.builtin_browser_tabs.first().map(|t| t.id.clone()));
+    if let Some(id) = &active {
+      locked.builtin_browser_tab_last_active_ms.insert(id.clone(), now);
+    }
+    // 第一次见到的标签从现在开始计闲置时间。
+    for tab in &locked.builtin_browser_tabs {
+      locked
+        .builtin_browser_tab_last_active_ms
+        .entry(tab.id.clone())
+        .or_insert(now);
+    }
+    if Self::muse_sharing(locked) {
+      return 0;
+    }
+    let mut protected: HashSet<String> = locked
+      .muse_plugin_state
+      .caller_tabs
+      .values()
+      .flatten()
+      .cloned()
+      .collect();
+    for tab in &locked.builtin_browser_tabs {
+      if crate::muse_native_bridge::lookup_native_tab_owner(&tab.id).is_some() {
+        protected.insert(tab.id.clone());
+      }
+    }
+    let tabs: Vec<(String, String, String)> = locked
+      .builtin_browser_tabs
+      .iter()
+      .map(|t| (t.id.clone(), t.label.clone(), t.url.clone()))
+      .collect();
+    let victims = Self::pick_discardable_builtin_tabs(
+      &tabs,
+      active.as_deref(),
+      &locked.builtin_browser_discarded_tabs,
+      &protected,
+      &locked.builtin_browser_tab_last_active_ms,
+      now,
+      idle_ms,
+    );
+    for (id, label) in &victims {
+      if let Some(wv) = app.get_webview(label) {
+        let _ = wv.hide();
+        let _ = wv.close();
+      }
+      locked.builtin_browser_discarded_tabs.insert(id.clone());
+    }
+    victims.len()
+  }
+
+  #[cfg(desktop)]
+  pub(super) async fn discard_idle_builtin_tabs(self: &Arc<Self>, app: &AppHandle, idle_ms: Option<u64>) {
+    let st = {
+      let mut locked = self.inner.lock().await;
+      let n = Self::discard_idle_builtin_tabs_locked(app, &mut locked, now_ms(), idle_ms);
+      if n == 0 {
+        return;
+      }
+      eprintln!("[memory] unloaded {n} idle built-in browser tab(s)");
+      Self::builtin_browser_state_from_locked(&locked)
+    };
+    let _ = app.emit_to("manager", "builtin-browser-state", &st);
+  }
+
+  /// 重新加载已卸载的标签：用新的视图标签名创建网页（旧视图已关闭），标签 ID 不变。
+  /// 失败时不再标记为已卸载，避免每次布局都重试。
+  #[cfg(desktop)]
+  pub(super) async fn restore_discarded_builtin_tab(self: &Arc<Self>, app: &AppHandle, tab_id: String) {
+    let prep = {
+      let mut locked = self.inner.lock().await;
+      if !locked.builtin_browser_discarded_tabs.remove(&tab_id) {
+        return;
+      }
+      let Some(tab) = locked.builtin_browser_tabs.iter().find(|t| t.id == tab_id).cloned() else {
+        return;
+      };
+      if app.get_webview(&tab.label).is_some() {
+        // 期间已被重建（例如 Windows 改代理时重建全部标签），无需再加载。
+        return;
+      }
+      let seq = locked.builtin_browser_next_tab_seq.max(1);
+      locked.builtin_browser_next_tab_seq = seq + 1;
+      let (px, py, pw, ph) = locked
+        .builtin_browser_rect
+        .unwrap_or((420.0, 52.0, 760.0, 680.0));
+      (
+        tab,
+        format!("builtin_browser_tab_{seq}"),
+        (px, py, pw, ph),
+        locked.app_data_dir.clone(),
+        self.ui_zoom_factor(),
+      )
+    };
+    let (tab, new_label, (px, py, pw, ph), dir, zoom) = prep;
+    let proxy = match self.ensure_builtin_browser_route_unblocked(app).await {
+      Ok(p) => p,
+      Err(err) => {
+        eprintln!("[memory] restore tab {tab_id} blocked: {err}");
+        return;
+      }
+    };
+    let created = crate::builtin_browser::create_builtin_browser_tab_webview(
+      app,
+      &dir,
+      &tab.id,
+      &new_label,
+      tauri::LogicalPosition::new(px.max(0.0), py.max(0.0)),
+      tauri::LogicalSize::new(pw.max(41.0), ph.max(41.0)),
+      Some(&tab.url),
+      proxy.as_ref(),
+      zoom,
+    )
+    .await;
+    if let Err(err) = created {
+      eprintln!("[memory] restore tab {tab_id} failed: {err}");
+      return;
+    }
+    let st = {
+      let mut locked = self.inner.lock().await;
+      let Some(entry) = locked.builtin_browser_tabs.iter_mut().find(|t| t.id == tab_id) else {
+        drop(locked);
+        if let Some(wv) = app.get_webview(&new_label) {
+          let _ = wv.close();
+        }
+        return;
+      };
+      entry.label = new_label;
+      locked.builtin_browser_tab_last_active_ms.insert(tab_id, now_ms());
+      locked.builtin_browser_applied_proxy = proxy.as_ref().map(|u| u.to_string());
+      Self::apply_desktop_layout_locked(app, &locked);
+      Self::builtin_browser_state_from_locked(&locked)
+    };
+    let _ = app.emit_to("manager", "builtin-browser-state", &st);
+  }
+
+  #[cfg(desktop)]
+  pub(crate) async fn handle_builtin_browser_popup(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    source_tab_id: &str,
+    url: String,
+  ) -> Result<(), String> {
+    if crate::muse_native_bridge::lookup_native_tab_owner(source_tab_id).is_some() {
+      return crate::muse_native_bridge::adopt_popup_for_native_tab(source_tab_id, app, url).await;
+    }
+
+    let plugin_caller_opt = {
+      let locked = self.inner.lock().await;
+      locked
+        .muse_plugin_state
+        .caller_tabs
+        .iter()
+        .find_map(|(caller, list)| {
+          list
+            .iter()
+            .any(|t| t == source_tab_id)
+            .then(|| caller.clone())
+        })
+    };
+    if let Some(caller_id) = plugin_caller_opt {
+      return self
+        .create_background_builtin_browser_tab_for_muse(app, &caller_id, Some(url))
+        .await
+        .map(|_| ());
+    }
+
+    let share_info = {
+      let locked = self.inner.lock().await;
+      Self::muse_share_active_lease_for_tab_locked(&locked, source_tab_id)
+    };
+    if let Some((lease_id, persistent_bg)) = share_info {
+      let proxy = self.ensure_builtin_browser_route_unblocked(app).await?;
+      let target_url = crate::builtin_browser::normalize_browser_url(url.trim())?;
+      let (new_id, new_label, px, py, pw, ph, dir, zoom, previous, update_user_active) = {
+        let mut locked = self.inner.lock().await;
+        if locked.builtin_browser_tabs.len() >= crate::builtin_browser::MAX_BUILTIN_BROWSER_TABS {
+          return Err("内置浏览器已达到标签页上限，无法打开后台弹窗".into());
+        }
+        let seq = locked.builtin_browser_next_tab_seq.max(1);
+        locked.builtin_browser_next_tab_seq = seq + 1;
+        let new_id = format!("tab_{seq}");
+        let new_label = format!("builtin_browser_tab_{seq}");
+        locked.builtin_browser_tabs.push(BuiltinBrowserTabEntry {
+          id: new_id.clone(),
+          label: new_label.clone(),
+          url: target_url.clone(),
+          title: "新标签页".to_string(),
+        });
+        Self::add_muse_tab(&mut locked, &lease_id, &new_id, &new_label);
+        let previous = locked.builtin_browser_active_tab_id.clone();
+        let update_user_active = if persistent_bg
+          || locked.modal_active
+          || !locked.builtin_browser_visible
+          || locked.builtin_browser_active_tab_id.as_deref() != Some(source_tab_id)
+        {
+          if locked.builtin_browser_active_tab_id.is_none() {
+            locked.builtin_browser_active_tab_id = Some(new_id.clone());
+          }
+          false
+        } else {
+          locked.builtin_browser_active_tab_id = Some(new_id.clone());
+          true
+        };
+        locked.builtin_browser_applied_proxy = proxy.as_ref().map(|u| u.to_string());
+        let (px, py, pw, ph) = locked
+          .builtin_browser_rect
+          .unwrap_or((420.0, 52.0, 760.0, 680.0));
+        let dir = locked.app_data_dir.clone();
+        let zoom = self.ui_zoom_factor();
+        (new_id, new_label, px, py, pw, ph, dir, zoom, previous, update_user_active)
+      };
+
+      if let Err(err) = crate::builtin_browser::create_builtin_browser_tab_webview(
+        app,
+        &dir,
+        &new_id,
+        &new_label,
+        tauri::LogicalPosition::new(px.max(0.0), py.max(0.0)),
+        tauri::LogicalSize::new(pw.max(41.0), ph.max(41.0)),
+        Some(&target_url),
+        proxy.as_ref(),
+        zoom,
+      )
+      .await
+      {
+        let mut locked = self.inner.lock().await;
+        locked.builtin_browser_tabs.retain(|t| t.id != new_id);
+        Self::forget_muse_tab(&mut locked, &new_id);
+        if update_user_active && locked.builtin_browser_active_tab_id.as_ref() == Some(&new_id) {
+          locked.builtin_browser_active_tab_id = previous
+            .filter(|id| locked.builtin_browser_tabs.iter().any(|t| &t.id == id))
+            .or_else(|| locked.builtin_browser_tabs.last().map(|t| t.id.clone()));
+        }
+        Self::apply_desktop_layout_locked(app, &locked);
+        let _ = app.emit_to(
+          "manager",
+          "builtin-browser-state",
+          Self::builtin_browser_state_from_locked(&locked),
+        );
+        return Err(err);
+      }
+
+      let locked = self.inner.lock().await;
+      Self::apply_desktop_layout_locked(app, &locked);
+      let st = Self::builtin_browser_state_from_locked(&locked);
+      let _ = app.emit_to("manager", "builtin-browser-state", &st);
+      return Ok(());
+    }
+
+    self
+      .builtin_browser_tabs_action(
+        app,
+        "popup".to_string(),
+        Some(source_tab_id.to_string()),
+        Some(url),
+      )
+      .await
+      .map(|_| ())
+  }
+
+  /// Create a dedicated background tab for a Muse caller without stealing focus or
+  /// clobbering the user's currently viewed active tab. If the 16-tab cap is reached,
+  /// evicts the least-recently-used idle tab owned by another Muse caller.
+  #[cfg(desktop)]
+  pub(crate) async fn create_background_builtin_browser_tab_for_muse(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    caller_id: &str,
+    initial_url: Option<String>,
+  ) -> Result<(tauri::Webview, String, String), String> {
+    let _create_guard = self.muse_plugin_tab_create_lock.lock().await;
+    let proxy = self.ensure_builtin_browser_route_unblocked(app).await?;
+
+    let target_url = match initial_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+      Some(u) if u.eq_ignore_ascii_case("about:blank") => "about:blank".to_string(),
+      Some(u) => crate::builtin_browser::normalize_browser_url(u)
+        .unwrap_or_else(|_| crate::builtin_browser::DEFAULT_BUILTIN_BROWSER_URL.to_string()),
+      None => crate::builtin_browser::DEFAULT_BUILTIN_BROWSER_URL.to_string(),
+    };
+
+    let evict_candidate = {
+      let locked = self.inner.lock().await;
+      if locked.builtin_browser_tabs.len() >= crate::builtin_browser::MAX_BUILTIN_BROWSER_TABS {
+        Self::select_lru_evictable_muse_tab_locked(&locked, caller_id)
+      } else {
+        None
+      }
+    };
+    if let Some(evict_id) = evict_candidate {
+      self.close_builtin_browser_tab_internal(app, &evict_id).await;
+    }
+
+    let (new_id, new_label, px, py, pw, ph, dir, zoom) = {
+      let mut locked = self.inner.lock().await;
+      if locked.builtin_browser_tabs.len() >= crate::builtin_browser::MAX_BUILTIN_BROWSER_TABS {
+        return Err(format!(
+          "内置浏览器已达到最大标签页上限（{} 个），请关闭不需要的标签后重试",
+          crate::builtin_browser::MAX_BUILTIN_BROWSER_TABS
+        ));
+      }
+      let seq = locked.builtin_browser_next_tab_seq.max(1);
+      locked.builtin_browser_next_tab_seq = seq + 1;
+      let new_id = format!("tab_{seq}");
+      let new_label = format!("builtin_browser_tab_{seq}");
+      locked.builtin_browser_tabs.push(BuiltinBrowserTabEntry {
+        id: new_id.clone(),
+        label: new_label.clone(),
+        url: target_url.clone(),
+        title: "新标签页".to_string(),
+      });
+      if locked.builtin_browser_active_tab_id.is_none() {
+        locked.builtin_browser_active_tab_id = Some(new_id.clone());
+      }
+      locked.builtin_browser_applied_proxy = proxy.as_ref().map(|u| u.to_string());
+      let (px, py, pw, ph) = locked
+        .builtin_browser_rect
+        .unwrap_or((420.0, 52.0, 760.0, 680.0));
+      let dir = locked.app_data_dir.clone();
+      let zoom = self.ui_zoom_factor();
+      (new_id, new_label, px, py, pw, ph, dir, zoom)
+    };
+
+    if let Err(err) = crate::builtin_browser::create_builtin_browser_tab_webview(
+      app,
+      &dir,
+      &new_id,
+      &new_label,
+      tauri::LogicalPosition::new(px.max(0.0), py.max(0.0)),
+      tauri::LogicalSize::new(pw.max(41.0), ph.max(41.0)),
+      Some(&target_url),
+      proxy.as_ref(),
+      zoom,
+    )
+    .await
+    {
+      let mut locked = self.inner.lock().await;
+      locked.builtin_browser_tabs.retain(|t| t.id != new_id);
+      Self::forget_muse_tab(&mut locked, &new_id);
+      Self::forget_plugin_tab_locked(&mut locked, &new_id);
+      if locked.builtin_browser_active_tab_id.as_deref() == Some(new_id.as_str()) {
+        locked.builtin_browser_active_tab_id =
+          locked.builtin_browser_tabs.last().map(|t| t.id.clone());
+      }
+      Self::apply_desktop_layout_locked(app, &locked);
+      let _ = app.emit_to(
+        "manager",
+        "builtin-browser-state",
+        Self::builtin_browser_state_from_locked(&locked),
+      );
+      return Err(err);
+    }
+
+    let wv = {
+      let mut locked = self.inner.lock().await;
+      let now_ms_val = super::now_ms();
+      let rt = &mut locked.muse_plugin_state;
+      let list = rt.caller_tabs.entry(caller_id.to_string()).or_default();
+      if !list.iter().any(|t| t == &new_id) {
+        list.push(new_id.clone());
+      }
+      rt.caller_active_tab
+        .insert(caller_id.to_string(), new_id.clone());
+      rt.tab_last_used_ms.insert(new_id.clone(), now_ms_val);
+      Self::apply_desktop_layout_locked(app, &locked);
+      let st = Self::builtin_browser_state_from_locked(&locked);
+      let _ = app.emit_to("manager", "builtin-browser-state", &st);
+      app
+        .get_webview(&new_label)
+        .ok_or_else(|| "未能获取新建标签页视图".to_string())?
+    };
+
+    Ok((wv, new_id, new_label))
   }
 
   #[cfg(desktop)]
@@ -1026,15 +2103,28 @@ impl SessionManager {
 
     #[cfg(target_os = "macos")]
     {
+      let mac_seq = self
+        .builtin_browser_proxy_rebuild_seq
+        .fetch_add(1, Ordering::SeqCst)
+        + 1;
       for tab in &old_tabs {
         if let Some(wv) = app.get_webview(&tab.label) {
           crate::platform::configure_desktop_proxy(&wv, proxy_url.clone()).await?;
           break;
         }
       }
-      let mut locked = self.inner.lock().await;
-      locked.builtin_browser_applied_proxy = proxy_url.as_ref().map(|u| u.to_string());
-      locked.notice = Some("已更新内置浏览器代理配置".to_string());
+      let has_blocked = {
+        let mut locked = self.inner.lock().await;
+        locked.builtin_browser_proxy_blocked_error = None;
+        locked.builtin_browser_applied_proxy = proxy_url.as_ref().map(|u| u.to_string());
+        locked.notice = Some("已更新内置浏览器代理配置".to_string());
+        !locked.builtin_browser_blocked_tabs.is_empty()
+      };
+      if has_blocked {
+        self
+          .restore_blocked_builtin_browser_tabs(app, proxy_url.as_ref(), Some(mac_seq))
+          .await;
+      }
     }
     #[cfg(windows)]
     {
@@ -1043,11 +2133,68 @@ impl SessionManager {
         .builtin_browser_proxy_rebuild_seq
         .fetch_add(1, Ordering::SeqCst)
         + 1;
-      self
+      let outcome = self
         .rebuild_windows_builtin_browser_tabs(app, proxy_url.as_ref(), rebuild_seq)
         .await;
-      let mut locked = self.inner.lock().await;
-      locked.notice = Some("已切换内置浏览器代理并恢复各标签页滚动位置".to_string());
+      match outcome {
+        WindowsBuiltinRebuildOutcome::NoTabs => {
+          let has_blocked = {
+            let mut locked = self.inner.lock().await;
+            locked.builtin_browser_proxy_blocked_error = None;
+            locked.builtin_browser_applied_proxy = proxy_url.as_ref().map(|u| u.to_string());
+            locked.notice = Some("已更新内置浏览器代理配置".to_string());
+            !locked.builtin_browser_blocked_tabs.is_empty()
+          };
+          if has_blocked {
+            self
+              .restore_blocked_builtin_browser_tabs(app, proxy_url.as_ref(), Some(rebuild_seq))
+              .await;
+          }
+        }
+        WindowsBuiltinRebuildOutcome::Succeeded { .. } => {
+          let has_blocked = {
+            let mut locked = self.inner.lock().await;
+            locked.notice = Some("已切换内置浏览器代理并恢复各标签页滚动位置".to_string());
+            !locked.builtin_browser_blocked_tabs.is_empty()
+          };
+          if has_blocked {
+            self
+              .restore_blocked_builtin_browser_tabs(app, proxy_url.as_ref(), Some(rebuild_seq))
+              .await;
+          }
+        }
+        WindowsBuiltinRebuildOutcome::PartialFailure { .. } => {
+          let has_blocked = {
+            let locked = self.inner.lock().await;
+            !locked.builtin_browser_blocked_tabs.is_empty()
+          };
+          if has_blocked {
+            self
+              .restore_blocked_builtin_browser_tabs(app, proxy_url.as_ref(), Some(rebuild_seq))
+              .await;
+          }
+        }
+        WindowsBuiltinRebuildOutcome::AllFailed { first_error, .. } => {
+          let (snap, bb_state) = {
+            let locked = self.inner.lock().await;
+            (
+              Self::snapshot_from_locked(&locked),
+              Self::builtin_browser_state_from_locked(&locked),
+            )
+          };
+          self.emit_snapshot(app, &snap);
+          let _ = app.emit_to("manager", "builtin-browser-state", &bb_state);
+          return Err(first_error);
+        }
+        WindowsBuiltinRebuildOutcome::Superseded => {
+          let bb_state = {
+            let locked = self.inner.lock().await;
+            Self::builtin_browser_state_from_locked(&locked)
+          };
+          let _ = app.emit_to("manager", "builtin-browser-state", &bb_state);
+          return Ok(self.get_snapshot().await);
+        }
+      }
     }
     #[cfg(not(any(target_os = "macos", windows)))]
     let _ = (proxy_url, old_tabs);
@@ -1387,12 +2534,24 @@ impl SessionManager {
     };
 
     let (max_steps, require_approval, proxy_url_opt) = {
-      let locked = self.inner.lock().await;
-      let cfg = &locked.store.settings.browser_bridge;
-      let active_k = locked.active_slot.as_ref().map(|s| &s.account_key);
-      let proxy = Self::resolve_builtin_browser_proxy_locked(&locked.store, active_k)
-        .ok()
-        .flatten();
+      let mut locked = self.inner.lock().await;
+      let cfg = locked.store.settings.browser_bridge.clone();
+      let active_k = locked.active_slot.as_ref().map(|s| s.account_key.clone());
+      let proxy = match Self::resolve_builtin_browser_proxy_locked(&locked.store, active_k.as_ref()) {
+        Ok(p) => p,
+        Err(err) => {
+          let block_msg = format!("内置浏览器当前代理不可用，已阻止旧标签继续联网：{err}");
+          let closed = Self::block_builtin_browser_tabs_locked(app, &mut locked, &block_msg);
+          let bb_state = Self::builtin_browser_state_from_locked(&locked);
+          drop(locked);
+          Self::close_webview_labels(app, &closed);
+          let _ = app.emit_to("manager", "builtin-browser-state", &bb_state);
+          return Err(block_msg);
+        }
+      };
+      if let Some(ref err) = locked.builtin_browser_proxy_blocked_error {
+        return Err(err.clone());
+      }
       (
         usize::from(cfg.max_agent_steps.clamp(1, 16)),
         cfg.require_approval_for_sensitive,
@@ -1400,6 +2559,8 @@ impl SessionManager {
       )
     };
 
+    let ownership = self.builtin_browser_ownership.clone().try_read_owned()
+      .map_err(|_| "Muse 正在共享此标签页，请在原对话中操作")?;
     self.builtin_browser_paused.store(false, Ordering::Release);
     self.builtin_browser_pause_notify.notify_waiters();
     let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel::<()>();
@@ -1415,6 +2576,7 @@ impl SessionManager {
     let tid = task_id.clone();
 
     tauri::async_runtime::spawn(async move {
+      let _ownership = ownership;
       let emit_evt = |kind: &str,
                       step: usize,
                       thought: String,

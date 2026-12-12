@@ -1122,13 +1122,33 @@ class AccountWebActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
-        val proxyRaw = currentSpec?.proxyUrl?.trim().orEmpty()
+        val spec = currentSpec
+        val proxyRaw = spec?.proxyUrl?.trim().orEmpty()
         if (proxyRaw.isNotEmpty() && !proxyOverrideApplied) {
-            applyAndroidProxyIfNeeded(proxyRaw) {}
+            applyAndroidProxyIfNeeded(
+                proxyUrl = proxyRaw,
+                onReady = {
+                    if (isDestroyed || isFinishing || currentSpec !== spec) return@applyAndroidProxyIfNeeded
+                    mainWebView?.onResume()
+                    popupWebView?.onResume()
+                    if (mainInputEnabled) spec?.let(::startIdentityProbeLoop)
+                },
+                onError = { reason ->
+                    if (isDestroyed || isFinishing || currentSpec !== spec) return@applyAndroidProxyIfNeeded
+                    stopIdentityProbeLoop()
+                    runCatching { mainWebView?.onPause(); popupWebView?.onPause() }
+                    spec?.let {
+                        AccountSessionCoordinator.emitSessionFailed(it.switchSeq, it.viewInstanceId, reason)
+                    }
+                    closingFromManager = true
+                    finish()
+                },
+            )
+            return
         }
         mainWebView?.onResume()
         popupWebView?.onResume()
-        if (mainInputEnabled) currentSpec?.let(::startIdentityProbeLoop)
+        if (mainInputEnabled) spec?.let(::startIdentityProbeLoop)
     }
 
     override fun onPause() {

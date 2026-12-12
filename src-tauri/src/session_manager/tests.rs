@@ -54,6 +54,7 @@
       ],
       last_committed: None,
       pending_cleanup: Vec::new(),
+      pending_login_clear: Vec::new(),
       group_chats: Vec::new(),
       external_agents: Vec::new(),
       cue_direct_chats: Vec::new(),
@@ -151,6 +152,7 @@
       accounts: vec![valid_acc.clone(), expired_acc.clone(), logged_out_acc.clone()],
       last_committed: None,
       pending_cleanup: Vec::new(),
+      pending_login_clear: Vec::new(),
       group_chats: Vec::new(),
       external_agents: Vec::new(),
       cue_direct_chats: Vec::new(),
@@ -428,6 +430,7 @@
       accounts: vec![a1, a2],
       last_committed: None,
       pending_cleanup: Vec::new(),
+      pending_login_clear: Vec::new(),
       group_chats: vec![group],
       external_agents: Vec::new(),
       cue_direct_chats: Vec::new(),
@@ -1057,6 +1060,7 @@
       accounts: vec![a1, a2],
       last_committed: None,
       pending_cleanup: Vec::new(),
+      pending_login_clear: Vec::new(),
       group_chats: vec![GroupChatRecord {
         id: "g-err-1".to_string(),
         name: "异常状态测试群".to_string(),
@@ -1222,6 +1226,7 @@
       accounts: vec![acc],
       last_committed: None,
       pending_cleanup: Vec::new(),
+      pending_login_clear: Vec::new(),
       group_chats: Vec::new(),
       external_agents: Vec::new(),
       cue_direct_chats: Vec::new(),
@@ -1443,6 +1448,7 @@
       accounts: vec![acc],
       last_committed: None,
       pending_cleanup: Vec::new(),
+      pending_login_clear: Vec::new(),
       group_chats: Vec::new(),
       external_agents: Vec::new(),
       cue_direct_chats: Vec::new(),
@@ -1952,6 +1958,7 @@
       accounts: vec![a1, a2],
       last_committed: None,
       pending_cleanup: Vec::new(),
+      pending_login_clear: Vec::new(),
       group_chats: Vec::new(),
       external_agents: Vec::new(),
       cue_direct_chats: Vec::new(),
@@ -2093,10 +2100,10 @@
       locked.store.accounts.push(acc);
     }
     mgr.schedule_debounced_store_save();
-    assert!(mgr.store_save_dirty.load(Ordering::Acquire));
+    assert!(mgr.has_pending_store_save());
 
-    mgr.flush_pending_store_save_blocking();
-    assert!(!mgr.store_save_dirty.load(Ordering::Acquire));
+    mgr.flush_pending_store_save_blocking().unwrap();
+    assert!(!mgr.has_pending_store_save());
 
     let reloaded = load_or_migrate_store(&temp_dir.join("accounts.json"));
     assert_eq!(reloaded.store.accounts.len(), 1);
@@ -2365,6 +2372,7 @@
         accounts: vec![a1, a2.clone(), a3],
         last_committed: None,
         pending_cleanup: Vec::new(),
+        pending_login_clear: Vec::new(),
         group_chats: Vec::new(),
         external_agents: Vec::new(),
         cue_direct_chats: Vec::new(),
@@ -2545,6 +2553,7 @@
         ],
         last_committed: None,
         pending_cleanup: Vec::new(),
+        pending_login_clear: Vec::new(),
         group_chats: Vec::new(),
         external_agents: Vec::new(),
         cue_direct_chats: Vec::new(),
@@ -2821,6 +2830,7 @@
         port: 443,
         outbound: serde_json::json!({}),
         enabled: true,
+        unsupported: None,
       }],
       subscription_updated_at_ms: Some(100),
       bypass_tun: true,
@@ -2849,6 +2859,7 @@
       accounts: vec![acc_auto.clone(), acc_pinned.clone()],
       last_committed: None,
       pending_cleanup: Vec::new(),
+      pending_login_clear: Vec::new(),
       group_chats: Vec::new(),
       external_agents: Vec::new(),
       cue_direct_chats: Vec::new(),
@@ -2901,6 +2912,7 @@
       accounts,
       last_committed: None,
       pending_cleanup: Vec::new(),
+      pending_login_clear: Vec::new(),
       group_chats: Vec::new(),
       external_agents: Vec::new(),
       cue_direct_chats: Vec::new(),
@@ -2989,7 +3001,7 @@
 
     let err = mgr.run_debounced_store_writer_once(None).await.unwrap_err();
     assert!(err.contains("模拟磁盘写入失败"));
-    assert!(mgr.store_save_dirty.load(std::sync::atomic::Ordering::Acquire));
+    assert!(mgr.has_pending_store_save());
     {
       let locked = mgr.inner.lock().await;
       assert!(locked
@@ -3002,7 +3014,7 @@
       .force_disk_write_error
       .store(false, std::sync::atomic::Ordering::Release);
     mgr.run_debounced_store_writer_once(None).await.unwrap();
-    assert!(!mgr.store_save_dirty.load(std::sync::atomic::Ordering::Acquire));
+    assert!(!mgr.has_pending_store_save());
     {
       let locked = mgr.inner.lock().await;
       assert!(locked.notice.is_none());
@@ -3042,4 +3054,327 @@
     assert!(relay.enabled);
     assert_eq!(relay.pool_id.as_deref(), Some("pool-relay"));
     assert_eq!(relay.node_id.as_deref(), Some("node-relay"));
+  }
+
+  #[test]
+  fn invalid_pinned_node_is_unready_and_multi_node_probe_collects_candidates() {
+    let pool = ProxyPool {
+      id: "pool-multi".to_string(),
+      name: "多节点池".to_string(),
+      proxies: vec![
+        "http://u1:p1@10.0.0.1:8001".to_string(),
+        "http://u2:p2@10.0.0.2:8002".to_string(),
+        "http://u3:p3@10.0.0.3:8003".to_string(),
+      ],
+      timezone: None,
+      subscription_url: None,
+      node_filter: None,
+      subscription_nodes: Vec::new(),
+      subscription_updated_at_ms: None,
+      updated_at_ms: 0,
+      bypass_tun: true,
+      dynamic_rotating: false,
+    };
+    let pools = [pool];
+
+    let mut bad_acc = make_test_account(
+      ProviderId::muse(),
+      "00000000-0000-4000-8000-000000000911",
+      "InvalidPin",
+    );
+    bad_acc.proxy_pool_id = Some("pool-multi".to_string());
+    bad_acc.proxy_pool_node_id = Some("manual:http://10.0.0.99:9999".to_string());
+    let (bad_plans, _) = SessionManager::plan_account_proxy_health_probes(
+      &[bad_acc],
+      &pools,
+      &HashMap::new(),
+      false,
+      &HashMap::new(),
+      &HashMap::new(),
+    );
+    match &bad_plans[0].target {
+      PlannedProxyTarget::Unready { message, route_label } => {
+        assert!(message.contains("已失效"));
+        assert!(route_label.as_deref().is_some_and(|l| l.contains("固定节点已失效")));
+      }
+      other => panic!("expected Unready for invalid pinned node, got {other:?}"),
+    }
+
+    let mut auto_acc = make_test_account(
+      ProviderId::muse(),
+      "00000000-0000-4000-8000-000000000912",
+      "AutoPool",
+    );
+    auto_acc.proxy_pool_id = Some("pool-multi".to_string());
+    let (auto_plans, _) = SessionManager::plan_account_proxy_health_probes(
+      &[auto_acc],
+      &pools,
+      &HashMap::new(),
+      false,
+      &HashMap::new(),
+      &HashMap::new(),
+    );
+    match &auto_plans[0].target {
+      PlannedProxyTarget::Pool { probe_urls, primary_url, fallback_url, .. } => {
+        assert_eq!(probe_urls.len(), 3);
+        assert!(primary_url.is_some());
+        assert!(fallback_url.is_some());
+      }
+      other => panic!("expected Pool probe target, got {other:?}"),
+    }
+  }
+
+  #[test]
+  fn strict_proxy_resolution_refuses_relay_account_when_relay_disabled_and_redacts_creds() {
+    let masked = crate::session_manager::redact_proxy_credentials_in_text(
+      "connect failed via http://alice:secret123@proxy.example.com:8080 timeout",
+    );
+    assert!(!masked.contains("alice"));
+    assert!(!masked.contains("secret123"));
+    assert!(masked.contains("http://proxy.example.com:8080"));
+
+    let mut store = AccountsStoreFile::default();
+    store.settings.relay_proxy.enabled = false;
+    let mut acc = make_test_account(
+      ProviderId::muse(),
+      "00000000-0000-4000-8000-000000000913",
+      "RelayAcc",
+    );
+    acc.proxy_url = Some("http://127.0.0.1:7890".to_string());
+    acc.proxy_via_relay = true;
+    let err = SessionManager::resolve_account_effective_proxy_strict(&store, &acc)
+      .expect_err("relay disabled must refuse direct/landing fallback");
+    assert!(err.contains("前置代理") || err.contains("中转"));
+  }
+
+  #[test]
+  fn remote_sync_revision_check_handles_slower_remote_clock() {
+    // Even if remote clock (900) < last seen exported_at_ms (1000), a new revision triggers merge.
+    assert!(SessionManager::should_apply_remote_sync_snapshot(
+      0,
+      Some(42),
+      Some(41),
+      900,
+      1000,
+    ));
+    // Matching revision and non-newer timestamp can skip redundant apply.
+    assert!(!SessionManager::should_apply_remote_sync_snapshot(
+      0,
+      Some(42),
+      Some(42),
+      900,
+      1000,
+    ));
+  }
+
+  #[cfg(desktop)]
+  #[test]
+  fn enforce_keep_ready_limits_after_merge_stops_same_exit_duplicate() {
+    let mut store = AccountsStoreFile::default();
+    store.settings.isolate_same_proxy_keep_alive = true;
+    let pool = ProxyPool {
+      id: "single-exit".to_string(),
+      name: "单节点池".to_string(),
+      proxies: vec!["http://127.0.0.1:7891".to_string()],
+      timezone: None,
+      subscription_url: None,
+      node_filter: None,
+      subscription_nodes: Vec::new(),
+      subscription_updated_at_ms: None,
+      updated_at_ms: 0,
+      bypass_tun: true,
+      dynamic_rotating: false,
+    };
+    store.proxy_pools.push(pool);
+    let mut a1 = make_test_account(ProviderId::muse(), "00000000-0000-4000-8000-000000000921", "A1");
+    a1.auth_state = AuthState::Authenticated;
+    a1.keep_ready = true;
+    a1.keep_ready_updated_at_ms = Some(200);
+    a1.proxy_pool_id = Some("single-exit".to_string());
+    let mut a2 = make_test_account(ProviderId::muse(), "00000000-0000-4000-8000-000000000922", "A2");
+    a2.auth_state = AuthState::Authenticated;
+    a2.keep_ready = true;
+    a2.keep_ready_updated_at_ms = Some(100);
+    a2.proxy_pool_id = Some("single-exit".to_string());
+    store.accounts.push(a1);
+    store.accounts.push(a2);
+
+    let demoted = SessionManager::enforce_keep_ready_limits_after_merge(&mut store);
+    assert_eq!(demoted.len(), 1);
+    assert!(store.accounts[0].keep_ready);
+    assert!(!store.accounts[1].keep_ready);
+  }
+
+  #[test]
+  fn lightweight_muse_channel_ready_requires_matching_route_and_verified_channel() {
+    let st = MuseVmKeepAliveState {
+      last_attempt_ms: 10_000,
+      last_success_ms: 10_000,
+      consecutive_failures: 0,
+      next_retry_after_ms: 0,
+      route_fingerprint: Some("route-A".to_string()),
+      vm_ready: true,
+      channel_ready: false,
+      channel_last_verified_ms: 0,
+    };
+    // VM alive alone is NOT channel ready.
+    assert!(!SessionManager::is_lightweight_muse_channel_ready(
+      Some(&st),
+      Some("route-A"),
+      10_500,
+    ));
+
+    let st_ready = MuseVmKeepAliveState {
+      channel_ready: true,
+      channel_last_verified_ms: 10_000,
+      ..st.clone()
+    };
+    assert!(SessionManager::is_lightweight_muse_channel_ready(
+      Some(&st_ready),
+      Some("route-A"),
+      20_000,
+    ));
+    // Route change invalidates readiness immediately.
+    assert!(!SessionManager::is_lightweight_muse_channel_ready(
+      Some(&st_ready),
+      Some("route-B"),
+      20_000,
+    ));
+    // Stale > 180s invalidates readiness.
+    assert!(!SessionManager::is_lightweight_muse_channel_ready(
+      Some(&st_ready),
+      Some("route-A"),
+      200_000,
+    ));
+  }
+
+  #[tokio::test]
+  async fn pending_store_save_stays_dirty_across_concurrent_revision_bump() {
+    let temp_dir = std::env::temp_dir().join(format!("maam-save-rev-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&temp_dir).unwrap();
+    let mgr = SessionManager::new(temp_dir.clone());
+
+    let _rev1 = mgr.bump_store_disk_revision();
+    assert!(mgr.has_pending_store_save());
+
+    // Simulate a write finishing with an older revision while revision 2 is already bumped.
+    mgr.store_disk_written_revision.store(1, std::sync::atomic::Ordering::Release);
+    let _rev2 = mgr.bump_store_disk_revision();
+    assert!(mgr.has_pending_store_save());
+
+    mgr.flush_pending_store_save_blocking().unwrap();
+    assert!(!mgr.has_pending_store_save());
+    let _ = std::fs::remove_dir_all(&temp_dir);
+  }
+
+  #[test]
+  fn pending_login_clear_survives_retained_account_and_cancels_on_reauth() {
+    let mut logged_out = make_test_account(ProviderId::muse(), "uuid-clr-1", "Muse 1");
+    logged_out.auth_state = AuthState::LoggedOut;
+    assert_eq!(
+      SessionManager::classify_pending_login_clear_action(Some(&logged_out), false, false),
+      super::PendingLoginClearAction::ClearProfile
+    );
+    assert_eq!(
+      SessionManager::classify_pending_login_clear_action(Some(&logged_out), true, false),
+      super::PendingLoginClearAction::Defer
+    );
+    assert_eq!(
+      SessionManager::classify_pending_login_clear_action(Some(&logged_out), false, true),
+      super::PendingLoginClearAction::Defer
+    );
+
+    let mut reauthed = logged_out.clone();
+    reauthed.auth_state = AuthState::Authenticated;
+    assert_eq!(
+      SessionManager::classify_pending_login_clear_action(Some(&reauthed), false, false),
+      super::PendingLoginClearAction::DropEntry
+    );
+    assert_eq!(
+      SessionManager::classify_pending_login_clear_action(None, false, false),
+      super::PendingLoginClearAction::DropEntry
+    );
+  }
+
+  #[tokio::test]
+  async fn pending_login_clear_persists_across_store_reload() {
+    let temp_dir = std::env::temp_dir().join(format!("maam-login-clr-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&temp_dir).unwrap();
+    let mgr = SessionManager::new(temp_dir.clone());
+    let test_uuid = "00000000-0000-4000-8000-000000000c1a";
+    let key = AccountKey {
+      provider_id: ProviderId::muse(),
+      uuid: test_uuid.to_string(),
+    };
+    let rev = {
+      let mut locked = mgr.inner.lock().await;
+      locked.store.accounts.push(make_test_account(
+        ProviderId::muse(),
+        test_uuid,
+        "Retained",
+      ));
+      locked.store.pending_login_clear.push(key.clone());
+      mgr.bump_store_disk_revision()
+    };
+    mgr.persist_store_serialized(rev).await.unwrap();
+
+    let reloaded = crate::storage::load_or_migrate_store(&temp_dir.join("accounts.json"));
+    assert_eq!(reloaded.store.pending_login_clear, vec![key]);
+    let _ = std::fs::remove_dir_all(&temp_dir);
+  }
+
+  fn bb_tabs(specs: &[(&str, &str)]) -> Vec<(String, String, String)> {
+    specs
+      .iter()
+      .map(|(id, url)| (id.to_string(), format!("lbl_{id}"), url.to_string()))
+      .collect()
+  }
+
+  #[test]
+  fn idle_builtin_tabs_are_discarded_but_active_and_protected_are_kept() {
+    let tabs = bb_tabs(&[
+      ("t1", "https://a.example.com/"),
+      ("t2", "https://b.example.com/"),
+      ("t3", "https://c.example.com/"),
+      ("t4", "about:blank"),
+      ("t5", "https://e.example.com/"),
+    ]);
+    let now = 10_000_000u64;
+    let idle = 30 * 60 * 1000u64;
+    let mut last = HashMap::new();
+    last.insert("t1".to_string(), now - idle - 1);
+    last.insert("t2".to_string(), now - idle - 1);
+    last.insert("t3".to_string(), now - 60_000);
+    last.insert("t4".to_string(), now - idle - 1);
+    last.insert("t5".to_string(), now - idle - 1);
+    let protected: HashSet<String> = ["t5".to_string()].into_iter().collect();
+    let discarded = HashSet::new();
+
+    let picked = SessionManager::pick_discardable_builtin_tabs(
+      &tabs, Some("t1"), &discarded, &protected, &last, now, Some(idle),
+    );
+    // t1 当前标签、t3 刚用过、t4 不是网页、t5 Muse 在用：只剩 t2。
+    assert_eq!(picked, vec![("t2".to_string(), "lbl_t2".to_string())]);
+  }
+
+  #[test]
+  fn memory_pressure_discards_all_background_tabs_regardless_of_idle_time() {
+    let tabs = bb_tabs(&[("t1", "https://a.example.com/"), ("t2", "https://b.example.com/"), ("t3", "https://c.example.com/")]);
+    let now = 10_000_000u64;
+    let last: HashMap<String, u64> = tabs.iter().map(|(id, _, _)| (id.clone(), now)).collect();
+    let discarded: HashSet<String> = ["t3".to_string()].into_iter().collect();
+    let picked = SessionManager::pick_discardable_builtin_tabs(
+      &tabs, Some("t1"), &discarded, &HashSet::new(), &last, now, None,
+    );
+    // 内存紧张：刚用过的 t2 也卸载；t3 已卸载不重复处理；当前标签 t1 保留。
+    assert_eq!(picked, vec![("t2".to_string(), "lbl_t2".to_string())]);
+  }
+
+  #[test]
+  fn tabs_without_activity_record_are_not_discarded_on_idle_check() {
+    let tabs = bb_tabs(&[("t1", "https://a.example.com/"), ("t2", "https://b.example.com/")]);
+    let picked = SessionManager::pick_discardable_builtin_tabs(
+      &tabs, Some("t1"), &HashSet::new(), &HashSet::new(), &HashMap::new(), 10_000_000, Some(1_000),
+    );
+    assert!(picked.is_empty());
   }

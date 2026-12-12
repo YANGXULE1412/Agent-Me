@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-bind-muse-browser-plugin-account"
+description = "Enables the bind_muse_browser_plugin_account command without any pre-configured scope."
+commands.allow = ["bind_muse_browser_plugin_account"]
+
+[[permission]]
+identifier = "deny-bind-muse-browser-plugin-account"
+description = "Denies the bind_muse_browser_plugin_account command without any pre-configured scope."
+commands.deny = ["bind_muse_browser_plugin_account"]

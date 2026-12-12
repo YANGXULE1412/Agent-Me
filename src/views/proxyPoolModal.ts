@@ -14,6 +14,7 @@ import {
   isSameKey,
   localizeAccountAlias,
   localizeProviderShortName,
+  redactProxyCredentialsInText,
   sanitizeProxyDisplay,
 } from "../utils/accountHelpers";
 
@@ -103,7 +104,7 @@ export function renderProxyPoolModalHtml(
           })),
         ...relayPool.proxies.map((p) => ({
           id: `manual:${p}`,
-          label: t("[手动] {0}", p),
+          label: t("[手动] {0}", sanitizeProxyDisplay(p)),
         })),
       ]
     : [];
@@ -252,7 +253,7 @@ export function renderProxyPoolModalHtml(
                               ${ppModal.testResults
                                 .map(
                                   (r) =>
-                                    `<div class="pool-test-item ${r.ok ? "ok" : "err"}"><span class="pool-test-url">${escapeHtml(sanitizeProxyDisplay(r.proxy))}</span><span>${r.ok ? `${r.latencyMs}ms` : escapeHtml(r.message)}</span></div>`
+                                    `<div class="pool-test-item ${r.ok ? "ok" : "err"}"><span class="pool-test-url">${escapeHtml(sanitizeProxyDisplay(r.proxy))}</span><span>${r.ok ? `${r.latencyMs}ms` : escapeHtml(redactProxyCredentialsInText(r.message))}</span></div>`
                                 )
                                 .join("")}
                             </div>`

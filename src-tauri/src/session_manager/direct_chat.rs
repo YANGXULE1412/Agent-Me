@@ -1373,6 +1373,7 @@ impl SessionManager {
             let prompt_to_send = context_prompt.as_deref().unwrap_or(&content);
             mgr
               .send_muse_protocol_with_tracking(
+                &app_handle,
                 &key,
                 proxy_url.as_ref(),
                 &cookie_header,

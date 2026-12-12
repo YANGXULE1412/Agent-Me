@@ -54,6 +54,11 @@ import {
   patchBuiltinBrowserStatusDom,
   patchBuiltinBrowserTabsDom,
 } from "./views/builtinBrowserPane";
+import {
+  buildRoutePickerPopoverHtml,
+  loadNodeLatencyCache,
+  saveNodeLatencyCache,
+} from "./views/routePicker";
 import type {
   AccountProxyHealthResult,
   ChatFilterPill,
@@ -92,6 +97,7 @@ import {
   localizeProviderShortName,
   parseCueRoleUuid,
   renderCategoryIcon,
+  redactProxyCredentialsInText,
   renderMemberAvatarNode,
   renderProviderLogo,
   renderUserAvatarHtml,
@@ -170,6 +176,7 @@ import type {
   AiReplyNotificationPayload,
   BuiltinBrowserEvent,
   BuiltinBrowserNavEvent,
+  BuiltinBrowserRecoverableTab,
   BuiltinBrowserSelectionEvent,
   BuiltinBrowserState,
   BuiltinBrowserTabInfo,
@@ -202,6 +209,8 @@ import type {
   LocalClashControllerInfo,
   LocalClashDiscoveryResult,
   ManagerSnapshot,
+  MuseBrowserPluginConfig,
+  MuseBrowserPluginStatus,
   NotificationClickTarget,
   PromptTemplate,
   ProviderId,
@@ -254,12 +263,15 @@ function resolveAccountPoolSummary(
   pinnedNodeName: string | null;
   resolvedNodeName: string | null;
   isAuto: boolean;
+  hasInvalidPinnedNode?: boolean;
   failoverActive?: boolean;
 } | null {
   if (!acc.proxyPoolId) return null;
   const pool = (snapshot.proxyPools ?? []).find((pl) => pl.id === acc.proxyPoolId);
   if (!pool) return null;
-  const pinnedNodeName = resolvePoolNodeDisplayName(pool, acc.proxyPoolNodeId);
+  const rawPinnedId = (acc.proxyPoolNodeId ?? "").trim();
+  const pinnedNodeName = resolvePoolNodeDisplayName(pool, rawPinnedId);
+  const hasInvalidPinnedNode = Boolean(rawPinnedId && !pinnedNodeName);
   const activeRoute = (snapshot.activeRoutes ?? []).find(
     (r) => r.providerId === acc.providerId && r.uuid === acc.uuid && r.poolId === pool.id
   );
@@ -271,17 +283,34 @@ function resolveAccountPoolSummary(
     activeRoute?.displayLabel.startsWith(`${pool.name} · `)
       ? activeRoute.displayLabel.slice(`${pool.name} · `.length)
       : null;
-  const resolvedNodeName =
-    liveNodeName ??
-    pinnedNodeName ??
-    (candidates.length > 0 ? candidates[hashPoolNodeIndex(acc.uuid, candidates.length)] : null);
+  const resolvedNodeName = hasInvalidPinnedNode
+    ? null
+    : (liveNodeName ??
+      pinnedNodeName ??
+      (candidates.length > 0 ? candidates[hashPoolNodeIndex(acc.uuid, candidates.length)] : null));
   return {
     poolName: pool.name,
     pinnedNodeName,
     resolvedNodeName,
-    isAuto: pinnedNodeName === null,
+    isAuto: !rawPinnedId,
+    hasInvalidPinnedNode,
     failoverActive: activeRoute?.failoverActive ?? false,
   };
+}
+
+function mergeSubscriptionNodesById(
+  prevNodes: SubscriptionNode[] | null | undefined,
+  fetchedNodes: SubscriptionNode[],
+  defaultEnabledFn: (node: SubscriptionNode, index: number) => boolean
+): SubscriptionNode[] {
+  const prevEnabledMap = new Map((prevNodes ?? []).map((n) => [n.id, n.enabled]));
+  return fetchedNodes.map((n, idx) => {
+    const prev = prevEnabledMap.get(n.id);
+    return {
+      ...n,
+      enabled: prev !== undefined ? prev : defaultEnabledFn(n, idx),
+    };
+  });
 }
 
 function resolveProxyPoolTestProviderId(
@@ -741,7 +770,10 @@ let builtinBrowserUrlInput = "https://www.bing.com";
 let builtinBrowserTitle = "";
 let builtinBrowserTabs: BuiltinBrowserTabInfo[] = [];
 let builtinBrowserActiveTabId = "";
-let builtinBrowserDirectControl = true;
+let museBrowserSharing = false;
+let musePluginStatus: MuseBrowserPluginStatus | null = null;
+let musePluginPanelOpen = false;
+let musePluginBusy = false;
 let builtinBrowserRunning = false;
 let builtinBrowserPaused = false;
 let builtinBrowserStep = 0;
@@ -749,6 +781,8 @@ let builtinBrowserMaxSteps = 0;
 let builtinBrowserTaskId: string | null = null;
 let builtinBrowserStatusText = "";
 let builtinBrowserStatusError = false;
+let builtinBrowserProxyBlockedError: string | null = null;
+let builtinBrowserRecoverableTabs: BuiltinBrowserRecoverableTab[] = [];
 let builtinBrowserLayoutRaf: number | null = null;
 let lastBuiltinBrowserLayoutKey = "";
 
@@ -826,7 +860,11 @@ function switchBuiltinBrowserTabAction(tid: string): void {
       applyBuiltinBrowserState(st, true);
       syncBuiltinBrowserLayoutToBackend(true);
     })
-    .catch(() => {});
+    .catch((err) => {
+      builtinBrowserStatusText = redactProxyCredentialsInText(String(err));
+      builtinBrowserStatusError = true;
+      syncBuiltinBrowserStatusUi();
+    });
 }
 
 function closeBuiltinBrowserTabAction(tid: string): void {
@@ -839,7 +877,11 @@ function closeBuiltinBrowserTabAction(tid: string): void {
     .then((st) => {
       applyBuiltinBrowserState(st, true);
     })
-    .catch(() => {});
+    .catch((err) => {
+      builtinBrowserStatusText = redactProxyCredentialsInText(String(err));
+      builtinBrowserStatusError = true;
+      syncBuiltinBrowserStatusUi();
+    });
 }
 
 function openNewBuiltinBrowserTabAction(): void {
@@ -874,16 +916,42 @@ function applyBuiltinBrowserState(
   const nextTabsJson = JSON.stringify(nextTabs);
   const prevActive = builtinBrowserActiveTabId;
   const nextActive = st.activeTabId ?? "";
+  const sharingChanged = museBrowserSharing !== st.museSharing;
+  museBrowserSharing = st.museSharing;
+  const prevPluginJson = JSON.stringify(musePluginStatus);
+  const nextPlugin = st.musePluginStatus ?? null;
+  const nextPluginJson = JSON.stringify(nextPlugin);
+  musePluginStatus = nextPlugin;
+  const pluginChanged = prevPluginJson !== nextPluginJson;
   const prevTitle = builtinBrowserTitle;
   const nextTitle = st.title ?? "";
+  const prevBlocked = builtinBrowserProxyBlockedError;
+  const nextBlocked = st.proxyBlockedError ?? null;
+  const prevRecJson = JSON.stringify(builtinBrowserRecoverableTabs);
+  const nextRec = Array.isArray(st.recoverableTabs) ? st.recoverableTabs : [];
+  const nextRecJson = JSON.stringify(nextRec);
   builtinBrowserTabs = nextTabs;
   builtinBrowserActiveTabId = nextActive;
   builtinBrowserTitle = nextTitle;
+  builtinBrowserProxyBlockedError = nextBlocked;
+  builtinBrowserRecoverableTabs = nextRec;
+  const overlayChanged = prevBlocked !== nextBlocked || prevRecJson !== nextRecJson;
+  const tabAvailabilityChanged = Boolean(prevActive) !== Boolean(nextActive);
+  if (allowRerender && builtinBrowserOpen && (sharingChanged || pluginChanged || tabAvailabilityChanged)) {
+    render();
+    syncBuiltinBrowserLayoutToBackend(true);
+    return;
+  }
   if (
     allowRerender &&
     builtinBrowserOpen &&
-    (prevTabsJson !== nextTabsJson || prevActive !== nextActive || prevTitle !== nextTitle)
+    (overlayChanged || prevTabsJson !== nextTabsJson || prevActive !== nextActive || prevTitle !== nextTitle)
   ) {
+    if (overlayChanged) {
+      render();
+      syncBuiltinBrowserLayoutToBackend(true);
+      return;
+    }
     const patched = patchBuiltinBrowserTabsDom(
       builtinBrowserTabs,
       builtinBrowserActiveTabId,
@@ -908,6 +976,10 @@ async function triggerBuiltinBrowserPrompt(promptText: string): Promise<void> {
     snapshot.accounts[0];
   if (!targetAcc) {
     showInlineNotice(t("请先在左侧选择或登录一个 AI 账号"));
+    return;
+  }
+  if (museBrowserSharing && targetAcc.providerId === "muse") {
+    showInlineNotice(t("请在当前 Muse 对话中操作共享标签页"));
     return;
   }
   if (!builtinBrowserOpen) {
@@ -1131,7 +1203,7 @@ function syncBuiltinBrowserLayoutToBackend(immediate = false): void {
           width: 0,
           height: 0,
           url: null,
-          directControl: builtinBrowserDirectControl,
+          directControl: false,
         }).catch(() => {});
       }
       return;
@@ -1140,7 +1212,12 @@ function syncBuiltinBrowserLayoutToBackend(immediate = false): void {
     if (!hole) return;
     const rect = hole.getBoundingClientRect();
     if (rect.width <= 40 || rect.height <= 40) return;
-    const key = `vis|${rect.left.toFixed(1)}|${rect.top.toFixed(1)}|${rect.width.toFixed(1)}|${rect.height.toFixed(1)}|dc:${builtinBrowserDirectControl ? 1 : 0}`;
+    const directCtrlForActive = Boolean(
+      builtinBrowserOpen &&
+      snapshot?.activeAccount &&
+      snapshot.activeAccount.providerId !== "muse"
+    );
+    const key = `vis|${rect.left.toFixed(1)}|${rect.top.toFixed(1)}|${rect.width.toFixed(1)}|${rect.height.toFixed(1)}|dc:${directCtrlForActive ? 1 : 0}`;
     if (lastBuiltinBrowserLayoutKey === key) return;
     lastBuiltinBrowserLayoutKey = key;
     void invoke<BuiltinBrowserState>("set_builtin_browser_layout", {
@@ -1150,12 +1227,16 @@ function syncBuiltinBrowserLayoutToBackend(immediate = false): void {
       width: rect.width,
       height: rect.height,
       url: null,
-      directControl: builtinBrowserDirectControl,
+      directControl: directCtrlForActive,
     })
       .then((st) => {
         applyBuiltinBrowserState(st, true);
       })
-      .catch(() => {});
+      .catch(() => {
+        if (lastBuiltinBrowserLayoutKey === key) {
+          lastBuiltinBrowserLayoutKey = "";
+        }
+      });
   };
   if (immediate) {
     if (builtinBrowserLayoutRaf !== null) {
@@ -1460,6 +1541,19 @@ const poolsAccountIpResultMap = new Map<string, ProxyTestResult>();
 let poolsTestingPoolId: string | null = null;
 let poolsRefreshingSubPoolId: string | null = null;
 const poolsNodeLatencyMap = new Map<string, ProxyPoolSubLatency>();
+loadNodeLatencyCache(poolsNodeLatencyMap);
+const poolsTestingSet = new Set<string>();
+const poolsAutoTestedOnOpen = new Set<string>();
+const BB_AUTO_CONTROL_KEY = "agentme.bbAutoControl.v1";
+let bbAutoControlEnabled = (() => {
+  try {
+    return localStorage.getItem(BB_AUTO_CONTROL_KEY) !== "false";
+  } catch {
+    return true;
+  }
+})();
+let pendingDeleteNoteId: string | null = null;
+let pendingDeleteNoteTimer: number | null = null;
 
 function canShowDesktopDrawer(): boolean {
   return desktopDrawerOpen && window.innerWidth - getDesktopLeftPaneWidth() >= 620;
@@ -2396,6 +2490,353 @@ function renderDesktopPoolsTab(state: ManagerSnapshot, query: string): string {
   });
 }
 
+type RoutePickerOpenState = {
+  kind: "pools-account" | "account-modal";
+  providerId?: string;
+  uuid?: string;
+  currentValue: string;
+  directLabel: string;
+  customUrl?: string;
+  hasInvalidPinnedNode?: boolean;
+  searchQuery: string;
+  anchorEl: HTMLElement;
+};
+
+let activeRoutePicker: RoutePickerOpenState | null = null;
+
+function closeRoutePicker(): void {
+  activeRoutePicker = null;
+  document.querySelector("#route-picker-popover")?.remove();
+}
+
+function resolveAnchorInvalidPinned(stateOpen: RoutePickerOpenState): boolean {
+  if (!snapshot) return false;
+  if (stateOpen.kind === "account-modal" && (modal.kind === "add" || modal.kind === "rename")) {
+    const pid = modal.proxyPoolIdDraft.trim();
+    const nid = modal.proxyPoolNodeIdDraft.trim();
+    const pool = pid ? (snapshot.proxyPools ?? []).find((p) => p.id === pid) : undefined;
+    if (!pid || !pool || !nid) return false;
+    if (nid.startsWith("manual:")) return !pool.proxies.includes(nid.slice("manual:".length));
+    return !(pool.subscriptionNodes ?? []).some((n) => n.enabled && n.id === nid);
+  }
+  if (stateOpen.kind === "pools-account" && stateOpen.providerId && stateOpen.uuid) {
+    const acc = snapshot.accounts.find(
+      (a) => a.providerId === stateOpen.providerId && a.uuid === stateOpen.uuid
+    );
+    const pid = acc?.proxyPoolId?.trim();
+    const nid = acc?.proxyPoolNodeId?.trim();
+    const pool = pid ? (snapshot.proxyPools ?? []).find((p) => p.id === pid) : undefined;
+    if (!pid || !pool || !nid) return false;
+    if (nid.startsWith("manual:")) return !pool.proxies.includes(nid.slice("manual:".length));
+    return !(pool.subscriptionNodes ?? []).some((n) => n.enabled && n.id === nid);
+  }
+  return false;
+}
+
+function positionRoutePickerPopover(pop: HTMLElement, stateOpen: RoutePickerOpenState): boolean {
+  const anchorRect = stateOpen.anchorEl.getBoundingClientRect();
+  if (anchorRect.width === 0 && anchorRect.height === 0) return false;
+  let left = Math.max(8, Math.round(anchorRect.left));
+  let width = 320;
+  if (stateOpen.kind === "pools-account") {
+    const midCol = stateOpen.anchorEl.closest<HTMLElement>(".wx-middle-col");
+    const colRect = midCol?.getBoundingClientRect();
+    if (colRect && colRect.width > 120) {
+      // Keep strictly inside the left/middle column so native child WebView never occludes it.
+      left = Math.max(8, Math.round(colRect.left + 4));
+      width = Math.max(220, Math.round(colRect.width - 8));
+    } else {
+      width = Math.min(Math.max(anchorRect.width, 260), window.innerWidth - 16);
+      left = Math.max(8, Math.min(anchorRect.left, window.innerWidth - width - 8));
+    }
+  } else {
+    width = Math.min(Math.max(anchorRect.width, 360), window.innerWidth - 24);
+    left = Math.max(12, Math.min(anchorRect.left, window.innerWidth - width - 12));
+  }
+  const spaceBelow = window.innerHeight - anchorRect.bottom - 10;
+  const spaceAbove = anchorRect.top - 10;
+  pop.style.left = `${left}px`;
+  pop.style.width = `${width}px`;
+  if (spaceBelow < 230 && spaceAbove > spaceBelow) {
+    pop.style.top = "auto";
+    pop.style.bottom = `${Math.max(8, Math.round(window.innerHeight - anchorRect.top + 4))}px`;
+    pop.style.maxHeight = `${Math.max(160, Math.min(400, Math.floor(spaceAbove)))}px`;
+  } else {
+    pop.style.bottom = "auto";
+    pop.style.top = `${Math.round(anchorRect.bottom + 4)}px`;
+    pop.style.maxHeight = `${Math.max(160, Math.min(400, Math.floor(spaceBelow)))}px`;
+  }
+  return true;
+}
+
+async function applyPoolsAccountRoutePick(
+  providerId: string,
+  uuid: string,
+  val: string
+): Promise<void> {
+  if (val === "custom") return;
+  const keyStr = `${providerId}:${uuid}`;
+  poolsAssigningAccountKey = keyStr;
+  poolsAssignFeedback = null;
+  poolsAccountIpResultMap.delete(keyStr);
+  rerenderPreservingScroll();
+  try {
+    if (val === "direct") {
+      snapshot = await invoke<ManagerSnapshot>("rename_account", {
+        providerId,
+        uuid,
+        alias: "",
+        proxyUrl: "",
+        timezone: null,
+        proxyPoolId: "",
+        proxyPoolNodeId: "",
+        proxyViaRelay: null,
+      });
+      poolsAssignFeedback = { key: keyStr, ok: true, text: t("已切换为直连") };
+    } else if (val.startsWith("pool:")) {
+      const rest = val.slice("pool:".length);
+      const sep = rest.indexOf("|");
+      const poolId = sep >= 0 ? rest.slice(0, sep) : rest;
+      const nodeId = sep >= 0 ? rest.slice(sep + 1) : "";
+      snapshot = await invoke<ManagerSnapshot>("rename_account", {
+        providerId,
+        uuid,
+        alias: "",
+        proxyUrl: null,
+        timezone: null,
+        proxyPoolId: poolId,
+        proxyPoolNodeId: nodeId,
+        proxyViaRelay: null,
+      });
+      poolsAssignFeedback = { key: keyStr, ok: true, text: t("已更新账号节点") };
+    }
+  } catch (err) {
+    poolsAssignFeedback = { key: keyStr, ok: false, text: String(err) };
+  } finally {
+    poolsAssigningAccountKey = null;
+    rerenderPreservingScroll();
+  }
+}
+
+async function testPoolsLatencies(poolIds: string[]): Promise<void> {
+  if (!snapshot) return;
+  const curState = snapshot;
+  const targetPoolIds = poolIds.filter((id) => !poolsTestingSet.has(id));
+  if (targetPoolIds.length === 0) return;
+  for (const id of targetPoolIds) {
+    poolsTestingSet.add(id);
+  }
+  renderRoutePickerPopover();
+  const fallbackPid = curState.selectedProviderId;
+  await Promise.all(
+    targetPoolIds.map(async (poolId) => {
+      const pool = (curState.proxyPools ?? []).find((p) => p.id === poolId);
+      if (!pool) {
+        poolsTestingSet.delete(poolId);
+        return;
+      }
+      const subNodes = (pool.subscriptionNodes ?? []).filter((n) => n.enabled);
+      const targetProv = resolveProxyPoolTestProviderId(
+        [],
+        fallbackPid,
+        subNodes.length > 0,
+        curState.providers
+      );
+      try {
+        const collected: ProxyPoolNodeTestResult[] = [];
+        if (subNodes.length > 0) {
+          const subRes = await invoke<ProxyPoolNodeTestResult[]>("test_proxy_pool", {
+            providerId: targetProv,
+            rawProxies: [],
+            subscriptionNodes: subNodes,
+            bypassTun: pool.bypassTun ?? true,
+          });
+          collected.push(...subRes);
+        }
+        if (pool.proxies.length > 0) {
+          const manRes = await invoke<ProxyPoolNodeTestResult[]>("test_proxy_pool", {
+            providerId: targetProv,
+            rawProxies: pool.proxies,
+            subscriptionNodes: null,
+            bypassTun: pool.bypassTun ?? true,
+          });
+          collected.push(...manRes);
+        }
+        for (const r of collected) {
+          const lat: ProxyPoolSubLatency = { ok: r.ok, latencyMs: r.latencyMs, message: r.message };
+          if (r.nodeId) poolsNodeLatencyMap.set(`${poolId}:${r.nodeId}`, lat);
+          if (r.proxy) poolsNodeLatencyMap.set(`${poolId}:${r.proxy}`, lat);
+        }
+        saveNodeLatencyCache(poolsNodeLatencyMap);
+      } catch {
+        // leave untested nodes untouched on error
+      } finally {
+        poolsTestingSet.delete(poolId);
+        if (activeRoutePicker) renderRoutePickerPopover();
+      }
+    })
+  );
+  if (!activeRoutePicker) {
+    rerenderPreservingScroll();
+  }
+}
+
+function renderRoutePickerPopover(): void {
+  if (!activeRoutePicker || !snapshot) {
+    document.querySelector("#route-picker-popover")?.remove();
+    return;
+  }
+  const st = activeRoutePicker;
+  const pools = snapshot.proxyPools ?? [];
+  let pop = document.querySelector<HTMLElement>("#route-picker-popover");
+  const prevSearch = document.activeElement?.id === "route-picker-search-input"
+    ? (document.activeElement as HTMLInputElement)
+    : null;
+  const selStart = prevSearch?.selectionStart ?? null;
+  const selEnd = prevSearch?.selectionEnd ?? null;
+  if (!pop) {
+    pop = document.createElement("div");
+    pop.id = "route-picker-popover";
+    pop.className = "route-picker-popover";
+    document.body.appendChild(pop);
+  }
+  if (!positionRoutePickerPopover(pop, st)) {
+    closeRoutePicker();
+    return;
+  }
+  pop.innerHTML = buildRoutePickerPopoverHtml({
+    kind: st.kind,
+    currentValue: st.currentValue,
+    directLabel: st.directLabel,
+    customUrl: st.customUrl,
+    hasInvalidPinnedNode: resolveAnchorInvalidPinned(st),
+    searchQuery: st.searchQuery,
+    pools,
+    nodeLatencyMap: poolsNodeLatencyMap,
+    testingPoolIds: poolsTestingSet,
+  });
+  const searchEl = pop.querySelector<HTMLInputElement>("#route-picker-search-input");
+  if (prevSearch && searchEl) {
+    searchEl.focus({ preventScroll: true });
+    if (selStart !== null && selEnd !== null) {
+      try {
+        searchEl.setSelectionRange(selStart, selEnd);
+      } catch {}
+    }
+  }
+  searchEl?.addEventListener("input", () => {
+    if (!activeRoutePicker) return;
+    activeRoutePicker.searchQuery = searchEl.value;
+    renderRoutePickerPopover();
+  });
+  pop.querySelector("#route-picker-speedtest-btn")?.addEventListener("click", (ev) => {
+    ev.stopPropagation();
+    void testPoolsLatencies(pools.map((p) => p.id));
+  });
+  pop.querySelectorAll<HTMLButtonElement>("[data-route-pick-value]").forEach((btn) => {
+    btn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      const raw = btn.dataset.routePickValue ?? "direct";
+      const curPicker = activeRoutePicker;
+      closeRoutePicker();
+      if (!curPicker) return;
+      if (curPicker.kind === "pools-account" && curPicker.providerId && curPicker.uuid) {
+        void applyPoolsAccountRoutePick(curPicker.providerId, curPicker.uuid, raw);
+      } else if (curPicker.kind === "account-modal" && (modal.kind === "add" || modal.kind === "rename")) {
+        if (raw === "direct") {
+          modal.proxyPoolIdDraft = "";
+          modal.proxyPoolNodeIdDraft = "";
+          modal.proxyDraft = "";
+          modal.proxyViaRelayDraft = false;
+          modal.customProxyMode = false;
+        } else if (raw === "custom") {
+          modal.proxyPoolIdDraft = "";
+          modal.proxyPoolNodeIdDraft = "";
+          modal.customProxyMode = true;
+        } else if (raw.startsWith("pool:")) {
+          const rest = raw.slice("pool:".length);
+          const sep = rest.indexOf("|");
+          modal.proxyPoolIdDraft = sep >= 0 ? rest.slice(0, sep) : rest;
+          modal.proxyPoolNodeIdDraft = sep >= 0 ? rest.slice(sep + 1) : "";
+          modal.proxyDraft = "";
+          modal.proxyViaRelayDraft = false;
+          modal.customProxyMode = false;
+        }
+        modal.proxyTestResult = null;
+        modal.error = undefined;
+        render();
+      }
+    });
+  });
+}
+
+function openRoutePickerFromTrigger(trigger: HTMLElement): void {
+  if (!snapshot || (trigger as HTMLButtonElement).disabled) return;
+  const kind = trigger.dataset.routePickerKind === "account-modal" ? "account-modal" : "pools-account";
+  const providerId = trigger.dataset.routeProvider;
+  const uuid = trigger.dataset.routeUuid;
+  const currentValue = trigger.dataset.currentValue ?? "direct";
+  const directLabel = trigger.dataset.directLabel ?? t("直连");
+  if (
+    activeRoutePicker &&
+    activeRoutePicker.kind === kind &&
+    activeRoutePicker.providerId === providerId &&
+    activeRoutePicker.uuid === uuid
+  ) {
+    closeRoutePicker();
+    return;
+  }
+  const acc =
+    kind === "pools-account" && providerId && uuid
+      ? snapshot.accounts.find((a) => a.providerId === providerId && a.uuid === uuid)
+      : undefined;
+  activeRoutePicker = {
+    kind,
+    providerId,
+    uuid,
+    currentValue,
+    directLabel,
+    customUrl: acc?.proxyUrl ?? undefined,
+    searchQuery: "",
+    anchorEl: trigger,
+  };
+  renderRoutePickerPopover();
+  const untestedPoolIds = (snapshot.proxyPools ?? [])
+    .filter((pool) => {
+      if (poolsAutoTestedOnOpen.has(pool.id) || poolsTestingSet.has(pool.id)) return false;
+      const enabledSubs = (pool.subscriptionNodes ?? []).filter((n) => n.enabled);
+      const hasNodes = enabledSubs.length > 0 || pool.proxies.length > 0;
+      if (!hasNodes) return false;
+      return (
+        !enabledSubs.some((n) => poolsNodeLatencyMap.has(`${pool.id}:${n.id}`)) &&
+        !pool.proxies.some((p) => poolsNodeLatencyMap.has(`${pool.id}:${p}`))
+      );
+    })
+    .map((p) => p.id);
+  if (untestedPoolIds.length > 0) {
+    for (const id of untestedPoolIds) {
+      poolsAutoTestedOnOpen.add(id);
+    }
+    void testPoolsLatencies(untestedPoolIds);
+  }
+}
+
+function syncRoutePickerPopoverAfterRender(): void {
+  if (!activeRoutePicker) return;
+  const cur = activeRoutePicker;
+  let selector = `[data-route-picker-trigger="1"][data-route-picker-kind="${cur.kind}"]`;
+  if (cur.providerId) selector += `[data-route-provider="${CSS.escape(cur.providerId)}"]`;
+  if (cur.uuid) selector += `[data-route-uuid="${CSS.escape(cur.uuid)}"]`;
+  const nextAnchor = document.querySelector<HTMLElement>(selector);
+  if (!nextAnchor) {
+    closeRoutePicker();
+    return;
+  }
+  cur.anchorEl = nextAnchor;
+  cur.currentValue = nextAnchor.dataset.currentValue ?? cur.currentValue;
+  renderRoutePickerPopover();
+}
+
 function renderDesktopNotesTab(state: ManagerSnapshot, query: string): string {
   const notes = state.notes ?? [];
   const q = query.trim().toLowerCase();
@@ -2438,13 +2879,14 @@ function renderDesktopNotesTab(state: ManagerSnapshot, query: string): string {
                     .slice(0, 3)
                     .map((tg) => `<span class="wx-note-tag">#${escapeHtml(tg)}</span>`)
                     .join("");
+                  const delConfirming = pendingDeleteNoteId === n.id;
                   return `
                     <div class="wx-note-card ${n.pinned ? "is-pinned" : ""}" data-open-note-id="${escapeHtml(n.id)}">
                       <div class="wx-note-card-top">
                         <span class="wx-note-title">${n.pinned ? `<span class="wx-note-pin" title="${tHtml("已置顶")}">★</span>` : ""}${escapeHtml(n.title)}</span>
                         <span class="wx-note-top-right">
                           <span class="wx-note-time">${escapeHtml(formatShortTime(n.updatedAtMs))}</span>
-                          <button class="wx-note-del-btn" data-delete-note-id="${escapeHtml(n.id)}" data-delete-note-title="${escapeHtml(n.title)}" title="${tHtml("删除笔记")}" type="button">${ICON_TRASH}</button>
+                          <button class="wx-note-del-btn ${delConfirming ? "confirming" : ""}" data-delete-note-id="${escapeHtml(n.id)}" data-delete-note-title="${escapeHtml(n.title)}" title="${delConfirming ? tHtml("再次点击确认删除") : tHtml("删除笔记")}" type="button">${delConfirming ? tHtml("确认?") : ICON_TRASH}</button>
                         </span>
                       </div>
                       ${preview ? `<div class="wx-note-preview">${escapeHtml(preview)}</div>` : ""}
@@ -2649,14 +3091,16 @@ function renderDesktopDetailDrawer(
   const drawerProxyText = poolSummary
     ? drawerHealth?.routeLabel
       ? drawerHealth.routeLabel
-      : poolSummary.resolvedNodeName
-        ? t(
-            "池 · {0} · {1} ({2})",
-            poolSummary.poolName,
-            poolSummary.resolvedNodeName,
-            poolSummary.failoverActive ? t("容灾生效") : poolSummary.isAuto ? t("自动") : t("固定")
-          )
-        : t("池 · {0} (自动)", poolSummary.poolName)
+      : poolSummary.hasInvalidPinnedNode
+        ? t("池 · {0} · 固定节点已失效（需重选）", poolSummary.poolName)
+        : poolSummary.resolvedNodeName
+          ? t(
+              "池 · {0} · {1} ({2})",
+              poolSummary.poolName,
+              poolSummary.resolvedNodeName,
+              poolSummary.failoverActive ? t("容灾生效") : poolSummary.isAuto ? t("自动") : t("固定")
+            )
+          : t("池 · {0} (自动)", poolSummary.poolName)
     : safeProxyUrl || t("直连网络");
   const pinId = `acc:${acc.providerId}:${acc.uuid}`;
   const isPinned = desktopPinnedIds.has(pinId);
@@ -2870,6 +3314,7 @@ async function toggleBuiltinBrowserFromShortcut(focusUrl = true): Promise<void> 
 }
 
 function buildBuiltinBrowserPaneHtml(state: ManagerSnapshot): string {
+  const activePid = state.activeAccount?.providerId ?? state.selectedProviderId;
   return renderBuiltinBrowserSidePane({
     state,
     widthPct: builtinBrowserWidthPct,
@@ -2877,13 +3322,111 @@ function buildBuiltinBrowserPaneHtml(state: ManagerSnapshot): string {
     title: builtinBrowserTitle,
     tabs: builtinBrowserTabs,
     activeTabId: builtinBrowserActiveTabId,
-    directControl: builtinBrowserDirectControl,
+    museSharing: museBrowserSharing,
+    pluginStatus: musePluginStatus,
+    pluginPanelOpen: musePluginPanelOpen,
+    pluginBusy: musePluginBusy,
     running: builtinBrowserRunning,
     paused: builtinBrowserPaused,
     step: builtinBrowserStep,
     maxSteps: builtinBrowserMaxSteps,
     statusText: builtinBrowserStatusText,
     statusError: builtinBrowserStatusError,
+    proxyBlockedError: builtinBrowserProxyBlockedError,
+    recoverableTabs: builtinBrowserRecoverableTabs,
+    autoControlEnabled: bbAutoControlEnabled,
+    showAutoControlToggle: activePid !== "muse",
+  });
+}
+
+function bindMuseBrowserShare(state: ManagerSnapshot): void {
+  const refresh = () => {
+    render();
+    syncBuiltinBrowserLayoutToBackend(true);
+  };
+  document.querySelector("#bb-auto-control-btn")?.addEventListener("click", () => {
+    bbAutoControlEnabled = !bbAutoControlEnabled;
+    try {
+      localStorage.setItem(BB_AUTO_CONTROL_KEY, bbAutoControlEnabled ? "true" : "false");
+    } catch {
+    }
+    refresh();
+  });
+  document.querySelector("#bb-muse-share")?.addEventListener("click", () => {
+    musePluginPanelOpen = !musePluginPanelOpen;
+    refresh();
+  });
+  document.querySelector("#bb-plugin-close")?.addEventListener("click", () => {
+    musePluginPanelOpen = false;
+    refresh();
+  });
+
+  const panel = document.querySelector<HTMLElement>("#bb-muse-plugin-panel");
+  if (!panel) return;
+
+  const currentPluginCfg = (): MuseBrowserPluginConfig => {
+    const base = state.settings.museBrowserPlugin ?? {
+      enabled: true,
+      readOnly: false,
+      allowAllMuseBackground: true,
+      relayMode: "native_muse",
+      customRelayUrl: "",
+      deviceKey: "",
+      museKey: "",
+      localPort: 17892,
+      publicMcpUrl: "",
+      autoStartTunnel: false,
+      userConfigured: true,
+      boundMuseUuids: [],
+    };
+    const enabledEl = panel.querySelector<HTMLInputElement>("#bb-plugin-enabled");
+    return {
+      ...base,
+      enabled: enabledEl ? enabledEl.checked : base.enabled,
+      readOnly: false,
+      allowAllMuseBackground: true,
+      relayMode: "native_muse",
+      userConfigured: true,
+      boundMuseUuids: base.boundMuseUuids ?? [],
+    };
+  };
+
+  const applyPluginConfig = async () => {
+    if (musePluginBusy) return;
+    musePluginBusy = true;
+    const nextCfg = currentPluginCfg();
+    refresh();
+    try {
+      snapshot = await invoke<ManagerSnapshot>("update_muse_browser_plugin_config", {
+        config: nextCfg,
+      });
+      musePluginStatus = await invoke<MuseBrowserPluginStatus>("get_muse_browser_plugin_status");
+    } catch (err) {
+      showInlineNotice(String(err));
+    } finally {
+      musePluginBusy = false;
+      refresh();
+    }
+  };
+
+  panel.querySelector<HTMLInputElement>("#bb-plugin-enabled")?.addEventListener("change", () => {
+    void applyPluginConfig();
+  });
+
+  panel.querySelector("#bb-plugin-reconnect-all")?.addEventListener("click", async () => {
+    if (musePluginBusy) return;
+    musePluginBusy = true;
+    refresh();
+    try {
+      musePluginStatus = await invoke<MuseBrowserPluginStatus>("reconnect_muse_browser_plugin");
+      snapshot = await invoke<ManagerSnapshot>("get_manager_state");
+      showInlineNotice(t("已触发全部 Muse 原生浏览器通道重新连接"));
+    } catch (err) {
+      showInlineNotice(String(err));
+    } finally {
+      musePluginBusy = false;
+      refresh();
+    }
   });
 }
 
@@ -2919,20 +3462,24 @@ function renderDesktopStageArea(
       (r) => r.providerId === displayAcc.providerId && r.uuid === displayAcc.uuid
     );
     const routeLabel = poolSummary
-      ? poolSummary.resolvedNodeName
-        ? poolSummary.failoverActive
-          ? t("节点: {0} (容灾)", poolSummary.resolvedNodeName)
-          : t("节点: {0}", poolSummary.resolvedNodeName)
-        : t("代理池: {0}", poolSummary.poolName)
+      ? poolSummary.hasInvalidPinnedNode
+        ? t("节点失效（需重选）")
+        : poolSummary.resolvedNodeName
+          ? poolSummary.failoverActive
+            ? t("节点: {0} (容灾)", poolSummary.resolvedNodeName)
+            : t("节点: {0}", poolSummary.resolvedNodeName)
+          : t("代理池: {0}", poolSummary.poolName)
       : displayAcc.proxyUrl
         ? t("独立代理")
         : "";
     const routeTitle = poolSummary
-      ? poolSummary.resolvedNodeName
-        ? `${poolSummary.poolName} · ${poolSummary.resolvedNodeName} (${
-            poolSummary.failoverActive ? t("容灾切换") : poolSummary.isAuto ? t("自动") : t("固定")
-          })`
-        : poolSummary.poolName
+      ? poolSummary.hasInvalidPinnedNode
+        ? t("{0} · 固定节点已失效，请重新选择", poolSummary.poolName)
+        : poolSummary.resolvedNodeName
+          ? `${poolSummary.poolName} · ${poolSummary.resolvedNodeName} (${
+              poolSummary.failoverActive ? t("容灾切换") : poolSummary.isAuto ? t("自动") : t("固定")
+            })`
+          : poolSummary.poolName
       : activeRoute?.displayLabel || sanitizeProxyDisplay(displayAcc.proxyUrl);
     const headerQuota = buildSidebarQuotaSummary(displayAcc, presence, quotaState);
     const modeHtml = `<span class="wx-stage-mode-pill webview">${tHtml("网页")}</span>`;
@@ -2968,7 +3515,7 @@ function renderDesktopStageArea(
           </div>
         </header>
         <div class="wx-stage-split">
-          <div class="wx-webview-mount-hole"></div>
+          <div class="wx-webview-mount-hole">${!activeAcc && switchingKey ? renderStageSwitchingPlaceholder(displayAcc) : ""}</div>
           ${showBuiltinBrowser ? buildBuiltinBrowserPaneHtml(state) : ""}
           ${drawerOpen && !showBuiltinBrowser ? renderDesktopDetailDrawer(state, provider, false) : ""}
         </div>
@@ -3011,6 +3558,17 @@ function syncViewModeFromSnapshot(state: ManagerSnapshot | null): void {
 
 function effectiveSwitchingKey(state: ManagerSnapshot): AccountKey | null {
   return state.switchingAccount ?? optimisticSwitching;
+}
+
+// 账号网页加载期间被放在管理页后面，挖空区域原本是空白；这里先显示载入提示，
+// 网页就绪后会盖到它上面。延迟淡入，已暖账号的瞬间切换不会闪出它。
+function renderStageSwitchingPlaceholder(acc: AccountRecord): string {
+  return `
+    <div class="wx-stage-switching" role="status" aria-live="polite">
+      <span class="wx-stage-switching-spinner" aria-hidden="true"></span>
+      <span class="wx-stage-switching-text">${escapeHtml(t("正在打开 {0}…", localizeAccountAlias(acc.alias)))}</span>
+    </div>
+  `;
 }
 
 function setChatScrollTopProgrammatically(
@@ -3416,6 +3974,9 @@ async function setModal(
   const prevKind = modal.kind;
   const wasActive = prevKind !== "none";
   const isActive = next.kind !== "none";
+  if (next.kind !== prevKind || activeRoutePicker?.kind === "account-modal") {
+    closeRoutePicker();
+  }
   if (isActive) {
     hideQuotaHoverPopover();
   }
@@ -7735,6 +8296,7 @@ function render(): void {
 
       // Fast Path 2: 仅关闭弹窗，直接卸载弹窗节点，保留所有页面焦点、图片与滚动位置
       if (coreUnchanged && modalHtml === "" && lastDesktopRegions.modal !== "") {
+        closeRoutePicker();
         existingShell.querySelector(":scope > .inline-modal")?.remove();
         if (lastDesktopRegions.notice !== noticeHtml) {
           patchTopNoticeToastDom(snapshot);
@@ -7829,6 +8391,7 @@ function render(): void {
     }
   }
   restoreScrollPosition();
+  syncRoutePickerPopoverAfterRender();
   lastRenderedModalKind = modal.kind;
   shouldAnimateModal = false;
   if (
@@ -8255,7 +8818,11 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           .filter((a) => a.proxyPoolId === existing.id)
           .map((a) => ({ providerId: a.providerId, uuid: a.uuid }))
       : [];
-    const enabledNodes = fetchedNodes.map((n) => ({ ...n, enabled: true }));
+    const enabledNodes = mergeSubscriptionNodesById(
+      existing?.subscriptionNodes,
+      fetchedNodes,
+      () => true
+    );
     snapshot = await invoke<ManagerSnapshot>("save_proxy_pool", {
       id: existing ? existing.id : null,
       name: poolName.trim(),
@@ -8426,56 +8993,6 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     });
   });
 
-  document.querySelectorAll<HTMLSelectElement>("[data-route-provider][data-route-uuid]").forEach((sel) => {
-    sel.addEventListener("change", async () => {
-      const providerId = sel.dataset.routeProvider as ProviderId | undefined;
-      const uuid = sel.dataset.routeUuid;
-      const val = sel.value;
-      if (!providerId || !uuid || val === "custom") return;
-      const keyStr = `${providerId}:${uuid}`;
-      poolsAssigningAccountKey = keyStr;
-      poolsAssignFeedback = null;
-      poolsAccountIpResultMap.delete(keyStr);
-      rerenderPreservingScroll();
-      try {
-        if (val === "direct") {
-          snapshot = await invoke<ManagerSnapshot>("rename_account", {
-            providerId,
-            uuid,
-            alias: "",
-            proxyUrl: "",
-            timezone: null,
-            proxyPoolId: "",
-            proxyPoolNodeId: "",
-            proxyViaRelay: null,
-          });
-          poolsAssignFeedback = { key: keyStr, ok: true, text: t("已切换为直连") };
-        } else if (val.startsWith("pool:")) {
-          const rest = val.slice("pool:".length);
-          const sep = rest.indexOf("|");
-          const poolId = sep >= 0 ? rest.slice(0, sep) : rest;
-          const nodeId = sep >= 0 ? rest.slice(sep + 1) : "";
-          snapshot = await invoke<ManagerSnapshot>("rename_account", {
-            providerId,
-            uuid,
-            alias: "",
-            proxyUrl: null,
-            timezone: null,
-            proxyPoolId: poolId,
-            proxyPoolNodeId: nodeId,
-            proxyViaRelay: null,
-          });
-          poolsAssignFeedback = { key: keyStr, ok: true, text: t("已更新账号节点") };
-        }
-      } catch (err) {
-        poolsAssignFeedback = { key: keyStr, ok: false, text: String(err) };
-      } finally {
-        poolsAssigningAccountKey = null;
-        rerenderPreservingScroll();
-      }
-    });
-  });
-
   document.querySelectorAll<HTMLButtonElement>("[data-test-account-route]").forEach((btn) => {
     btn.addEventListener("click", async () => {
       const keyStr = btn.dataset.testAccountRoute;
@@ -8498,6 +9015,17 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           proxyViaRelay: Boolean(acc.proxyViaRelay),
         });
         poolsAccountIpResultMap.set(keyStr, res);
+        if (acc.proxyPoolId && acc.proxyPoolNodeId) {
+          const rawNodeKey = acc.proxyPoolNodeId.startsWith("manual:")
+            ? acc.proxyPoolNodeId.slice("manual:".length)
+            : acc.proxyPoolNodeId;
+          poolsNodeLatencyMap.set(`${acc.proxyPoolId}:${rawNodeKey}`, {
+            ok: res.ok,
+            latencyMs: res.latencyMs,
+            message: res.message,
+          });
+          saveNodeLatencyCache(poolsNodeLatencyMap);
+        }
       } catch (err) {
         poolsAccountIpResultMap.set(keyStr, {
           ok: false,
@@ -8551,6 +9079,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           if (r.nodeId) poolsNodeLatencyMap.set(`${poolId}:${r.nodeId}`, lat);
           if (r.proxy) poolsNodeLatencyMap.set(`${poolId}:${r.proxy}`, lat);
         }
+        saveNodeLatencyCache(poolsNodeLatencyMap);
         const okCnt = collected.filter((r) => r.ok).length;
         poolsSubMessage = {
           ok: okCnt > 0,
@@ -8585,13 +9114,11 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           const boundKeys = state.accounts
             .filter((a) => a.proxyPoolId === pool.id)
             .map((a) => ({ providerId: a.providerId, uuid: a.uuid }));
-          const prevEnabledMap = new Map(
-            (pool.subscriptionNodes ?? []).map((n) => [n.id, n.enabled])
+          const mergedNodes = mergeSubscriptionNodesById(
+            pool.subscriptionNodes,
+            fetched,
+            () => true
           );
-          const mergedNodes = fetched.map((n) => {
-            const prev = prevEnabledMap.get(n.id);
-            return { ...n, enabled: prev !== undefined ? prev : true };
-          });
           snapshot = await invoke<ManagerSnapshot>("save_proxy_pool", {
             id: pool.id,
             name: pool.name,
@@ -8624,9 +9151,20 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       const poolId = btn.dataset.poolDelete;
       const poolName = btn.dataset.poolDeleteName || "";
       if (!poolId) return;
-      if (!window.confirm(t("确定删除代理池「{0}」吗？已绑定的账号将恢复直连。", poolName))) {
+      if (btn.dataset.confirmDelete !== "1") {
+        btn.dataset.confirmDelete = "1";
+        const origHtml = btn.innerHTML;
+        btn.textContent = "✓";
+        showInlineNotice(t("再次点击确认删除代理池「{0}」（已绑定的账号将恢复直连）", poolName));
+        window.setTimeout(() => {
+          if (btn.dataset.confirmDelete === "1") {
+            delete btn.dataset.confirmDelete;
+            btn.innerHTML = origHtml;
+          }
+        }, 4000);
         return;
       }
+      delete btn.dataset.confirmDelete;
       await callCommand("delete_proxy_pool", { poolId });
     });
   });
@@ -11774,21 +12312,14 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           .split(/[|,，\s]+/)
           .map((s) => s.trim().toLowerCase())
           .filter(Boolean);
-        const prevEnabledMap = new Map(
-          (cur.subNodes ?? []).map((n) => [n.id, n.enabled])
+        const mapped = mergeSubscriptionNodesById(
+          cur.subNodes,
+          fetched,
+          (n, idx) =>
+            terms.length > 0
+              ? terms.some((t) => n.name.toLowerCase().includes(t))
+              : idx < 40
         );
-        const mapped = fetched.map((n, idx) => {
-          const prev = prevEnabledMap.get(n.id);
-          return {
-            ...n,
-            enabled:
-              prev !== undefined
-                ? prev
-                : terms.length > 0
-                  ? terms.some((t) => n.name.toLowerCase().includes(t))
-                  : idx < 40,
-          };
-        });
         if (modal === cur) {
           cur.subNodes = mapped;
           cur.subTestMap = undefined;
@@ -11989,14 +12520,19 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
             const nextMap: Record<string, ProxyPoolSubLatency> = {};
             for (const r of res) {
               if (r.nodeId) {
-                nextMap[r.nodeId] = {
+                const entry = {
                   ok: r.ok,
                   latencyMs: r.latencyMs,
                   message: r.message,
                 };
+                nextMap[r.nodeId] = entry;
+                if (cur.poolId) {
+                  poolsNodeLatencyMap.set(`${cur.poolId}:${r.nodeId}`, entry);
+                }
               }
             }
             cur.subTestMap = nextMap;
+            if (cur.poolId) saveNodeLatencyCache(poolsNodeLatencyMap);
           }
         } else {
           const lines = cur.proxiesDraft.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
@@ -12008,6 +12544,18 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           });
           if (modal === cur) {
             cur.testResults = res;
+            if (cur.poolId) {
+              for (const r of res) {
+                if (r.proxy) {
+                  poolsNodeLatencyMap.set(`${cur.poolId}:${r.proxy}`, {
+                    ok: r.ok,
+                    latencyMs: r.latencyMs,
+                    message: r.message,
+                  });
+                }
+              }
+              saveNodeLatencyCache(poolsNodeLatencyMap);
+            }
           }
         }
       } catch (err) {
@@ -12750,10 +13298,10 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       const baseText = (cueDirectDrafts[activeDraftKey] ?? cueDirectInput?.value ?? "").trim();
       const files = directAttachedFiles[activeDraftKey] ?? [];
       if (!baseText && files.length === 0) return;
-      const browserIntent = shouldTriggerBuiltinBrowserControl(baseText);
+      const browserIntent = shouldTriggerBuiltinBrowserControl(baseText, bbAutoControlEnabled);
       if (
         builtinBrowserOpen &&
-        builtinBrowserDirectControl &&
+        activeDirectPid !== "muse" &&
         baseText &&
         files.length === 0 &&
         browserIntent.matched
@@ -13182,8 +13730,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         configured: Boolean(acc.proxyPoolId || acc.proxyUrl),
         ok: res.ok,
         latencyMs: res.ok ? res.latencyMs : null,
-        message: res.message,
-        routeLabel: existing?.routeLabel,
+        message: redactProxyCredentialsInText(res.message),
+        routeLabel: res.routeLabel ?? existing?.routeLabel,
       });
     } catch (err) {
       const existing = proxyHealthMap.get(key);
@@ -13193,7 +13741,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         configured: Boolean(acc.proxyPoolId || acc.proxyUrl),
         ok: false,
         latencyMs: null,
-        message: String(err),
+        message: redactProxyCredentialsInText(String(err)),
         routeLabel: existing?.routeLabel,
       });
     } finally {
@@ -13470,33 +14018,6 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     });
   });
 
-  document.querySelector<HTMLSelectElement>("#modal-unified-route-select")?.addEventListener("change", (ev) => {
-    if (modal.kind !== "add" && modal.kind !== "rename") return;
-    const raw = (ev.currentTarget as HTMLSelectElement).value;
-    if (raw === "direct") {
-      modal.proxyPoolIdDraft = "";
-      modal.proxyPoolNodeIdDraft = "";
-      modal.proxyDraft = "";
-      modal.proxyViaRelayDraft = false;
-      modal.customProxyMode = false;
-    } else if (raw === "custom") {
-      modal.proxyPoolIdDraft = "";
-      modal.proxyPoolNodeIdDraft = "";
-      modal.customProxyMode = true;
-    } else if (raw.startsWith("pool:")) {
-      const rest = raw.slice("pool:".length);
-      const sep = rest.indexOf("|");
-      modal.proxyPoolIdDraft = sep >= 0 ? rest.slice(0, sep) : rest;
-      modal.proxyPoolNodeIdDraft = sep >= 0 ? rest.slice(sep + 1) : "";
-      modal.proxyDraft = "";
-      modal.proxyViaRelayDraft = false;
-      modal.customProxyMode = false;
-    }
-    modal.proxyTestResult = null;
-    modal.error = undefined;
-    render();
-  });
-
   document.querySelector<HTMLInputElement>("#modal-proxy-via-relay-toggle")?.addEventListener("change", (ev) => {
     if (modal.kind !== "add" && modal.kind !== "rename") return;
     modal.proxyViaRelayDraft = (ev.currentTarget as HTMLInputElement).checked;
@@ -13565,6 +14086,17 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       });
       if (modal === currentModal) {
         currentModal.proxyTestResult = res;
+        const pid = currentModal.proxyPoolIdDraft.trim();
+        const nid = currentModal.proxyPoolNodeIdDraft.trim();
+        if (pid && nid) {
+          const rawKey = nid.startsWith("manual:") ? nid.slice("manual:".length) : nid;
+          poolsNodeLatencyMap.set(`${pid}:${rawKey}`, {
+            ok: res.ok,
+            latencyMs: res.latencyMs,
+            message: res.message,
+          });
+          saveNodeLatencyCache(poolsNodeLatencyMap);
+        }
       }
     } catch (err) {
       if (modal === currentModal) {
@@ -13854,21 +14386,70 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   document.querySelector("#bb-close-btn")?.addEventListener("click", () => {
     closeBuiltinBrowserWorkspace(true);
   });
-  document.querySelector("#bb-direct-ctrl-btn")?.addEventListener("click", () => {
-    builtinBrowserDirectControl = !builtinBrowserDirectControl;
-    lastBuiltinBrowserLayoutKey = "";
-    render();
-    syncBuiltinBrowserLayoutToBackend(true);
-  });
+  bindMuseBrowserShare(state);
   document.querySelector("#bb-status-dismiss-btn")?.addEventListener("click", dismissBuiltinBrowserStatusAction);
   document.querySelector("#bb-back-btn")?.addEventListener("click", () => {
-    void invoke("builtin_browser_control", { action: "back" }).catch(() => {});
+    void invoke("builtin_browser_control", { action: "back" }).catch((err) => {
+      builtinBrowserStatusText = redactProxyCredentialsInText(String(err));
+      builtinBrowserStatusError = true;
+      syncBuiltinBrowserStatusUi();
+    });
   });
   document.querySelector("#bb-forward-btn")?.addEventListener("click", () => {
-    void invoke("builtin_browser_control", { action: "forward" }).catch(() => {});
+    void invoke("builtin_browser_control", { action: "forward" }).catch((err) => {
+      builtinBrowserStatusText = redactProxyCredentialsInText(String(err));
+      builtinBrowserStatusError = true;
+      syncBuiltinBrowserStatusUi();
+    });
   });
   document.querySelector("#bb-reload-btn")?.addEventListener("click", () => {
-    void invoke("builtin_browser_control", { action: "reload" }).catch(() => {});
+    void invoke("builtin_browser_control", { action: "reload" }).catch((err) => {
+      builtinBrowserStatusText = redactProxyCredentialsInText(String(err));
+      builtinBrowserStatusError = true;
+      syncBuiltinBrowserStatusUi();
+    });
+  });
+  document.querySelector("#bb-proxy-fix-btn")?.addEventListener("click", () => {
+    void setModal({ kind: "bb-proxy", saving: false });
+  });
+  document.querySelectorAll<HTMLElement>("[data-bb-rec-retry]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const recId = btn.dataset.bbRecRetry;
+      if (!recId) return;
+      void invoke<BuiltinBrowserState>("builtin_browser_tabs_action", {
+        action: "retry_recoverable",
+        tabId: recId,
+        url: null,
+      })
+        .then((st) => {
+          applyBuiltinBrowserState(st, true);
+          syncBuiltinBrowserLayoutToBackend(true);
+        })
+        .catch((err) => {
+          builtinBrowserStatusText = redactProxyCredentialsInText(String(err));
+          builtinBrowserStatusError = true;
+          syncBuiltinBrowserStatusUi();
+        });
+    });
+  });
+  document.querySelectorAll<HTMLElement>("[data-bb-rec-dismiss]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const recId = btn.dataset.bbRecDismiss;
+      if (!recId) return;
+      void invoke<BuiltinBrowserState>("builtin_browser_tabs_action", {
+        action: "dismiss_recoverable",
+        tabId: recId,
+        url: null,
+      })
+        .then((st) => {
+          applyBuiltinBrowserState(st, true);
+        })
+        .catch((err) => {
+          builtinBrowserStatusText = redactProxyCredentialsInText(String(err));
+          builtinBrowserStatusError = true;
+          syncBuiltinBrowserStatusUi();
+        });
+    });
   });
   document.querySelector<HTMLInputElement>("#bb-url-input")?.addEventListener("input", (ev) => {
     builtinBrowserUrlInput = (ev.currentTarget as HTMLInputElement).value;
@@ -15313,18 +15894,37 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   document.querySelectorAll<HTMLButtonElement>("[data-delete-note-id]").forEach((btn) => {
     btn.addEventListener("click", async (ev) => {
       ev.stopPropagation();
+      ev.preventDefault();
       const noteId = btn.dataset.deleteNoteId;
-      const title = btn.dataset.deleteNoteTitle || "";
-      if (!noteId) return;
-      if (!window.confirm(t("确定删除笔记「{0}」吗？", title))) return;
+      if (!noteId || btn.disabled) return;
+      if (pendingDeleteNoteId !== noteId) {
+        if (pendingDeleteNoteTimer !== null) {
+          window.clearTimeout(pendingDeleteNoteTimer);
+          pendingDeleteNoteTimer = null;
+        }
+        pendingDeleteNoteId = noteId;
+        pendingDeleteNoteTimer = window.setTimeout(() => {
+          pendingDeleteNoteTimer = null;
+          if (pendingDeleteNoteId === noteId) {
+            pendingDeleteNoteId = null;
+            rerenderPreservingScroll();
+          }
+        }, 4000);
+        rerenderPreservingScroll();
+        return;
+      }
+      if (pendingDeleteNoteTimer !== null) {
+        window.clearTimeout(pendingDeleteNoteTimer);
+        pendingDeleteNoteTimer = null;
+      }
+      pendingDeleteNoteId = null;
+      btn.disabled = true;
       try {
         snapshot = await invoke<ManagerSnapshot>("delete_note", { noteId });
         rerenderPreservingScroll();
       } catch (err) {
-        if (snapshot) {
-          snapshot = { ...snapshot, notice: String(err) };
-          rerenderPreservingScroll();
-        }
+        btn.disabled = false;
+        showInlineNotice(String(err));
       }
     });
   });
@@ -17096,6 +17696,7 @@ async function bootstrap(): Promise<void> {
   await listen<BuiltinBrowserState>("builtin-browser-state", (event) => {
     applyBuiltinBrowserState(event.payload, true);
   });
+  await listen<string>("muse-browser-share-notice", (event) => showInlineNotice(t(event.payload)));
 
   await listen<BuiltinBrowserSelectionEvent>("builtin-browser-selection", (event) => {
     const sel = event.payload;
@@ -17270,6 +17871,15 @@ async function bootstrap(): Promise<void> {
       }
       return;
     }
+    const routeTrigger = target?.closest<HTMLElement>("[data-route-picker-trigger]");
+    if (routeTrigger) {
+      ev.stopPropagation();
+      openRoutePickerFromTrigger(routeTrigger);
+      return;
+    }
+    if (activeRoutePicker && !target?.closest("#route-picker-popover")) {
+      closeRoutePicker();
+    }
     if (
       railAppsPickerOpen &&
       !target?.closest("#wx-rail-apps-picker-popover") &&
@@ -17351,6 +17961,11 @@ async function bootstrap(): Promise<void> {
         void applyFrontendUiZoom(nextZoom, true);
         return;
       }
+    }
+    if (ev.key === "Escape" && activeRoutePicker) {
+      ev.preventDefault();
+      closeRoutePicker();
+      return;
     }
     if (modal.kind !== "none") {
       if (
@@ -17548,6 +18163,7 @@ async function bootstrap(): Promise<void> {
   let lastDesktopDrawerEligible = canShowDesktopDrawer();
   let layoutResizeRafId: number | null = null;
   const handleDesktopLayoutChange = () => {
+    if (activeRoutePicker) closeRoutePicker();
     if (!snapshot || isMobilePlatform(snapshot.platform)) return;
     if (layoutResizeRafId !== null) return;
     layoutResizeRafId = requestAnimationFrame(() => {

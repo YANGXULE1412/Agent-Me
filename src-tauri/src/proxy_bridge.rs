@@ -99,7 +99,13 @@ impl PoolRouteState {
     let prev_pinned_url = self.proxies.get(self.pinned_index).map(|u| u.as_str().to_string());
     let (new_pinned, next_manual) = match preferred_index {
       Some(Some(idx)) if idx < new_proxies.len() => (idx, true),
-      Some(Some(_)) => (hash_pool_node_index(account_uuid.unwrap_or_default(), new_proxies.len()), false),
+      Some(Some(_)) => {
+        if new_proxies.is_empty() {
+          (0, true)
+        } else {
+          (hash_pool_node_index(account_uuid.unwrap_or_default(), new_proxies.len()), false)
+        }
+      }
       Some(None) => {
         if self.manual_pinned || pool_changed {
           (hash_pool_node_index(account_uuid.unwrap_or_default(), new_proxies.len()), false)
@@ -328,6 +334,28 @@ pub fn sync_all_chained_account_upstreams(next_upstreams: &HashMap<String, url::
   }
 }
 
+pub async fn sync_all_chained_account_upstreams_awaited(
+  next_upstreams: &HashMap<String, url::Url>,
+) {
+  let Some(map) = CHAINED_ACCOUNT_MAP.get() else {
+    return;
+  };
+  let entries: Vec<(String, Arc<RwLock<Option<url::Url>>>)> = {
+    let Ok(guard) = map.lock() else {
+      return;
+    };
+    guard
+      .iter()
+      .map(|(uuid, (_, lock))| (uuid.clone(), Arc::clone(lock)))
+      .collect()
+  };
+  for (uuid, lock) in entries {
+    let next_val = next_upstreams.get(&uuid).cloned();
+    let mut w = lock.write().await;
+    *w = next_val;
+  }
+}
+
 pub fn is_dynamic_rotating_proxy(proxy_url: &url::Url) -> bool {
   if crate::platform::proxy_url_has_rand_template(proxy_url.as_str()) {
     return true;
@@ -515,6 +543,65 @@ pub async fn connect_proxied_tcp(
   Ok(stream)
 }
 
+pub type AccountPoolRouteUpdate = (String, String, Vec<url::Url>, Option<usize>, bool);
+type AccountPoolRouteRef<'a> = (&'a str, &'a [url::Url], Option<usize>, bool);
+
+pub async fn sync_all_pool_and_account_routes_awaited(
+  pool_updates: &[(String, Vec<url::Url>, bool)],
+  account_updates: &[AccountPoolRouteUpdate],
+) {
+  let Some(map) = POOL_ACCOUNT_MAP.get() else {
+    return;
+  };
+  let entries: Vec<(
+    String,
+    Arc<RwLock<PoolRouteState>>,
+    Arc<std::sync::atomic::AtomicBool>,
+  )> = {
+    let Ok(guard) = map.lock() else {
+      return;
+    };
+    guard
+      .iter()
+      .map(|(uuid, (_, state_arc, dyn_flag))| {
+        (uuid.clone(), Arc::clone(state_arc), Arc::clone(dyn_flag))
+      })
+      .collect()
+  };
+
+  let acc_map: HashMap<&str, AccountPoolRouteRef<'_>> = account_updates
+    .iter()
+    .map(|(uuid, pid, urls, pref, dyn_rot)| {
+      (
+        uuid.as_str(),
+        (pid.as_str(), urls.as_slice(), *pref, *dyn_rot),
+      )
+    })
+    .collect();
+  let pool_map: HashMap<&str, (&[url::Url], bool)> = pool_updates
+    .iter()
+    .map(|(pid, urls, dyn_rot)| (pid.as_str(), (urls.as_slice(), *dyn_rot)))
+    .collect();
+
+  for (uuid, state_arc, dyn_flag) in entries {
+    if let Some((pid, urls, pref, dyn_rot)) = acc_map.get(uuid.as_str()) {
+      dyn_flag.store(*dyn_rot, Ordering::Relaxed);
+      let mut w = state_arc.write().await;
+      w.update_proxies(Some(&uuid), pid, urls.to_vec(), Some(*pref), *dyn_rot);
+    } else {
+      let mut w = state_arc.write().await;
+      let cur_pid = w.pool_id.clone();
+      if w.manual_pinned {
+        dyn_flag.store(false, Ordering::Relaxed);
+        w.update_proxies(Some(&uuid), &cur_pid, Vec::new(), Some(Some(0)), false);
+      } else if let Some((urls, dyn_rot)) = pool_map.get(cur_pid.as_str()) {
+        dyn_flag.store(*dyn_rot, Ordering::Relaxed);
+        w.update_proxies(None, &cur_pid, urls.to_vec(), None, *dyn_rot);
+      }
+    }
+  }
+}
+
 pub fn sync_pool_routes(pool_id: &str, proxies: &[url::Url], dynamic_rotating: bool) {
   let Some(map) = POOL_ACCOUNT_MAP.get() else {
     return;
@@ -522,7 +609,7 @@ pub fn sync_pool_routes(pool_id: &str, proxies: &[url::Url], dynamic_rotating: b
   let Ok(guard) = map.lock() else {
     return;
   };
-  for (_, (_, state_arc, dyn_flag)) in guard.iter() {
+  for (_, state_arc, dyn_flag) in guard.values() {
     let pid = pool_id.to_string();
     let list = proxies.to_vec();
     match state_arc.try_write() {
@@ -1375,5 +1462,20 @@ mod tests {
     let mut p2 = [0u8; 4];
     s2.read_exact(&mut p2).await.unwrap();
     assert_eq!(&p2, b"PONG");
+  }
+
+  #[test]
+  fn deleting_pinned_node_fails_closed_without_falling_back_to_other_pool_nodes() {
+    let u1 = url::Url::parse("http://127.0.0.1:22001").unwrap();
+    let u2 = url::Url::parse("http://127.0.0.1:22002").unwrap();
+    let mut st = PoolRouteState::new("acc-pin-del", "pool-pin", vec![u1, u2], Some(1), false);
+    assert!(st.manual_pinned);
+    assert_eq!(st.candidate_indices(), vec![1]);
+
+    // Deleting the pinned node yields empty routes (fail-closed) while retaining manual_pinned.
+    st.update_proxies(Some("acc-pin-del"), "pool-pin", Vec::new(), Some(Some(0)), false);
+    assert!(st.manual_pinned);
+    assert!(st.candidate_indices().is_empty());
+    assert!(st.last_active_url.is_none());
   }
 }

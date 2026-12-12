@@ -11,11 +11,13 @@ import {
   formatShortTime,
   isMobilePlatform,
   localizeProviderShortName,
+  redactProxyCredentialsInText,
   renderMemberAvatarNode,
   supportsAccountProxy,
 } from "../utils/accountHelpers";
 import { renderMessageTextWithMentions } from "../utils/markdown";
 import { formatCookieExpiry } from "../utils/quota";
+import { renderRoutePickerTrigger } from "./routePicker";
 
 export function renderAddRenameModalHtml(
   state: ManagerSnapshot,
@@ -53,6 +55,14 @@ export function renderAddRenameModalHtml(
   const selectedPool = accountModal.proxyPoolIdDraft
     ? (pools.find((pl) => pl.id === accountModal.proxyPoolIdDraft) ?? null)
     : null;
+  const rawPinnedNodeId = (accountModal.proxyPoolNodeIdDraft ?? "").trim();
+  const pinnedNodeValid =
+    !selectedPool ||
+    !rawPinnedNodeId ||
+    (rawPinnedNodeId.startsWith("manual:")
+      ? selectedPool.proxies.includes(rawPinnedNodeId.slice("manual:".length))
+      : (selectedPool.subscriptionNodes ?? []).some((n) => n.enabled && n.id === rawPinnedNodeId));
+  const hasInvalidPinnedNode = Boolean(selectedPool && rawPinnedNodeId && !pinnedNodeValid);
   const isCustomProxy = Boolean(
     accountModal.customProxyMode || (!selectedPool && modal.proxyDraft.trim().length > 0)
   );
@@ -65,35 +75,6 @@ export function renderAddRenameModalHtml(
     ? selectedPool.proxies.some((p) => /\{session\}|%7bsession%7d/i.test(p))
     : /\{session\}|%7bsession%7d/i.test(modal.proxyDraft);
   const cookieHasContent = Boolean((modal.cookieDraft ?? "").trim() || modal.cookieImporting);
-  const poolOptgroupsHtml = pools
-    .map((pl) => {
-      const subItems = (pl.subscriptionNodes ?? [])
-        .filter((n) => n.enabled)
-        .map((n) => {
-          const val = `pool:${pl.id}|${n.id}`;
-          const lat = poolsNodeLatencyMap.get(`${pl.id}:${n.id}`);
-          const latSuffix = lat ? (lat.ok ? ` · ${lat.latencyMs}ms` : " · ✕") : "";
-          return `<option value="${escapeHtml(val)}" ${unifiedRouteValue === val ? "selected" : ""}>${escapeHtml(`[${n.protocol.toUpperCase()}] ${n.name}${latSuffix}`)}</option>`;
-        })
-        .join("");
-      const manualItems = pl.proxies
-        .map((p) => {
-          const val = `pool:${pl.id}|manual:${p}`;
-          const lat = poolsNodeLatencyMap.get(`${pl.id}:${p}`);
-          const latSuffix = lat ? (lat.ok ? ` · ${lat.latencyMs}ms` : " · ✕") : "";
-          return `<option value="${escapeHtml(val)}" ${unifiedRouteValue === val ? "selected" : ""}>${escapeHtml(t("[手动] {0}", p) + latSuffix)}</option>`;
-        })
-        .join("");
-      const autoVal = `pool:${pl.id}|`;
-      return `
-          <optgroup label="${escapeHtml(pl.name)}">
-            <option value="${escapeHtml(autoVal)}" ${unifiedRouteValue === autoVal ? "selected" : ""}>${tHtml("自动 · {0}", escapeHtml(pl.name))}</option>
-            ${subItems}
-            ${manualItems}
-          </optgroup>
-        `;
-    })
-    .join("");
 
   return `
       <div class="${overlayClass}" role="dialog" aria-modal="true">
@@ -105,11 +86,18 @@ export function renderAddRenameModalHtml(
               ? `
             <label class="modal-desc" for="modal-unified-route-select">${tHtml("代理节点")}</label>
             <div class="proxy-input-row">
-              <select id="modal-unified-route-select" class="modal-input modal-select" ${saving || proxyTesting ? "disabled" : ""}>
-                <option value="direct" ${unifiedRouteValue === "direct" ? "selected" : ""}>${tHtml("直连（跟随系统）")}</option>
-                ${poolOptgroupsHtml}
-                <option value="custom" ${unifiedRouteValue === "custom" ? "selected" : ""}>${tHtml("手动填写代理地址…")}</option>
-              </select>
+              ${renderRoutePickerTrigger({
+                id: "modal-unified-route-select",
+                kind: "account-modal",
+                currentValue: unifiedRouteValue,
+                pools,
+                nodeLatencyMap: poolsNodeLatencyMap,
+                directLabel: t("直连（跟随系统）"),
+                customLabel: t("手动填写代理地址…"),
+                hasInvalidPinnedNode,
+                disabled: saving || proxyTesting,
+                extraClass: "modal-input modal-select",
+              })}
               ${!creating && hasSessionTemplate ? `<button id="proxy-rotate-session-btn" class="btn mini-test-btn" type="button" ${saving || proxyTesting || proxyRotating ? "disabled" : ""}>${proxyRotating ? t("切换中...") : t("换 IP")}</button>` : ""}
               <button id="proxy-test-btn" class="btn mini-test-btn" type="button" ${saving || proxyTesting || proxyRotating ? "disabled" : ""}>${proxyTesting ? t("探测中...") : t("测速查IP")}</button>
             </div>
@@ -132,7 +120,7 @@ export function renderAddRenameModalHtml(
                   ? `<div class="modal-hint">${tHtml("暂无已导入节点，可先在「代理池」导入 Clash 订阅或配置")}</div>`
                   : ""
             }
-            ${testRes ? `<div id="proxy-test-result" class="proxy-test-box ${testRes.ok ? "ok" : "err"}">${escapeHtml(testRes.message)}</div>` : ""}
+            ${testRes ? `<div id="proxy-test-result" class="proxy-test-box ${testRes.ok ? "ok" : "err"}">${escapeHtml(redactProxyCredentialsInText(testRes.message))}</div>` : ""}
           `
               : ""
           }

@@ -2379,7 +2379,7 @@ impl SessionManager {
           memory_low: AtomicBool::new(false),
         },
       );
-      let max_warm = Self::effective_max_warm_views(&locked.store.settings);
+      let max_warm = Self::runtime_warm_pool_cap(&locked.store.settings);
       Self::evict_warm_pool_if_needed(app, &mut locked, Some(&key), max_warm);
       Self::apply_desktop_layout_locked(app, &locked);
       Self::snapshot_from_locked(&locked)
@@ -2631,6 +2631,7 @@ impl SessionManager {
         }
       }
       let mut fg_wait_started: Option<std::time::Instant> = None;
+      let mut bg_paint_ready_since: Option<std::time::Instant> = None;
       for tick in 0..100 {
         if !alive_flag.load(Ordering::SeqCst)
           || load_gen.load(Ordering::SeqCst) != expected_load_gen
@@ -2675,6 +2676,9 @@ impl SessionManager {
         let probed = Self::eval_readiness_state(&wv).await;
         if probed.paint_ready {
           readiness.paint_ready = true;
+          if bg_paint_ready_since.is_none() {
+            bg_paint_ready_since = Some(std::time::Instant::now());
+          }
         }
         if probed.input_ready {
           readiness = WebviewReadiness {
@@ -2687,6 +2691,24 @@ impl SessionManager {
           {
             return;
           }
+          break;
+        }
+        if is_fg_now && readiness.paint_ready {
+          // Valid non-empty content is already painted; commit & show immediately after identity
+          // checks while spawn_continue_desktop_readiness_probe tracks composer input readiness.
+          tokio::time::sleep(std::time::Duration::from_millis(16)).await;
+          if !alive_flag.load(Ordering::SeqCst)
+            || load_gen.load(Ordering::SeqCst) != expected_load_gen
+          {
+            return;
+          }
+          break;
+        }
+        if !is_fg_now
+          && readiness.paint_ready
+          && bg_paint_ready_since
+            .is_some_and(|t| t.elapsed() >= std::time::Duration::from_millis(400))
+        {
           break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(sleep_ms)).await;
@@ -2841,6 +2863,7 @@ impl SessionManager {
       } else {
         let should_rearm_bb = locked.builtin_browser_visible
           && locked.builtin_browser_direct_control
+          && !Self::muse_sharing(&locked)
           && !locked.modal_active
           && locked
             .active_slot
@@ -2895,7 +2918,7 @@ impl SessionManager {
     let mgr_next = Arc::clone(self);
     let app_next = app.clone();
     tauri::async_runtime::spawn(async move {
-      let next_prewarm_delay_ms = if cfg!(windows) { 2000 } else { 350 };
+      let next_prewarm_delay_ms = if cfg!(windows) { 350 } else { 150 };
       tokio::time::sleep(std::time::Duration::from_millis(next_prewarm_delay_ms)).await;
       mgr_next.prewarm_next_cold_account(&app_next).await;
     });
@@ -3049,7 +3072,13 @@ impl SessionManager {
           };
         }
       }
-      let max_warm = Self::effective_max_warm_views(&locked.store.settings);
+      // 群聊成员是用户正在发起的工作，不因内存紧张而收紧；其余预热跟随内存压力。
+      let configured_max = Self::effective_max_warm_views(&locked.store.settings);
+      let max_warm = if allow_evict_for_group {
+        configured_max
+      } else {
+        Self::runtime_warm_pool_cap(&locked.store.settings)
+      };
       if allow_evict_for_group && locked.warm_pool.len() >= max_warm {
         Self::evict_warm_pool_if_needed(
           app,
@@ -3060,10 +3089,12 @@ impl SessionManager {
       }
       if locked.warm_pool.len() >= max_warm {
         if current_acc_keep_ready {
-          locked.keep_ready_waiting_reasons.insert(
-            key.clone(),
-            format!("后台窗口数已达上限（{max_warm} 个），等待空位后自动预热"),
-          );
+          let reason = if max_warm < configured_max {
+            "系统内存紧张，暂缓预热，内存恢复后自动预热".to_string()
+          } else {
+            format!("后台窗口数已达上限（{max_warm} 个），等待空位后自动预热")
+          };
+          locked.keep_ready_waiting_reasons.insert(key.clone(), reason);
           locked.keep_ready_errors.remove(&key);
           let snap = Self::snapshot_from_locked(&locked);
           drop(locked);
@@ -3092,7 +3123,11 @@ impl SessionManager {
 
     {
       let mut locked = self.inner.lock().await;
-      let max_warm = Self::effective_max_warm_views(&locked.store.settings);
+      let max_warm = if allow_evict_for_group {
+        Self::effective_max_warm_views(&locked.store.settings)
+      } else {
+        Self::runtime_warm_pool_cap(&locked.store.settings)
+      };
       let still_same_gen =
         locked.account_keep_ready_gen.get(&key).copied().unwrap_or(0) == initial_keep_ready_gen;
       let acc_ok = locked.store.accounts.iter().any(|record| {
@@ -3283,7 +3318,65 @@ impl SessionManager {
               }
             };
             if let Ok(cookie_hdr) = mgr_ch.read_protocol_cookie_header_for_key(&app_ch, &key_ch).await {
-              crate::protocol_muse::prewarm_muse_channel(proxy_url.as_ref(), &cookie_hdr).await;
+              let ch_res = crate::protocol_muse::prewarm_muse_channel(proxy_url.as_ref(), &cookie_hdr).await;
+              let now = now_ms();
+              let fp = Self::proxy_url_fingerprint(proxy_url.as_ref());
+              let snap_opt = {
+                let mut locked = mgr_ch.inner.lock().await;
+                let was_ready = Self::is_lightweight_muse_channel_ready(
+                  locked.muse_vm_keep_alive_state.get(&key_ch),
+                  Some(fp.as_str()),
+                  now,
+                );
+                let mut changed = false;
+                let entry = locked.muse_vm_keep_alive_state.entry(key_ch.clone()).or_default();
+                if entry.route_fingerprint.as_deref() != Some(fp.as_str()) {
+                  entry.vm_ready = false;
+                  entry.channel_ready = false;
+                  entry.channel_last_verified_ms = 0;
+                  entry.route_fingerprint = Some(fp.clone());
+                }
+                match ch_res {
+                  Ok(true) => {
+                    entry.channel_ready = true;
+                    entry.channel_last_verified_ms = now;
+                    if locked.keep_ready_errors.remove(&key_ch).is_some() {
+                      changed = true;
+                    }
+                  }
+                  Ok(false) => {
+                    entry.channel_ready = false;
+                    entry.channel_last_verified_ms = 0;
+                  }
+                  Err(err) => {
+                    entry.channel_ready = false;
+                    entry.channel_last_verified_ms = 0;
+                    if locked
+                      .store
+                      .accounts
+                      .iter()
+                      .any(|a| a.provider_id == key_ch.provider_id && a.uuid == key_ch.uuid && a.keep_ready)
+                      && locked.keep_ready_errors.get(&key_ch) != Some(&err)
+                    {
+                      locked.keep_ready_errors.insert(key_ch.clone(), err);
+                      changed = true;
+                    }
+                  }
+                }
+                let now_ready = Self::is_lightweight_muse_channel_ready(
+                  locked.muse_vm_keep_alive_state.get(&key_ch),
+                  Some(fp.as_str()),
+                  now,
+                );
+                if was_ready != now_ready || changed {
+                  Some(Self::snapshot_from_locked(&locked))
+                } else {
+                  None
+                }
+              };
+              if let Some(snap) = snap_opt {
+                mgr_ch.emit_snapshot(&app_ch, &snap);
+              }
             }
           });
         }
@@ -3292,7 +3385,7 @@ impl SessionManager {
         let locked = self.inner.lock().await;
         let in_flight = locked.warm_pool.values().filter(|e| !e.paint_ready).count();
         let fg_loading = locked.active_slot.as_ref().is_some_and(|s| !s.committed);
-        let max_warm = Self::effective_max_warm_views(&locked.store.settings);
+        let max_warm = Self::runtime_warm_pool_cap(&locked.store.settings);
         if fg_loading
           || in_flight >= MAX_CONCURRENT_PREWARMS
           || locked.warm_pool.len() >= max_warm
@@ -3337,7 +3430,7 @@ impl SessionManager {
         let locked = mgr.inner.lock().await;
         let in_flight = locked.warm_pool.values().filter(|e| !e.paint_ready).count();
         let fg_loading = locked.active_slot.as_ref().is_some_and(|s| !s.committed);
-        let max_warm = Self::effective_max_warm_views(&locked.store.settings);
+        let max_warm = Self::runtime_warm_pool_cap(&locked.store.settings);
         if locked.active_group_id.is_some()
           || fg_loading
           || locked.warm_pool.len() >= max_warm
@@ -5210,6 +5303,9 @@ impl SessionManager {
       became_authenticated = true;
       changed = true;
     }
+    if became_authenticated {
+      locked.store.pending_login_clear.retain(|k| k != key);
+    }
     let should_push_auth = became_authenticated && !suppressed_by_recent_sync;
 
     let is_placeholder_alias = target.alias == "已登录账号" || target.alias == "待登录账号";
@@ -5364,6 +5460,25 @@ impl SessionManager {
     #[allow(unused_mut)]
     if let Some(mut snap) = snap_opt {
       self.schedule_debounced_store_save();
+      if became_authenticated && key.provider_id.is_muse() {
+        #[cfg(desktop)]
+        {
+          let should_resync = {
+            let locked = self.inner.lock().await;
+            let cfg = &locked.store.settings.muse_browser_plugin;
+            cfg.enabled
+              && (!locked.muse_plugin_state.connected
+                || crate::storage::normalize_muse_plugin_relay_mode(&cfg.relay_mode) == "native_muse")
+          };
+          if should_resync {
+            let mgr_plugin = Arc::clone(self);
+            let app_plugin = app.clone();
+            tauri::async_runtime::spawn(async move {
+              mgr_plugin.sync_muse_browser_plugin_runtime(&app_plugin).await;
+            });
+          }
+        }
+      }
       if became_authenticated && key.provider_id.is_hark() {
         #[cfg(desktop)]
         {

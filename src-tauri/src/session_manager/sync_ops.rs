@@ -317,6 +317,9 @@ impl SessionManager {
     let mut merged_proxy_pools = 0usize;
     let mut relay_proxy_imported = false;
     let mut relay_missing_notice = false;
+    let mut pending_relay_aliases: Vec<String> = Vec::new();
+    let mut invalid_pinned_warnings: Vec<String> = Vec::new();
+    let mut keep_ready_conflicts: Vec<String> = Vec::new();
     let mut proxy_changed_keys: Vec<AccountKey> = Vec::new();
     let incoming_payload = payload;
     let incoming_relay_proxy = incoming_payload.relay_proxy.clone();
@@ -512,28 +515,32 @@ impl SessionManager {
       let validate_pool_binding = |pools: &[ProxyPool],
                                    raw_pool_id: Option<&str>,
                                    raw_node_id: Option<&str>|
-       -> (Option<String>, Option<String>) {
+       -> (Option<String>, Option<String>, bool) {
         let Some(pid) = raw_pool_id.map(str::trim).filter(|s| !s.is_empty()) else {
-          return (None, None);
+          return (None, None, false);
         };
         let Some(pool) = pools.iter().find(|p| p.id == pid) else {
-          return (None, None);
+          return (None, None, false);
         };
-        let node_id = raw_node_id
+        let clean_nid = raw_node_id
           .map(str::trim)
           .filter(|s| !s.is_empty())
-          .filter(|nid| {
+          .map(ToString::to_string);
+        let node_valid = match clean_nid.as_deref() {
+          Some(nid) => {
             if let Some(raw_manual) = nid.strip_prefix("manual:") {
               pool.proxies.iter().any(|p| p == raw_manual)
             } else {
               pool
                 .subscription_nodes
                 .iter()
-                .any(|n| n.enabled && n.id == *nid)
+                .any(|n| n.enabled && n.id == nid)
             }
-          })
-          .map(ToString::to_string);
-        (Some(pid.to_string()), node_id)
+          }
+          None => true,
+        };
+        // Item 04: Preserve pinned node_id even when missing/disabled rather than resetting to auto.
+        (Some(pid.to_string()), clean_nid, !node_valid)
       };
 
       if include_proxy && platform::SUPPORTS_ACCOUNT_PROXY {
@@ -544,11 +551,14 @@ impl SessionManager {
             .and_then(|u| platform::parse_account_proxy(u).ok().flatten())
             .map(|u| platform::format_account_proxy(&u));
           inc_relay.manual_url = manual_ok;
-          let (valid_pid, valid_nid) = validate_pool_binding(
+          let (valid_pid, valid_nid, relay_node_invalid) = validate_pool_binding(
             &locked.store.proxy_pools,
             inc_relay.pool_id.as_deref(),
             inc_relay.node_id.as_deref(),
           );
+          if relay_node_invalid {
+            invalid_pinned_warnings.push("全局前置代理固定节点".to_string());
+          }
           inc_relay.pool_id = valid_pid;
           inc_relay.node_id = valid_nid;
           if !locked.store.settings.relay_proxy.enabled
@@ -583,7 +593,7 @@ impl SessionManager {
         } else {
           None
         };
-        let (pool_id_valid, pool_node_id_valid) =
+        let (pool_id_valid, pool_node_id_valid, acc_pinned_invalid) =
           if include_proxy && platform::SUPPORTS_ACCOUNT_PROXY {
             validate_pool_binding(
               &locked.store.proxy_pools,
@@ -591,8 +601,11 @@ impl SessionManager {
               incoming.proxy_pool_node_id.as_deref(),
             )
           } else {
-            (None, None)
+            (None, None, false)
           };
+        if acc_pinned_invalid {
+          invalid_pinned_warnings.push(incoming.alias.clone());
+        }
         let tz_valid = incoming
           .timezone
           .as_deref()
@@ -684,9 +697,13 @@ impl SessionManager {
               }
             }
           }
-          if prev_kr != existing.keep_ready && existing.provider_id.is_muse() && !existing.keep_ready {
-            crate::protocol_muse::sync_muse_priority_account_pool_key(&existing.uuid, None, None);
-          }
+          let changed_kr = prev_kr != existing.keep_ready;
+          let ek = AccountKey {
+            provider_id: existing.provider_id.clone(),
+            uuid: existing.uuid.clone(),
+          };
+          let muse_kr_off = existing.provider_id.is_muse() && !existing.keep_ready;
+          let existing_uuid = existing.uuid.clone();
           if !incoming.cue_agents.is_empty() {
             for inc_agent in incoming.cue_agents {
               if !existing.cue_agents.iter().any(|a| a.agent_uid == inc_agent.agent_uid) {
@@ -697,6 +714,20 @@ impl SessionManager {
           if existing.active_cue_agent_uid.is_none() && incoming.active_cue_agent_uid.is_some() {
             existing.active_cue_agent_uid = incoming.active_cue_agent_uid;
           }
+          if changed_kr {
+            let next_g = locked.account_keep_ready_gen.get(&ek).copied().unwrap_or(0) + 1;
+            locked.account_keep_ready_gen.insert(ek.clone(), next_g);
+            if muse_kr_off {
+              crate::protocol_muse::sync_muse_priority_account_pool_key_gen(
+                &existing_uuid,
+                next_g,
+                None,
+                None,
+              );
+            }
+          }
+          let edit_rev = locked.account_edit_revisions.get(&ek).copied().unwrap_or(0) + 1;
+          locked.account_edit_revisions.insert(ek, edit_rev);
           updated_accounts += 1;
         } else {
           let mut rec = incoming;
@@ -716,6 +747,12 @@ impl SessionManager {
               rec.proxy_pool_id = None;
               rec.proxy_pool_node_id = None;
             }
+            if rec.proxy_pool_id.is_some() || (rec.proxy_via_relay && rec.proxy_url.is_some()) {
+              proxy_changed_keys.push(AccountKey {
+                provider_id: rec.provider_id.clone(),
+                uuid: rec.uuid.clone(),
+              });
+            }
           } else {
             rec.proxy_url = None;
             rec.proxy_via_relay = false;
@@ -731,9 +768,21 @@ impl SessionManager {
             rec.alias = format!("账号 {}", locked.store.accounts.len() + 1);
             rec.auto_alias = true;
           }
+          let new_ek = AccountKey {
+            provider_id: rec.provider_id.clone(),
+            uuid: rec.uuid.clone(),
+          };
+          let edit_rev = locked.account_edit_revisions.get(&new_ek).copied().unwrap_or(0) + 1;
+          locked.account_edit_revisions.insert(new_ek.clone(), edit_rev);
+          locked.store.pending_login_clear.retain(|k| k != &new_ek);
           locked.store.accounts.push(rec);
           added_accounts += 1;
         }
+      }
+      if !accepted_cookie_ts.is_empty() {
+        locked.store.pending_login_clear.retain(|k| {
+          !accepted_cookie_ts.contains_key(&(k.provider_id.clone(), k.uuid.clone()))
+        });
       }
 
       for ext in payload.external_agents {
@@ -980,21 +1029,62 @@ impl SessionManager {
         ));
       }
 
+      #[cfg(desktop)]
+      {
+        let kr_demotions = Self::enforce_keep_ready_limits_after_merge(&mut locked.store);
+        for (dk, alias, reason) in kr_demotions {
+          let next_g = locked.account_keep_ready_gen.get(&dk).copied().unwrap_or(0) + 1;
+          locked.account_keep_ready_gen.insert(dk.clone(), next_g);
+          locked.keep_ready_waiting_reasons.remove(&dk);
+          locked.keep_ready_errors.insert(dk.clone(), reason.clone());
+          if dk.provider_id.is_muse() {
+            crate::protocol_muse::sync_muse_priority_account_pool_key_gen(
+              &dk.uuid,
+              next_g,
+              None,
+              None,
+            );
+          }
+          keep_ready_conflicts.push(format!("{alias}（{reason}）"));
+        }
+      }
+
       if include_proxy && platform::SUPPORTS_ACCOUNT_PROXY {
-        let needs_relay = locked
-          .store
-          .accounts
-          .iter()
-          .any(|a| a.proxy_via_relay && a.proxy_pool_id.is_none());
-        if needs_relay
-          && (!locked.store.settings.relay_proxy.enabled
-            || crate::singbox_sidecar::resolve_relay_outbound(
-              &locked.store.settings.relay_proxy,
-              &locked.store.proxy_pools,
-            )
-            .is_none())
-        {
-          relay_missing_notice = true;
+        let relay_ok = locked.store.settings.relay_proxy.enabled
+          && crate::singbox_sidecar::resolve_relay_outbound(
+            &locked.store.settings.relay_proxy,
+            &locked.store.proxy_pools,
+          )
+          .is_some();
+        if !relay_ok {
+          let pending_keys: Vec<(AccountKey, String, bool)> = locked
+            .store
+            .accounts
+            .iter()
+            .filter(|a| a.proxy_via_relay && a.proxy_pool_id.is_none())
+            .map(|a| {
+              (
+                AccountKey {
+                  provider_id: a.provider_id.clone(),
+                  uuid: a.uuid.clone(),
+                },
+                a.alias.clone(),
+                a.keep_ready,
+              )
+            })
+            .collect();
+          if !pending_keys.is_empty() {
+            relay_missing_notice = true;
+            for (pk, palias, is_kr) in pending_keys {
+              pending_relay_aliases.push(palias);
+              if is_kr {
+                locked.keep_ready_errors.insert(
+                  pk,
+                  "已开启「通过前置代理」，本机缺少可用全局前置代理（待配置后放行）".to_string(),
+                );
+              }
+            }
+          }
         }
       }
 
@@ -1002,9 +1092,14 @@ impl SessionManager {
       for key in &proxy_changed_keys {
         locked.prewarm_failed.remove(key);
         locked.keep_ready_errors.remove(key);
+        locked.muse_vm_keep_alive_state.remove(key);
         if let Some(entry) = locked.warm_pool.remove(key) {
           Self::close_warm_entry(app, entry);
         }
+      }
+
+      if merged_proxy_pools > 0 || !proxy_changed_keys.is_empty() || relay_proxy_imported {
+        self.proxy_config_version.fetch_add(1, Ordering::AcqRel);
       }
 
       let save_rev = self.bump_store_disk_revision();
@@ -1118,7 +1213,26 @@ impl SessionManager {
         ));
       }
       if relay_missing_notice {
-        notice.push_str("；注意：部分账号开启了「通过前置代理」，但本机缺少可用的前置线路配置，请先选择或配置前置节点");
+        let who = if pending_relay_aliases.is_empty() {
+          String::new()
+        } else {
+          format!("（{}）", pending_relay_aliases.join("、"))
+        };
+        notice.push_str(&format!(
+          "；待配置全局前置代理{who}：本机缺少可用前置线路，补齐前置配置前已阻止这些账号直接走落地代理"
+        ));
+      }
+      if !invalid_pinned_warnings.is_empty() {
+        notice.push_str(&format!(
+          "；以下固定节点绑定已失效并保留待重选：{}",
+          invalid_pinned_warnings.join("、")
+        ));
+      }
+      if !keep_ready_conflicts.is_empty() {
+        notice.push_str(&format!(
+          "；以下账号常驻规则冲突已自动降级并停止常驻：{}",
+          keep_ready_conflicts.join("；")
+        ));
       }
       locked.notice = Some(notice);
       let snap = Self::snapshot_from_locked(&locked);
@@ -1181,6 +1295,7 @@ impl SessionManager {
         merged_groups,
         merged_external_agents,
         merged_proxy_pools,
+        keep_ready_conflicts,
       },
     })
   }
@@ -1598,6 +1713,7 @@ impl SessionManager {
     };
     let payload = crate::sync_bundle::decrypt_sync_bundle(&encrypted, &passphrase)?;
     let exported_at = payload.exported_at_ms;
+    let res = self.apply_sync_bundle(app, payload, include_proxy).await?;
     let _ = self
       .persist_cloud_sync_config(
         app,
@@ -1609,7 +1725,68 @@ impl SessionManager {
         Some("已从云端拉取并合并"),
       )
       .await;
-    self.apply_sync_bundle(app, payload, include_proxy).await
+    Ok(res)
+  }
+
+  pub(crate) fn should_apply_remote_sync_snapshot(
+    attempt: usize,
+    remote_revision: Option<u64>,
+    last_applied_revision: Option<u64>,
+    remote_exported_at_ms: u64,
+    last_remote_exported_at_ms: u64,
+  ) -> bool {
+    let rev_changed = remote_revision.is_some() && remote_revision != last_applied_revision;
+    attempt > 0 || rev_changed || remote_exported_at_ms > last_remote_exported_at_ms
+  }
+
+  #[cfg(desktop)]
+  pub(crate) fn enforce_keep_ready_limits_after_merge(
+    store: &mut AccountsStoreFile,
+  ) -> Vec<(AccountKey, String, String)> {
+    let mut active_indices: Vec<usize> = store
+      .accounts
+      .iter()
+      .enumerate()
+      .filter(|(_, a)| a.keep_ready)
+      .map(|(idx, _)| idx)
+      .collect();
+    if active_indices.is_empty() {
+      return Vec::new();
+    }
+    active_indices.sort_by(|&ia, &ib| {
+      let ta = store.accounts[ia].keep_ready_updated_at_ms.unwrap_or(0);
+      let tb = store.accounts[ib].keep_ready_updated_at_ms.unwrap_or(0);
+      tb.cmp(&ta).then_with(|| ia.cmp(&ib))
+    });
+
+    let mut temp_store = store.clone();
+    for acc in &mut temp_store.accounts {
+      acc.keep_ready = false;
+    }
+
+    let mut demoted = Vec::new();
+    for idx in active_indices {
+      let mut cand = temp_store.accounts[idx].clone();
+      cand.keep_ready = true;
+      match Self::validate_keep_ready_for_candidate_store(&temp_store, &cand) {
+        Ok(()) => {
+          temp_store.accounts[idx].keep_ready = true;
+        }
+        Err(reason) => {
+          let acc = &mut store.accounts[idx];
+          acc.keep_ready = false;
+          demoted.push((
+            AccountKey {
+              provider_id: acc.provider_id.clone(),
+              uuid: acc.uuid.clone(),
+            },
+            acc.alias.clone(),
+            reason,
+          ));
+        }
+      }
+    }
+    demoted
   }
 
   #[allow(clippy::too_many_arguments)]
@@ -1759,7 +1936,7 @@ impl SessionManager {
     if pull_now
       && crate::sync_bundle::validate_cloud_sync_request_config(&req_cfg, true).is_ok()
     {
-      match self
+      let out_snap = match self
         .pull_cloud_sync(
           app,
           req_cfg,
@@ -1768,10 +1945,27 @@ impl SessionManager {
         )
         .await
       {
-        Ok(res) => return Ok(res.snapshot),
-        Err(err) if err.contains("404") || err.contains("尚无") => return Ok(snap),
+        Ok(res) => res.snapshot,
+        Err(err) if err.contains("404") || err.contains("尚无") => snap,
         Err(err) => return Err(err),
+      };
+      #[cfg(desktop)]
+      {
+        let mgr_plugin = Arc::clone(self);
+        let app_plugin = app.clone();
+        tauri::async_runtime::spawn(async move {
+          mgr_plugin.sync_muse_browser_plugin_runtime(&app_plugin).await;
+        });
       }
+      return Ok(out_snap);
+    }
+    #[cfg(desktop)]
+    {
+      let mgr_plugin = Arc::clone(self);
+      let app_plugin = app.clone();
+      tauri::async_runtime::spawn(async move {
+        mgr_plugin.sync_muse_browser_plugin_runtime(&app_plugin).await;
+      });
     }
     Ok(snap)
   }
@@ -2185,6 +2379,7 @@ impl SessionManager {
 
     let _guard = self.webdav_sync_lock.lock().await;
     let mut remote_ts_seen = cfg.last_remote_exported_at_ms;
+    let mut last_applied_rev = cfg.last_remote_snapshot_revision;
     let mut expected_rev = cfg.last_remote_snapshot_revision;
 
     if cfg.provider == CloudSyncProvider::SelfHosted {
@@ -2220,7 +2415,7 @@ impl SessionManager {
                       app,
                       None,
                       None,
-                      expected_rev,
+                      last_applied_rev,
                       format!("自动同步已中止（云端解密失败，保留远端快照）：{err}"),
                       None,
                     )
@@ -2228,13 +2423,21 @@ impl SessionManager {
                   return;
                 }
               };
-            if attempt > 0 || remote_payload.exported_at_ms > remote_ts_seen {
-              remote_ts_seen = remote_ts_seen.max(remote_payload.exported_at_ms);
+            let remote_exported_at = remote_payload.exported_at_ms;
+            if Self::should_apply_remote_sync_snapshot(
+              attempt,
+              revision,
+              last_applied_rev,
+              remote_exported_at,
+              remote_ts_seen,
+            ) {
               match self
                 .apply_sync_bundle(app, remote_payload, cfg.auto_include_proxy)
                 .await
               {
                 Ok(_) => {
+                  remote_ts_seen = remote_ts_seen.max(remote_exported_at);
+                  last_applied_rev = revision.or(last_applied_rev);
                   let mut locked = self.inner.lock().await;
                   locked.notice = None;
                 }
@@ -2244,7 +2447,7 @@ impl SessionManager {
                       app,
                       None,
                       None,
-                      expected_rev,
+                      last_applied_rev,
                       format!("自动同步已中止（合并云端失败）：{err}"),
                       None,
                     )
@@ -2260,7 +2463,7 @@ impl SessionManager {
                 app,
                 None,
                 None,
-                expected_rev,
+                last_applied_rev,
                 format!("自动同步已中止（拉取远端校验失败）：{err}"),
                 None,
               )
@@ -2282,7 +2485,7 @@ impl SessionManager {
               app,
               None,
               Some(remote_ts_seen),
-              expected_rev,
+              last_applied_rev,
               format!("自动同步打包失败：{err}"),
               None,
             )
@@ -2299,7 +2502,7 @@ impl SessionManager {
               app,
               None,
               Some(remote_ts_seen),
-              expected_rev,
+              last_applied_rev,
               format!("自动加密失败：{err}"),
               None,
             )
@@ -2329,7 +2532,7 @@ impl SessionManager {
               app,
               Some(now_ms()),
               Some(new_exported_at),
-              new_rev.or(expected_rev),
+              new_rev.or(expected_rev).or(last_applied_rev),
               status_label,
               resolved_gist_id.as_deref(),
             )
@@ -2349,7 +2552,7 @@ impl SessionManager {
               app,
               None,
               Some(remote_ts_seen),
-              current_revision.or(expected_rev),
+              last_applied_rev,
               format!("自动上传冲突：{message}"),
               None,
             )
@@ -2362,7 +2565,7 @@ impl SessionManager {
               app,
               None,
               Some(remote_ts_seen),
-              expected_rev,
+              last_applied_rev,
               format!("自动上传失败：{err}"),
               None,
             )
@@ -3171,6 +3374,14 @@ impl SessionManager {
     self
       .self_hosted_rt
       .sync_with_config(Arc::clone(self), app.clone(), next_cfg);
+    #[cfg(desktop)]
+    {
+      let mgr_plugin = Arc::clone(self);
+      let app_plugin = app.clone();
+      tauri::async_runtime::spawn(async move {
+        mgr_plugin.sync_muse_browser_plugin_runtime(&app_plugin).await;
+      });
+    }
     let snap = self.get_snapshot().await;
     self.emit_snapshot(app, &snap);
     Ok(snap)
@@ -3217,7 +3428,7 @@ impl SessionManager {
   }
 
   pub async fn self_hosted_sync_logout(
-    &self,
+    self: &Arc<Self>,
     app: &AppHandle,
   ) -> Result<ManagerSnapshot, String> {
     let (url, token) = {
@@ -3247,6 +3458,14 @@ impl SessionManager {
       locked.self_hosted_sync_status = self.self_hosted_rt.status();
       Self::snapshot_from_locked(&locked)
     };
+    #[cfg(desktop)]
+    {
+      let mgr_plugin = Arc::clone(self);
+      let app_plugin = app.clone();
+      tauri::async_runtime::spawn(async move {
+        mgr_plugin.sync_muse_browser_plugin_runtime(&app_plugin).await;
+      });
+    }
     self.emit_snapshot(app, &snap);
     Ok(snap)
   }

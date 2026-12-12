@@ -4455,6 +4455,7 @@ impl SessionManager {
     } else {
       self
         .send_muse_protocol_with_tracking(
+          app,
           &base_key,
           proxy_url.as_ref(),
           &cookie_header,
@@ -6980,6 +6981,7 @@ impl SessionManager {
         } else if key.provider_id.is_muse() {
           self
             .send_muse_protocol_with_tracking(
+              app,
               &key,
               proxy_url.as_ref(),
               &cookie_header,

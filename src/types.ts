@@ -78,13 +78,53 @@ export interface BuiltinBrowserTabInfo {
   url: string;
 }
 
+export interface BuiltinBrowserRecoverableTab {
+  id: string;
+  title: string;
+  url: string;
+  error: string;
+}
+
+export interface MuseBrowserPluginStatus {
+  enabled: boolean;
+  running: boolean;
+  connected: boolean;
+  readOnly: boolean;
+  allowAllMuseBackground: boolean;
+  relayMode: string;
+  enrolledMuseCount: number;
+  activeMuseTabs?: number;
+  nativeConnectedUuids?: string[];
+  lastActivity: string | null;
+  lastError: string | null;
+}
+
+export interface MuseBrowserPluginConfig {
+  enabled: boolean;
+  readOnly: boolean;
+  allowAllMuseBackground: boolean;
+  relayMode: "native_muse" | string;
+  customRelayUrl: string;
+  deviceKey: string;
+  museKey: string;
+  localPort: number;
+  publicMcpUrl: string;
+  autoStartTunnel: boolean;
+  userConfigured?: boolean;
+  boundMuseUuids?: string[];
+}
+
 export interface BuiltinBrowserState {
+  museSharing: boolean;
+  musePluginStatus?: MuseBrowserPluginStatus | null;
   url: string;
   title: string;
   ready: boolean;
   activeTabId: string;
   tabs: BuiltinBrowserTabInfo[];
   proxyMode: string;
+  proxyBlockedError?: string | null;
+  recoverableTabs?: BuiltinBrowserRecoverableTab[];
 }
 
 export interface BuiltinBrowserNavEvent {
@@ -265,6 +305,7 @@ export interface AppSettings {
   imChannels?: ImChannelConfig[];
   builtinBrowserProxyMode?: string;
   builtinBrowserBookmarks?: BuiltinBrowserBookmark[];
+  museBrowserPlugin?: MuseBrowserPluginConfig;
 }
 
 export interface AiReplyNotificationPayload {
@@ -311,6 +352,8 @@ export interface SubscriptionNode {
   port: number;
   outbound: unknown;
   enabled: boolean;
+  /** 当前双内核（sing-box / Xray-core）用不了这个节点时的原因。 */
+  unsupported?: string | null;
 }
 
 export interface ProxyPool {
@@ -756,6 +799,7 @@ export interface SyncImportSummary {
   mergedGroups: number;
   mergedExternalAgents: number;
   mergedProxyPools?: number;
+  keepReadyConflicts?: string[];
 }
 
 export interface ImportSyncBundleResponse {

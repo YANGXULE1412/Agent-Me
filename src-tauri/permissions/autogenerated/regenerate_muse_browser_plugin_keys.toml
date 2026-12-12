@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-regenerate-muse-browser-plugin-keys"
+description = "Enables the regenerate_muse_browser_plugin_keys command without any pre-configured scope."
+commands.allow = ["regenerate_muse_browser_plugin_keys"]
+
+[[permission]]
+identifier = "deny-regenerate-muse-browser-plugin-keys"
+description = "Denies the regenerate_muse_browser_plugin_keys command without any pre-configured scope."
+commands.deny = ["regenerate_muse_browser_plugin_keys"]

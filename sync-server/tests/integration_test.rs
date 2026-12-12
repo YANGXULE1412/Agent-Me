@@ -217,3 +217,682 @@ async fn first_only_lock_login_devices_snapshot_events_ws_and_blobs() {
 
   let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn browser_relay_registers_pairs_serves_readonly_mcp_and_turns_fifo() {
+  let (base, dir) = spawn_test_server(RegisterMode::FirstOnly, None).await;
+  let http = reqwest::Client::new();
+
+  let reg: Value = http
+    .post(format!("{base}/v1/auth/register"))
+    .json(&json!({ "username": "browseruser", "password": "password123" }))
+    .send()
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+  let sync_tok = reg["accessToken"].as_str().unwrap().to_string();
+
+  let device_key = format!("dev_{}", Uuid::new_v4().simple());
+  let muse_key = format!("muse_{}", Uuid::new_v4().simple());
+  let reg_browser = http
+    .post(format!("{base}/v1/browser/device/register"))
+    .bearer_auth(&sync_tok)
+    .json(&json!({
+      "deviceKey": device_key,
+      "museKey": muse_key,
+      "readOnly": true,
+      "background": true,
+    }))
+    .send()
+    .await
+    .unwrap();
+  assert_eq!(reg_browser.status().as_u16(), 200);
+
+  let lease = Uuid::new_v4().to_string();
+  let start = http
+    .post(format!("{base}/browser/device/start"))
+    .bearer_auth(&device_key)
+    .json(&json!({
+      "lease": lease,
+      "account": Uuid::new_v4().to_string(),
+      "background": true,
+      "readOnly": true,
+    }))
+    .send()
+    .await
+    .unwrap();
+  assert_eq!(start.status().as_u16(), 200);
+
+  // Wrong key is rejected with 401
+  let bad_mcp = http
+    .post(format!("{base}/browser/mcp"))
+    .bearer_auth("invalid_muse_key_00000000000000000000000")
+    .json(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }))
+    .send()
+    .await
+    .unwrap();
+  assert_eq!(bad_mcp.status().as_u16(), 401);
+
+  // tools/list only exposes readOnlyHint=true tools and search
+  let list_resp: Value = http
+    .post(format!("{base}/browser/mcp"))
+    .bearer_auth(&muse_key)
+    .json(&json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }))
+    .send()
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+  let tools = list_resp["result"]["tools"].as_array().unwrap();
+  assert!(tools.iter().all(|t| t["annotations"]["readOnlyHint"] == json!(true)));
+  assert!(tools.iter().any(|t| t["name"] == json!("agentme_browser_search")));
+  assert!(!tools.iter().any(|t| t["name"] == json!("agentme_browser_click")));
+
+  // Queue two concurrent MCP calls -> delivered FIFO to device poll and resolved separately
+  let http_a = http.clone();
+  let http_b = http.clone();
+  let url_mcp = format!("{base}/browser/mcp");
+  let mk_a = muse_key.clone();
+  let mk_b = muse_key.clone();
+  let call_a = tokio::spawn(async move {
+    http_a
+      .post(&url_mcp)
+      .bearer_auth(&mk_a)
+      .json(&json!({
+        "jsonrpc": "2.0",
+        "id": 10,
+        "method": "tools/call",
+        "params": { "name": "agentme_browser_search", "arguments": { "query": "hello" } }
+      }))
+      .send()
+      .await
+      .unwrap()
+      .json::<Value>()
+      .await
+      .unwrap()
+  });
+  let url_mcp_b = format!("{base}/browser/mcp");
+  let call_b = tokio::spawn(async move {
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    http_b
+      .post(&url_mcp_b)
+      .bearer_auth(&mk_b)
+      .json(&json!({
+        "jsonrpc": "2.0",
+        "id": 11,
+        "method": "tools/call",
+        "params": { "name": "agentme_browser_read", "arguments": {} }
+      }))
+      .send()
+      .await
+      .unwrap()
+      .json::<Value>()
+      .await
+      .unwrap()
+  });
+
+  let poll1: Value = http
+    .post(format!("{base}/browser/device/poll"))
+    .bearer_auth(&device_key)
+    .json(&json!({ "lease": lease }))
+    .send()
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+  let job1 = &poll1["job"];
+  assert_eq!(job1["action"], json!("search"));
+  assert_eq!(job1["args"]["query"], json!("hello"));
+
+  http
+    .post(format!("{base}/browser/device/result"))
+    .bearer_auth(&device_key)
+    .json(&json!({ "lease": lease, "id": job1["id"], "isError": false, "text": "res-search" }))
+    .send()
+    .await
+    .unwrap();
+
+  let poll2: Value = http
+    .post(format!("{base}/browser/device/poll"))
+    .bearer_auth(&device_key)
+    .json(&json!({ "lease": lease }))
+    .send()
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+  let job2 = &poll2["job"];
+  assert_eq!(job2["action"], json!("read"));
+
+  http
+    .post(format!("{base}/browser/device/result"))
+    .bearer_auth(&device_key)
+    .json(&json!({ "lease": lease, "id": job2["id"], "isError": false, "text": "res-read" }))
+    .send()
+    .await
+    .unwrap();
+
+  let res_a = call_a.await.unwrap();
+  let res_b = call_b.await.unwrap();
+  assert_eq!(res_a["result"]["content"][0]["text"], json!("res-search"));
+  assert_eq!(res_b["result"]["content"][0]["text"], json!("res-read"));
+
+  http
+    .post(format!("{base}/browser/device/stop"))
+    .bearer_auth(&device_key)
+    .json(&json!({ "lease": lease }))
+    .send()
+    .await
+    .unwrap();
+
+  let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn browser_relay_batches_parallel_caller_jobs_and_resolves_out_of_order() {
+  let (base, dir) = spawn_test_server(RegisterMode::FirstOnly, None).await;
+  let http = reqwest::Client::new();
+
+  let reg: Value = http
+    .post(format!("{base}/v1/auth/register"))
+    .json(&json!({ "username": "paralleluser", "password": "password123" }))
+    .send()
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+  let sync_tok = reg["accessToken"].as_str().unwrap().to_string();
+
+  let device_key = format!("dev_{}", Uuid::new_v4().simple());
+  let muse_key = format!("muse_{}", Uuid::new_v4().simple());
+  let reg_browser = http
+    .post(format!("{base}/v1/browser/device/register"))
+    .bearer_auth(&sync_tok)
+    .json(&json!({
+      "deviceKey": device_key,
+      "museKey": muse_key,
+      "readOnly": true,
+      "background": true,
+    }))
+    .send()
+    .await
+    .unwrap();
+  assert_eq!(reg_browser.status().as_u16(), 200);
+
+  let lease = Uuid::new_v4().to_string();
+  let start = http
+    .post(format!("{base}/browser/device/start"))
+    .bearer_auth(&device_key)
+    .json(&json!({
+      "lease": lease,
+      "account": Uuid::new_v4().to_string(),
+      "background": true,
+      "readOnly": true,
+    }))
+    .send()
+    .await
+    .unwrap();
+  assert_eq!(start.status().as_u16(), 200);
+
+  let init_resp = http
+    .post(format!("{base}/browser/mcp"))
+    .bearer_auth(&muse_key)
+    .json(&json!({
+      "jsonrpc": "2.0",
+      "id": 1,
+      "method": "initialize",
+      "params": { "protocolVersion": "2025-11-25" }
+    }))
+    .send()
+    .await
+    .unwrap();
+  assert_eq!(init_resp.status().as_u16(), 200);
+  let sid_hdr = init_resp
+    .headers()
+    .get("mcp-session-id")
+    .and_then(|v| v.to_str().ok())
+    .expect("initialize returns mcp-session-id")
+    .to_string();
+  assert!(sid_hdr.starts_with("sess_"));
+
+  let http_a = http.clone();
+  let http_b = http.clone();
+  let url_a = format!("{base}/browser/mcp/muse-acc-1");
+  let url_b = format!("{base}/browser/mcp/muse-acc-2");
+  let mk_a = muse_key.clone();
+  let mk_b = muse_key.clone();
+
+  let call_a = tokio::spawn(async move {
+    http_a
+      .post(&url_a)
+      .bearer_auth(&mk_a)
+      .json(&json!({
+        "jsonrpc": "2.0",
+        "id": 21,
+        "method": "tools/call",
+        "params": { "name": "agentme_browser_search", "arguments": { "query": "first" } }
+      }))
+      .send()
+      .await
+      .unwrap()
+      .json::<Value>()
+      .await
+      .unwrap()
+  });
+
+  let call_b = tokio::spawn(async move {
+    http_b
+      .post(&url_b)
+      .bearer_auth(&mk_b)
+      .json(&json!({
+        "jsonrpc": "2.0",
+        "id": 22,
+        "method": "tools/call",
+        "params": { "name": "agentme_browser_search", "arguments": { "query": "second" } }
+      }))
+      .send()
+      .await
+      .unwrap()
+      .json::<Value>()
+      .await
+      .unwrap()
+  });
+
+  // Give both MCP requests a moment to queue before polling so a single poll receives both jobs.
+  tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+  let poll: Value = http
+    .post(format!("{base}/browser/device/poll"))
+    .bearer_auth(&device_key)
+    .json(&json!({ "lease": lease }))
+    .send()
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+  let jobs = poll["jobs"].as_array().expect("jobs batch");
+  assert_eq!(jobs.len(), 2);
+
+  let job_a = jobs
+    .iter()
+    .find(|j| j["account"] == json!("muse-acc-1"))
+    .expect("job for muse-acc-1");
+  let job_b = jobs
+    .iter()
+    .find(|j| j["account"] == json!("muse-acc-2"))
+    .expect("job for muse-acc-2");
+
+  // Resolve B before A (out-of-order)
+  let r_b = http
+    .post(format!("{base}/browser/device/result"))
+    .bearer_auth(&device_key)
+    .json(&json!({ "lease": lease, "id": job_b["id"], "isError": false, "text": "done-b" }))
+    .send()
+    .await
+    .unwrap();
+  assert_eq!(r_b.status().as_u16(), 200);
+
+  let r_a = http
+    .post(format!("{base}/browser/device/result"))
+    .bearer_auth(&device_key)
+    .json(&json!({ "lease": lease, "id": job_a["id"], "isError": false, "text": "done-a" }))
+    .send()
+    .await
+    .unwrap();
+  assert_eq!(r_a.status().as_u16(), 200);
+
+  let res_a = call_a.await.unwrap();
+  let res_b = call_b.await.unwrap();
+  assert_eq!(res_a["result"]["content"][0]["text"], json!("done-a"));
+  assert_eq!(res_b["result"]["content"][0]["text"], json!("done-b"));
+
+  let _ = http
+    .post(format!("{base}/browser/device/stop"))
+    .bearer_auth(&device_key)
+    .json(&json!({ "lease": lease }))
+    .send()
+    .await;
+  let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn default_mcp_endpoint_ignores_generated_sess_header_for_caller_identity() {
+  let (base, dir) = spawn_test_server(RegisterMode::FirstOnly, None).await;
+  let http = reqwest::Client::new();
+
+  let reg: Value = http
+    .post(format!("{base}/v1/auth/register"))
+    .json(&json!({ "username": "sessuser", "password": "password123" }))
+    .send()
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+  let sync_tok = reg["accessToken"].as_str().unwrap().to_string();
+
+  let device_key = format!("dev_{}", Uuid::new_v4().simple());
+  let muse_key = format!("muse_{}", Uuid::new_v4().simple());
+  let reg_browser = http
+    .post(format!("{base}/v1/browser/device/register"))
+    .bearer_auth(&sync_tok)
+    .json(&json!({
+      "deviceKey": device_key,
+      "museKey": muse_key,
+      "readOnly": false,
+      "background": true,
+    }))
+    .send()
+    .await
+    .unwrap();
+  assert_eq!(reg_browser.status().as_u16(), 200);
+
+  let lease = Uuid::new_v4().to_string();
+  http
+    .post(format!("{base}/browser/device/start"))
+    .bearer_auth(&device_key)
+    .json(&json!({
+      "lease": lease,
+      "account": "acc-host",
+      "background": true,
+      "readOnly": false,
+    }))
+    .send()
+    .await
+    .unwrap();
+
+  let init_resp = http
+    .post(format!("{base}/browser/mcp"))
+    .bearer_auth(&muse_key)
+    .json(&json!({
+      "jsonrpc": "2.0",
+      "id": 1,
+      "method": "initialize",
+      "params": { "protocolVersion": "2025-11-25" }
+    }))
+    .send()
+    .await
+    .unwrap();
+  let sid_hdr = init_resp
+    .headers()
+    .get("mcp-session-id")
+    .and_then(|v| v.to_str().ok())
+    .unwrap()
+    .to_string();
+  assert!(sid_hdr.starts_with("sess_"));
+
+  let call_url = format!("{base}/browser/mcp");
+  let call = tokio::spawn({
+    let http = http.clone();
+    let muse_key = muse_key.clone();
+    let sid_hdr = sid_hdr.clone();
+    async move {
+      http
+        .post(&call_url)
+        .bearer_auth(&muse_key)
+        .header("mcp-session-id", &sid_hdr)
+        .json(&json!({
+          "jsonrpc": "2.0",
+          "id": 2,
+          "method": "tools/call",
+          "params": { "name": "agentme_browser_read", "arguments": {} }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap()
+    }
+  });
+
+  let poll: Value = http
+    .post(format!("{base}/browser/device/poll"))
+    .bearer_auth(&device_key)
+    .json(&json!({ "lease": lease }))
+    .send()
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+  assert_eq!(poll["job"]["account"], json!("builtin_muse"));
+
+  http
+    .post(format!("{base}/browser/device/result"))
+    .bearer_auth(&device_key)
+    .json(&json!({ "lease": lease, "id": poll["job"]["id"], "isError": false, "text": "ok" }))
+    .send()
+    .await
+    .unwrap();
+  let res = call.await.unwrap();
+  assert_eq!(res["result"]["content"][0]["text"], json!("ok"));
+  let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn pairing_member_identity_and_late_dispatched_result() {
+  let dir = temp_data_dir("relay-members");
+  let cfg = ServerConfig {
+    data_dir: dir.clone(),
+    allow_register: RegisterMode::FirstOnly,
+    invite_code: None,
+    max_snapshot_bytes: 2 * 1024 * 1024,
+    max_blob_bytes: 2 * 1024 * 1024,
+  };
+  let state = AppState::new(cfg).expect("init state");
+  state.set_browser_call_timeout_ms_for_test(90);
+  let app = build_router(state);
+  let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+  let addr = listener.local_addr().expect("addr");
+  tokio::spawn(async move {
+    let _ = axum::serve(listener, app).await;
+  });
+  let base = format!("http://{addr}");
+  let http = reqwest::Client::new();
+
+  let reg: Value = http
+    .post(format!("{base}/v1/auth/register"))
+    .json(&json!({ "username": "memberuser", "password": "password123" }))
+    .send()
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+  let sync_tok = reg["accessToken"].as_str().unwrap().to_string();
+
+  let device_key = format!("dev_{}", Uuid::new_v4().simple());
+  let muse_key_primary = format!("muse_{}", Uuid::new_v4().simple());
+  let muse_key_a = format!("muse_a_{}", Uuid::new_v4().simple());
+  let muse_key_b = format!("muse_b_{}", Uuid::new_v4().simple());
+
+  let reg_browser = http
+    .post(format!("{base}/v1/browser/device/register"))
+    .bearer_auth(&sync_tok)
+    .json(&json!({
+      "deviceKey": device_key,
+      "museKey": muse_key_primary,
+      "readOnly": true,
+      "background": true,
+      "members": [
+        { "account": "acc_alpha", "museKey": muse_key_a },
+        { "account": "acc_beta", "museKey": muse_key_b }
+      ]
+    }))
+    .send()
+    .await
+    .unwrap();
+  assert_eq!(reg_browser.status().as_u16(), 200);
+
+  let lease = Uuid::new_v4().to_string();
+  let start_res: Value = http
+    .post(format!("{base}/browser/device/start"))
+    .bearer_auth(&device_key)
+    .json(&json!({
+      "lease": lease,
+      "account": "acc_alpha",
+      "background": true,
+      "readOnly": true,
+    }))
+    .send()
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+  assert_eq!(start_res["members"], json!(["acc_alpha", "acc_beta"]));
+
+  // Initialize A and B; swap Mcp-Session-Id headers and verify caller stays bound to key.
+  let init_a = http
+    .post(format!("{base}/mcp"))
+    .bearer_auth(&muse_key_a)
+    .json(&json!({
+      "jsonrpc": "2.0",
+      "id": 1,
+      "method": "initialize",
+      "params": { "protocolVersion": "2025-11-25" }
+    }))
+    .send()
+    .await
+    .unwrap();
+  let sid_a = init_a
+    .headers()
+    .get("mcp-session-id")
+    .and_then(|v| v.to_str().ok())
+    .unwrap()
+    .to_string();
+
+  // Mismatched explicit path caller must be rejected.
+  let mismatch = http
+    .post(format!("{base}/mcp/acc_beta"))
+    .bearer_auth(&muse_key_a)
+    .json(&json!({
+      "jsonrpc": "2.0",
+      "id": 2,
+      "method": "tools/call",
+      "params": { "name": "agentme_browser_read", "arguments": {} }
+    }))
+    .send()
+    .await
+    .unwrap();
+  assert_eq!(mismatch.status().as_u16(), 403);
+
+  // Use muse_key_b while passing sid_a header — must execute as acc_beta, not acc_alpha.
+  let call_b = tokio::spawn({
+    let http = http.clone();
+    let base = base.clone();
+    let muse_key_b = muse_key_b.clone();
+    let sid_a = sid_a.clone();
+    async move {
+      http
+        .post(format!("{base}/mcp"))
+        .bearer_auth(&muse_key_b)
+        .header("mcp-session-id", &sid_a)
+        .json(&json!({
+          "jsonrpc": "2.0",
+          "id": 3,
+          "method": "tools/call",
+          "params": { "name": "agentme_browser_read", "arguments": {} }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap()
+    }
+  });
+
+  // Poll immediately to move the job into in_flight, then wait longer than 90ms so MCP call times out.
+  let poll1: Value = http
+    .post(format!("{base}/browser/device/poll"))
+    .bearer_auth(&device_key)
+    .json(&json!({ "lease": lease }))
+    .send()
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+  assert_eq!(poll1["job"]["account"], json!("acc_beta"));
+  let timed_out_job_id = poll1["job"]["id"].as_str().unwrap().to_string();
+
+  let timeout_resp = call_b.await.unwrap();
+  assert_eq!(timeout_resp["result"]["isError"], json!(true));
+
+  // Late result arrives after timeout: must return 200 { ok: true, late: true } and NOT 409!
+  let late_res = http
+    .post(format!("{base}/browser/device/result"))
+    .bearer_auth(&device_key)
+    .json(&json!({
+      "lease": lease,
+      "id": timed_out_job_id,
+      "isError": false,
+      "text": "late-output"
+    }))
+    .send()
+    .await
+    .unwrap();
+  assert_eq!(late_res.status().as_u16(), 200);
+  let late_json: Value = late_res.json().await.unwrap();
+  assert_eq!(late_json, json!({ "ok": true, "late": true }));
+
+  // Subsequent tool call for acc_alpha on the same lease must still succeed normally.
+  let call_a = tokio::spawn({
+    let http = http.clone();
+    let base = base.clone();
+    let muse_key_a = muse_key_a.clone();
+    async move {
+      http
+        .post(format!("{base}/mcp"))
+        .bearer_auth(&muse_key_a)
+        .json(&json!({
+          "jsonrpc": "2.0",
+          "id": 4,
+          "method": "tools/call",
+          "params": { "name": "agentme_browser_read", "arguments": {} }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap()
+    }
+  });
+  let poll2: Value = http
+    .post(format!("{base}/browser/device/poll"))
+    .bearer_auth(&device_key)
+    .json(&json!({ "lease": lease }))
+    .send()
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+  assert_eq!(poll2["job"]["account"], json!("acc_alpha"));
+  let r2 = http
+    .post(format!("{base}/browser/device/result"))
+    .bearer_auth(&device_key)
+    .json(&json!({
+      "lease": lease,
+      "id": poll2["job"]["id"],
+      "isError": false,
+      "text": "fresh-alpha"
+    }))
+    .send()
+    .await
+    .unwrap();
+  assert_eq!(r2.status().as_u16(), 200);
+  let res_a = call_a.await.unwrap();
+  assert_eq!(res_a["result"]["content"][0]["text"], json!("fresh-alpha"));
+
+  let _ = std::fs::remove_dir_all(&dir);
+}

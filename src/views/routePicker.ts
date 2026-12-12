@@ -1,0 +1,381 @@
+import { escapeHtml, t, tHtml } from "../i18n";
+import type { ProxyPoolSubLatency } from "../state/uiTypes";
+import type { ProxyPool, SubscriptionNode } from "../types";
+import { sanitizeProxyDisplay } from "../utils/accountHelpers";
+
+const NODE_LATENCY_CACHE_KEY = "agentme.poolNodeLatency.v1";
+const NODE_LATENCY_TTL_MS = 6 * 60 * 60 * 1000;
+
+interface StoredLatencyEntry {
+  ok: boolean;
+  latencyMs: number;
+  message: string;
+  ts: number;
+}
+
+export function loadNodeLatencyCache(target: Map<string, ProxyPoolSubLatency>): void {
+  try {
+    const raw = localStorage.getItem(NODE_LATENCY_CACHE_KEY);
+    if (!raw) return;
+    const parsed = JSON.parse(raw) as Record<string, StoredLatencyEntry>;
+    if (!parsed || typeof parsed !== "object") return;
+    const now = Date.now();
+    for (const [k, v] of Object.entries(parsed)) {
+      if (!v || typeof v !== "object") continue;
+      if (typeof v.ts !== "number" || now - v.ts > NODE_LATENCY_TTL_MS) continue;
+      target.set(k, {
+        ok: Boolean(v.ok),
+        latencyMs: typeof v.latencyMs === "number" ? v.latencyMs : 0,
+        message: typeof v.message === "string" ? v.message : "",
+      });
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function saveNodeLatencyCache(source: Map<string, ProxyPoolSubLatency>): void {
+  try {
+    const now = Date.now();
+    const obj: Record<string, StoredLatencyEntry> = {};
+    let count = 0;
+    for (const [k, v] of source.entries()) {
+      if (count >= 600) break;
+      obj[k] = {
+        ok: v.ok,
+        latencyMs: v.latencyMs,
+        message: v.message,
+        ts: now,
+      };
+      count += 1;
+    }
+    localStorage.setItem(NODE_LATENCY_CACHE_KEY, JSON.stringify(obj));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function getPoolNodeLatency(
+  nodeLatencyMap: Map<string, ProxyPoolSubLatency>,
+  poolId: string,
+  optKey: string
+): ProxyPoolSubLatency | undefined {
+  return nodeLatencyMap.get(`${poolId}:${optKey}`) ?? nodeLatencyMap.get(optKey);
+}
+
+export function compareNodeOptionsByLatency<
+  T extends { optKey: string; label: string; unsupported?: string | null },
+>(a: T, b: T, poolId: string, nodeLatencyMap: Map<string, ProxyPoolSubLatency>): number {
+  const rank = (item: T): number => {
+    // 内核不支持的节点永远用不了，排在最后。
+    if (item.unsupported) return 3_000_000;
+    const lat = getPoolNodeLatency(nodeLatencyMap, poolId, item.optKey);
+    if (!lat) return 1_000_000;
+    if (lat.ok) return lat.latencyMs;
+    return 2_000_000;
+  };
+  const ra = rank(a);
+  const rb = rank(b);
+  if (ra !== rb) return ra - rb;
+  return a.label.localeCompare(b.label);
+}
+
+export function getPoolBestLatency(
+  pool: ProxyPool,
+  nodeLatencyMap: Map<string, ProxyPoolSubLatency>
+): ProxyPoolSubLatency | undefined {
+  let best: ProxyPoolSubLatency | undefined;
+  for (const n of pool.subscriptionNodes ?? []) {
+    if (!n.enabled) continue;
+    const lat = getPoolNodeLatency(nodeLatencyMap, pool.id, n.id);
+    if (lat?.ok && (!best || lat.latencyMs < best.latencyMs)) {
+      best = lat;
+    }
+  }
+  for (const p of pool.proxies) {
+    const lat = getPoolNodeLatency(nodeLatencyMap, pool.id, p);
+    if (lat?.ok && (!best || lat.latencyMs < best.latencyMs)) {
+      best = lat;
+    }
+  }
+  return best;
+}
+
+export function formatLatencyBadgeHtml(
+  lat: ProxyPoolSubLatency | undefined,
+  testing = false,
+  placeholder = "--"
+): string {
+  if (testing && !lat) {
+    return `<span class="route-lat loading">${tHtml("测速中")}</span>`;
+  }
+  if (!lat) {
+    return `<span class="route-lat muted">${escapeHtml(placeholder)}</span>`;
+  }
+  if (!lat.ok) {
+    // 只有真的超时才写「超时」；被服务器断开、内核不支持等写明原因，悬停可看完整说明。
+    const msg = lat.message ?? "";
+    const label = msg.startsWith("不支持") ? t("不支持") : msg.includes("超时") ? t("超时") : t("不可用");
+    return `<span class="route-lat fail" title="${escapeHtml(msg)}">${escapeHtml(label)}</span>`;
+  }
+  const cls = lat.latencyMs < 250 ? "fast" : lat.latencyMs < 800 ? "med" : "slow";
+  return `<span class="route-lat ${cls}">${lat.latencyMs}ms</span>`;
+}
+
+/** 节点行右侧的标记：内核不支持的节点不看测速结果，直接写明原因。 */
+export function formatNodeBadgeHtml(
+  unsupported: string | null | undefined,
+  lat: ProxyPoolSubLatency | undefined,
+  testing = false
+): string {
+  if (unsupported) {
+    return `<span class="route-lat fail" title="${escapeHtml(unsupported)}">${tHtml("不支持")}</span>`;
+  }
+  return formatLatencyBadgeHtml(lat, testing);
+}
+
+export interface RouteDisplayInfo {
+  label: string;
+  latency?: ProxyPoolSubLatency;
+}
+
+export function describeCurrentRouteSelection(opts: {
+  currentValue: string;
+  pools: ProxyPool[];
+  nodeLatencyMap: Map<string, ProxyPoolSubLatency>;
+  directLabel: string;
+  customLabel?: string;
+  hasInvalidPinnedNode?: boolean;
+}): RouteDisplayInfo {
+  const {
+    currentValue,
+    pools,
+    nodeLatencyMap,
+    directLabel,
+    customLabel,
+    hasInvalidPinnedNode = false,
+  } = opts;
+  if (hasInvalidPinnedNode) {
+    return { label: t("已失效固定节点（需重选）") };
+  }
+  if (currentValue === "direct") {
+    return { label: directLabel };
+  }
+  if (currentValue === "custom") {
+    return { label: customLabel || t("手动填写代理地址…") };
+  }
+  if (currentValue.startsWith("pool:")) {
+    const rest = currentValue.slice("pool:".length);
+    const sep = rest.indexOf("|");
+    const poolId = sep >= 0 ? rest.slice(0, sep) : rest;
+    const nodeId = sep >= 0 ? rest.slice(sep + 1) : "";
+    const pool = pools.find((p) => p.id === poolId);
+    if (pool) {
+      if (!nodeId) {
+        return {
+          label: t("自动 · {0}", pool.name),
+          latency: getPoolBestLatency(pool, nodeLatencyMap),
+        };
+      }
+      if (nodeId.startsWith("manual:")) {
+        const proxyAddr = nodeId.slice("manual:".length);
+        return {
+          label: t("[手动] {0}", sanitizeProxyDisplay(proxyAddr)),
+          latency: getPoolNodeLatency(nodeLatencyMap, pool.id, proxyAddr),
+        };
+      }
+      const sub = (pool.subscriptionNodes ?? []).find((n) => n.id === nodeId);
+      if (sub) {
+        return {
+          label: `[${sub.protocol.toUpperCase()}] ${sub.name}`,
+          latency: getPoolNodeLatency(nodeLatencyMap, pool.id, sub.id),
+        };
+      }
+    }
+  }
+  return { label: directLabel };
+}
+
+export function renderRoutePickerTrigger(opts: {
+  id?: string;
+  kind: "pools-account" | "account-modal";
+  providerId?: string;
+  uuid?: string;
+  currentValue: string;
+  pools: ProxyPool[];
+  nodeLatencyMap: Map<string, ProxyPoolSubLatency>;
+  directLabel: string;
+  customLabel?: string;
+  hasInvalidPinnedNode?: boolean;
+  disabled?: boolean;
+  extraClass?: string;
+}): string {
+  const info = describeCurrentRouteSelection(opts);
+  return `
+    <button
+      ${opts.id ? `id="${escapeHtml(opts.id)}"` : ""}
+      class="route-picker-trigger ${opts.extraClass ?? ""}"
+      type="button"
+      data-route-picker-trigger="1"
+      data-route-picker-kind="${escapeHtml(opts.kind)}"
+      ${opts.providerId ? `data-route-provider="${escapeHtml(opts.providerId)}"` : ""}
+      ${opts.uuid ? `data-route-uuid="${escapeHtml(opts.uuid)}"` : ""}
+      data-current-value="${escapeHtml(opts.currentValue)}"
+      data-direct-label="${escapeHtml(opts.directLabel)}"
+      aria-haspopup="listbox"
+      ${opts.disabled ? "disabled" : ""}
+    >
+      <span class="route-picker-trigger-label" title="${escapeHtml(info.label)}">${escapeHtml(info.label)}</span>
+      ${info.latency ? formatLatencyBadgeHtml(info.latency, false, "") : ""}
+      <span class="route-picker-caret" aria-hidden="true">▾</span>
+    </button>
+  `;
+}
+
+export function buildRoutePickerPopoverHtml(opts: {
+  kind: "pools-account" | "account-modal";
+  currentValue: string;
+  directLabel: string;
+  customUrl?: string;
+  hasInvalidPinnedNode?: boolean;
+  searchQuery: string;
+  pools: ProxyPool[];
+  nodeLatencyMap: Map<string, ProxyPoolSubLatency>;
+  testingPoolIds: Set<string>;
+}): string {
+  const {
+    kind,
+    currentValue,
+    directLabel,
+    customUrl,
+    hasInvalidPinnedNode = false,
+    searchQuery,
+    pools,
+    nodeLatencyMap,
+    testingPoolIds,
+  } = opts;
+  const q = searchQuery.trim().toLowerCase();
+  const isAnyTesting = testingPoolIds.size > 0;
+
+  const matches = (label: string, extra = ""): boolean => {
+    if (!q) return true;
+    return label.toLowerCase().includes(q) || extra.toLowerCase().includes(q);
+  };
+
+  const sections: string[] = [];
+
+  if (matches(directLabel, "direct 直连")) {
+    const sel = currentValue === "direct";
+    sections.push(`
+      <button type="button" class="route-picker-opt ${sel ? "selected" : ""}" data-route-pick-value="direct">
+        <span class="route-picker-opt-check">${sel ? "✓" : ""}</span>
+        <span class="route-picker-opt-label">${escapeHtml(directLabel)}</span>
+      </button>
+    `);
+  }
+
+  if (hasInvalidPinnedNode) {
+    sections.push(`
+      <div class="route-picker-opt is-disabled">
+        <span class="route-picker-opt-check">!</span>
+        <span class="route-picker-opt-label">${tHtml("已失效固定节点（需重选）")}</span>
+      </div>
+    `);
+  }
+
+  if (kind === "pools-account" && currentValue === "custom" && customUrl) {
+    const label = sanitizeProxyDisplay(customUrl);
+    if (matches(label)) {
+      sections.push(`
+        <button type="button" class="route-picker-opt selected" data-route-pick-value="custom">
+          <span class="route-picker-opt-check">✓</span>
+          <span class="route-picker-opt-label">${escapeHtml(label)}</span>
+        </button>
+      `);
+    }
+  }
+
+  for (const pool of pools) {
+    const isTesting = testingPoolIds.has(pool.id);
+    const enabledSubNodes: SubscriptionNode[] = (pool.subscriptionNodes ?? []).filter(
+      (n) => n.enabled
+    );
+    const subItems = enabledSubNodes
+      .map((n) => ({
+        optKey: n.id,
+        optVal: `pool:${pool.id}|${n.id}`,
+        label: `[${n.protocol.toUpperCase()}] ${n.name}`,
+        unsupported: n.unsupported ?? null,
+      }))
+      .sort((a, b) => compareNodeOptionsByLatency(a, b, pool.id, nodeLatencyMap))
+      .filter((item) => matches(item.label, pool.name));
+
+    const manualItems = pool.proxies
+      .map((proxyAddr) => ({
+        optKey: proxyAddr,
+        optVal: `pool:${pool.id}|manual:${proxyAddr}`,
+        label: t("[手动] {0}", sanitizeProxyDisplay(proxyAddr)),
+        unsupported: null as string | null,
+      }))
+      .sort((a, b) => compareNodeOptionsByLatency(a, b, pool.id, nodeLatencyMap))
+      .filter((item) => matches(item.label, pool.name));
+
+    const autoVal = `pool:${pool.id}|`;
+    const autoLabel = t("自动 · {0}", pool.name);
+    const showAuto = matches(autoLabel, pool.name);
+
+    if (!showAuto && subItems.length === 0 && manualItems.length === 0) {
+      continue;
+    }
+
+    const bestLat = getPoolBestLatency(pool, nodeLatencyMap);
+    sections.push(`<div class="route-picker-group-hdr"><span>${escapeHtml(pool.name)}</span>${isTesting ? `<span class="route-lat loading">${tHtml("测速中…")}</span>` : ""}</div>`);
+
+    if (showAuto) {
+      const sel = currentValue === autoVal;
+      sections.push(`
+        <button type="button" class="route-picker-opt ${sel ? "selected" : ""}" data-route-pick-value="${escapeHtml(autoVal)}">
+          <span class="route-picker-opt-check">${sel ? "✓" : ""}</span>
+          <span class="route-picker-opt-label">${escapeHtml(autoLabel)}</span>
+          ${bestLat ? formatLatencyBadgeHtml(bestLat, isTesting, "") : isTesting ? formatLatencyBadgeHtml(undefined, true) : ""}
+        </button>
+      `);
+    }
+
+    for (const item of [...subItems, ...manualItems]) {
+      const sel = currentValue === item.optVal;
+      const lat = getPoolNodeLatency(nodeLatencyMap, pool.id, item.optKey);
+      const unsupported = item.unsupported;
+      sections.push(`
+        <button type="button" class="route-picker-opt ${sel ? "selected" : ""} ${unsupported ? "unsupported" : ""}" data-route-pick-value="${escapeHtml(item.optVal)}">
+          <span class="route-picker-opt-check">${sel ? "✓" : ""}</span>
+          <span class="route-picker-opt-label" title="${escapeHtml(unsupported ? `${item.label} · ${unsupported}` : item.label)}">${escapeHtml(item.label)}</span>
+          ${formatNodeBadgeHtml(unsupported, lat, isTesting)}
+        </button>
+      `);
+    }
+  }
+
+  if (kind === "account-modal" && matches(t("手动填写代理地址…"), "custom manual")) {
+    const sel = currentValue === "custom";
+    sections.push(`
+      <div class="route-picker-sep"></div>
+      <button type="button" class="route-picker-opt ${sel ? "selected" : ""}" data-route-pick-value="custom">
+        <span class="route-picker-opt-check">${sel ? "✓" : ""}</span>
+        <span class="route-picker-opt-label">${tHtml("手动填写代理地址…")}</span>
+      </button>
+    `);
+  }
+
+  return `
+    <div class="route-picker-head">
+      <input id="route-picker-search-input" class="route-picker-search" type="text" placeholder="${tHtml("搜索节点名称…")}" value="${escapeHtml(searchQuery)}" autocomplete="off" spellcheck="false" />
+      <button id="route-picker-speedtest-btn" class="route-picker-test-btn" type="button" ${pools.length === 0 || isAnyTesting ? "disabled" : ""} title="${tHtml("测速全部代理池节点")}">
+        ${isAnyTesting ? tHtml("测速中…") : tHtml("测速")}
+      </button>
+    </div>
+    <div class="route-picker-list" role="listbox">
+      ${sections.length > 0 ? sections.join("") : `<div class="route-picker-empty">${tHtml("没有匹配的节点")}</div>`}
+    </div>
+  `;
+}

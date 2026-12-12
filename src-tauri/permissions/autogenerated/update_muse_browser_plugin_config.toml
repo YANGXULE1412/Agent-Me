@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-update-muse-browser-plugin-config"
+description = "Enables the update_muse_browser_plugin_config command without any pre-configured scope."
+commands.allow = ["update_muse_browser_plugin_config"]
+
+[[permission]]
+identifier = "deny-update-muse-browser-plugin-config"
+description = "Denies the update_muse_browser_plugin_config command without any pre-configured scope."
+commands.deny = ["update_muse_browser_plugin_config"]

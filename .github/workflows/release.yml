@@ -60,6 +60,8 @@ jobs:
       - run: npm ci
       - name: Fetch sing-box sidecar binaries
         run: node scripts/fetch-sing-box.mjs --targets ${{ matrix.targets }}
+      - name: Fetch Xray-core sidecar binaries (for XHTTP nodes)
+        run: node scripts/fetch-xray.mjs --targets ${{ matrix.targets }}
       - run: npm run tauri -- build ${{ matrix.build }} --config src-tauri/tauri.desktop.conf.json --ci
       - name: Pack macOS DMG and update archive
         if: matrix.name == 'macOS'
