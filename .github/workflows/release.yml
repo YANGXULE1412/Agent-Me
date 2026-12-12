@@ -5,6 +5,12 @@ on:
     tags: ["v*"]
   workflow_dispatch:
     inputs:
+      platforms:
+        description: Platforms to build
+        type: choice
+        options: [all, desktop, macos, windows, android, ios]
+        default: all
+        required: true
       android_variant:
         description: Android build type
         type: choice
@@ -16,33 +22,50 @@ on:
         type: boolean
         default: false
         required: false
+  workflow_call:
+    inputs:
+      platforms:
+        type: string
+        default: all
+        required: false
+      android_variant:
+        type: string
+        default: release
+        required: false
+      publish_release:
+        type: boolean
+        default: false
+        required: false
+      skip_pack:
+        type: boolean
+        default: false
+        required: false
 
 permissions:
   contents: read
 
 jobs:
-  desktop:
-    name: ${{ matrix.name }}
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 70
+  macos_arch:
+    name: macOS (${{ matrix.arch }})
+    if: >-
+      github.ref_type == 'tag' ||
+      inputs.platforms == 'all' ||
+      inputs.platforms == 'desktop' ||
+      inputs.platforms == 'macos'
+    runs-on: macos-15
+    timeout-minutes: 50
     strategy:
       fail-fast: false
       matrix:
         include:
-          - name: macOS
-            runner: macos-15
-            targets: aarch64-apple-darwin,x86_64-apple-darwin
-            build: --target universal-apple-darwin --bundles app
-            artifact: macos-universal-dmg
-            path: |
-              src-tauri/target/universal-apple-darwin/release/bundle/dmg/*.dmg
-              src-tauri/target/universal-apple-darwin/release/bundle/macos/agent-me-macos-universal.app.tar.gz
-          - name: Windows
-            runner: windows-2025
-            targets: x86_64-pc-windows-msvc
-            build: --target x86_64-pc-windows-msvc --bundles nsis
-            artifact: windows-x64-nsis
-            path: src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*-setup.exe
+          - arch: arm64
+            target: aarch64-apple-darwin
+            cache_key: macos-arm64
+            artifact: macos-arm64-app
+          - arch: x86_64
+            target: x86_64-apple-darwin
+            cache_key: macos-x86_64
+            artifact: macos-x86_64-app
     steps:
       - uses: actions/checkout@v7
         with:
@@ -53,37 +76,130 @@ jobs:
           cache: npm
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.targets }}
+          targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: ./src-tauri -> target
+          shared-key: ${{ matrix.cache_key }}
+          save-if: ${{ github.ref_type == 'branch' }}
       - run: npm ci
-      - name: Fetch sing-box sidecar binaries
-        run: node scripts/fetch-sing-box.mjs --targets ${{ matrix.targets }}
-      - name: Fetch Xray-core sidecar binaries (for XHTTP nodes)
-        run: node scripts/fetch-xray.mjs --targets ${{ matrix.targets }}
-      - run: npm run tauri -- build ${{ matrix.build }} --config src-tauri/tauri.desktop.conf.json --ci
-      - name: Pack macOS DMG and update archive
-        if: matrix.name == 'macOS'
+      - name: Fetch sing-box sidecar binary
+        run: node scripts/fetch-sing-box.mjs --targets ${{ matrix.target }}
+      - name: Fetch Xray-core sidecar binary (for XHTTP nodes)
+        run: node scripts/fetch-xray.mjs --targets ${{ matrix.target }}
+      - name: Build macOS binary (cache warm)
+        if: inputs.skip_pack == true
+        run: npm run tauri -- build --target ${{ matrix.target }} --no-bundle --config src-tauri/tauri.desktop.conf.json --ci
+      - name: Build macOS app bundle
+        if: inputs.skip_pack != true
+        run: npm run tauri -- build --target ${{ matrix.target }} --bundles app --config src-tauri/tauri.desktop.conf.json --ci
+      - name: Tar single-arch macOS app bundle
+        if: inputs.skip_pack != true
         run: |
-          macos_dir="src-tauri/target/universal-apple-darwin/release/bundle/macos"
-          dmg_dir="src-tauri/target/universal-apple-darwin/release/bundle/dmg"
+          macos_dir="src-tauri/target/${{ matrix.target }}/release/bundle/macos"
           app_path=$(find "$macos_dir" -maxdepth 1 -name '*.app' -type d | head -n 1)
           if [ -z "$app_path" ]; then
-            echo "macOS .app bundle not found" >&2
+            echo "macOS .app bundle not found in $macos_dir" >&2
             exit 1
           fi
           app_name=$(basename "$app_path")
-          COPYFILE_DISABLE=1 tar -czf "$macos_dir/agent-me-macos-universal.app.tar.gz" -C "$macos_dir" "$app_name"
+          COPYFILE_DISABLE=1 tar -cf "$RUNNER_TEMP/${{ matrix.artifact }}.tar" -C "$macos_dir" "$app_name"
+      - uses: actions/upload-artifact@v7
+        if: inputs.skip_pack != true
+        with:
+          name: ${{ matrix.artifact }}
+          path: ${{ runner.temp }}/${{ matrix.artifact }}.tar
+          retention-days: 1
+          if-no-files-found: error
+
+  macos_universal:
+    name: macOS (Universal Pack)
+    needs: [macos_arch]
+    if: >-
+      (
+        github.ref_type == 'tag' ||
+        inputs.platforms == 'all' ||
+        inputs.platforms == 'desktop' ||
+        inputs.platforms == 'macos'
+      ) &&
+      inputs.skip_pack != true
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          name: macos-arm64-app
+          path: ${{ runner.temp }}/in-arm64
+      - uses: actions/download-artifact@v7
+        with:
+          name: macos-x86_64-app
+          path: ${{ runner.temp }}/in-x64
+      - name: Merge Universal binaries and pack DMG + update archive
+        run: |
+          set -euo pipefail
+          arm_dir="$RUNNER_TEMP/arm64"
+          x64_dir="$RUNNER_TEMP/x64"
+          uni_root="$RUNNER_TEMP/universal"
+          out_dir="$RUNNER_TEMP/out"
+          rm -rf "$arm_dir" "$x64_dir" "$uni_root" "$out_dir"
+          mkdir -p "$arm_dir" "$x64_dir" "$uni_root" "$out_dir"
+
+          tar -xf "$RUNNER_TEMP/in-arm64/macos-arm64-app.tar" -C "$arm_dir"
+          tar -xf "$RUNNER_TEMP/in-x64/macos-x86_64-app.tar" -C "$x64_dir"
+
+          arm_app=$(find "$arm_dir" -maxdepth 1 -name '*.app' -type d | head -n 1)
+          x64_app=$(find "$x64_dir" -maxdepth 1 -name '*.app' -type d | head -n 1)
+          if [ -z "$arm_app" ] || [ -z "$x64_app" ]; then
+            echo "Missing arm64 or x86_64 .app bundle" >&2
+            exit 1
+          fi
+
+          app_name=$(basename "$arm_app")
+          uni_app="$uni_root/$app_name"
+          cp -R "$arm_app" "$uni_app"
+
+          for arm_bin in "$arm_app/Contents/MacOS/"*; do
+            bin_name=$(basename "$arm_bin")
+            x64_bin="$x64_app/Contents/MacOS/$bin_name"
+            uni_bin="$uni_app/Contents/MacOS/$bin_name"
+            if [ ! -f "$x64_bin" ]; then
+              echo "Missing x86_64 binary for $bin_name" >&2
+              exit 1
+            fi
+            lipo -create -output "$uni_bin" "$arm_bin" "$x64_bin"
+            chmod 755 "$uni_bin"
+            archs=$(lipo -archs "$uni_bin")
+            echo "$bin_name archs: $archs"
+            case " $archs " in
+              *" arm64 "*) ;;
+              *) echo "$bin_name missing arm64 slice" >&2; exit 1 ;;
+            esac
+            case " $archs " in
+              *" x86_64 "*) ;;
+              *) echo "$bin_name missing x86_64 slice" >&2; exit 1 ;;
+            esac
+          done
+
+          for required in multi-agent-account-manager sing-box xray; do
+            if [ ! -x "$uni_app/Contents/MacOS/$required" ]; then
+              echo "Missing required universal binary: $required" >&2
+              exit 1
+            fi
+          done
+
+          codesign --force --deep --sign - "$uni_app"
+          codesign --verify --deep --strict "$uni_app"
+
+          COPYFILE_DISABLE=1 tar -czf "$out_dir/agent-me-macos-universal.app.tar.gz" -C "$uni_root" "$app_name"
 
           dmg_stage="$RUNNER_TEMP/dmg-stage"
-          rm -rf "$dmg_stage" "$dmg_dir"
-          mkdir -p "$dmg_stage" "$dmg_dir"
-          cp -R "$app_path" "$dmg_stage/$app_name"
+          rm -rf "$dmg_stage"
+          mkdir -p "$dmg_stage"
+          cp -R "$uni_app" "$dmg_stage/$app_name"
           ln -s /Applications "$dmg_stage/Applications"
           touch "$dmg_stage/.metadata_never_index"
 
-          dmg_out="$dmg_dir/agent-me-macos-universal.dmg"
+          dmg_out="$out_dir/agent-me-macos-universal.dmg"
           ok=0
           for attempt in 1 2 3 4 5; do
             if hdiutil create -volname "Agent Me" -srcfolder "$dmg_stage" -ov -format UDZO "$dmg_out"; then
@@ -99,18 +215,67 @@ jobs:
           fi
       - uses: actions/upload-artifact@v7
         with:
-          name: ${{ matrix.artifact }}
-          path: ${{ matrix.path }}
+          name: macos-universal-dmg
+          path: |
+            ${{ runner.temp }}/out/*.dmg
+            ${{ runner.temp }}/out/agent-me-macos-universal.app.tar.gz
+          if-no-files-found: error
+
+  windows:
+    name: Windows
+    if: >-
+      github.ref_type == 'tag' ||
+      inputs.platforms == 'all' ||
+      inputs.platforms == 'desktop' ||
+      inputs.platforms == 'windows'
+    runs-on: windows-2025
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ./src-tauri -> target
+          shared-key: windows-x64
+          save-if: ${{ github.ref_type == 'branch' }}
+      - run: npm ci
+      - name: Fetch sing-box sidecar binary
+        run: node scripts/fetch-sing-box.mjs --targets x86_64-pc-windows-msvc
+      - name: Fetch Xray-core sidecar binary (for XHTTP nodes)
+        run: node scripts/fetch-xray.mjs --targets x86_64-pc-windows-msvc
+      - name: Build Windows binary (cache warm)
+        if: inputs.skip_pack == true
+        run: npm run tauri -- build --target x86_64-pc-windows-msvc --no-bundle --config src-tauri/tauri.desktop.conf.json --ci
+      - name: Build Windows NSIS installer
+        if: inputs.skip_pack != true
+        run: npm run tauri -- build --target x86_64-pc-windows-msvc --bundles nsis --config src-tauri/tauri.desktop.conf.json --ci
+      - uses: actions/upload-artifact@v7
+        if: inputs.skip_pack != true
+        with:
+          name: windows-x64-nsis
+          path: src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*-setup.exe
           if-no-files-found: error
 
   android:
     name: Android
+    if: >-
+      github.ref_type == 'tag' ||
+      inputs.platforms == 'all' ||
+      inputs.platforms == 'android'
     runs-on: ubuntu-24.04
     timeout-minutes: 70
     env:
       NDK_VERSION: 28.2.13676358
       BUILD_TOOLS: 37.0.0
-      APK_VARIANT: ${{ github.ref_type == 'tag' && 'release' || inputs.android_variant }}
+      APK_VARIANT: ${{ github.ref_type == 'tag' && 'release' || inputs.android_variant || 'release' }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -148,6 +313,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: ./src-tauri -> target
+          shared-key: android-arm64
+          save-if: ${{ github.ref_type == 'branch' }}
       - run: npm ci
       - run: npm run tauri -- android init --ci --skip-targets-install
       - name: Harden Android Gradle repositories
@@ -194,7 +361,7 @@ jobs:
             exit 1
           fi
       - name: Sign release APK
-        if: env.APK_VARIANT == 'release'
+        if: env.APK_VARIANT == 'release' && inputs.skip_pack != true
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
@@ -217,8 +384,10 @@ jobs:
             --out "$RUNNER_TEMP/account-manager-release.apk" \
             "$unsigned_apk"
       - name: Verify APK signature
+        if: inputs.skip_pack != true
         run: '"$ANDROID_HOME/build-tools/$BUILD_TOOLS/apksigner" verify "$RUNNER_TEMP"/account-manager-*.apk'
       - uses: actions/upload-artifact@v7
+        if: inputs.skip_pack != true
         with:
           name: android-universal-${{ env.APK_VARIANT }}
           path: ${{ runner.temp }}/account-manager-*.apk
@@ -226,6 +395,10 @@ jobs:
 
   ios:
     name: iOS (Unsigned IPA)
+    if: >-
+      github.ref_type == 'tag' ||
+      inputs.platforms == 'all' ||
+      inputs.platforms == 'ios'
     runs-on: macos-15
     timeout-minutes: 60
     env:
@@ -245,6 +418,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: ./src-tauri -> target
+          shared-key: ios-arm64
+          save-if: ${{ github.ref_type == 'branch' }}
       - name: Ensure iOS CLI dependencies
         run: |
           for pkg in xcodegen libimobiledevice cocoapods; do
@@ -254,6 +429,7 @@ jobs:
       - name: Build unsigned iOS IPA
         run: bash scripts/build-ios-ipa.sh
       - uses: actions/upload-artifact@v7
+        if: inputs.skip_pack != true
         with:
           name: ios-unsigned-ipa
           path: src-tauri/target/ios/account-manager-ios-unsigned.ipa
@@ -261,8 +437,24 @@ jobs:
 
   publish:
     name: Publish Release
-    needs: [desktop, android, ios]
-    if: github.ref_type == 'tag' || (github.event_name == 'workflow_dispatch' && inputs.publish_release == true && inputs.android_variant == 'release')
+    needs: [macos_arch, macos_universal, windows, android, ios]
+    if: >-
+      always() &&
+      inputs.skip_pack != true &&
+      !contains(needs.*.result, 'failure') &&
+      !contains(needs.*.result, 'cancelled') &&
+      contains(needs.*.result, 'success') &&
+      (
+        github.ref_type == 'tag' ||
+        (
+          github.event_name == 'workflow_dispatch' &&
+          inputs.publish_release == true &&
+          (
+            (inputs.platforms != 'all' && inputs.platforms != 'android') ||
+            inputs.android_variant == 'release'
+          )
+        )
+      )
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -272,49 +464,35 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
       - uses: actions/download-artifact@v7
+        if: needs.macos_universal.result == 'success'
         with:
           name: macos-universal-dmg
           path: ${{ runner.temp }}/artifacts/macos
       - uses: actions/download-artifact@v7
+        if: needs.windows.result == 'success'
         with:
           name: windows-x64-nsis
           path: ${{ runner.temp }}/artifacts/windows
       - uses: actions/download-artifact@v7
+        if: needs.android.result == 'success'
         with:
           name: android-universal-release
           path: ${{ runner.temp }}/artifacts/android
       - uses: actions/download-artifact@v7
+        if: needs.ios.result == 'success'
         with:
           name: ios-unsigned-ipa
           path: ${{ runner.temp }}/artifacts/ios
       - name: Prepare release assets and latest.json
+        env:
+          BUILT_MACOS: ${{ needs.macos_universal.result == 'success' && '1' || '0' }}
+          BUILT_WINDOWS: ${{ needs.windows.result == 'success' && '1' || '0' }}
+          BUILT_ANDROID: ${{ needs.android.result == 'success' && '1' || '0' }}
+          BUILT_IOS: ${{ needs.ios.result == 'success' && '1' || '0' }}
         run: |
+          set -euo pipefail
           pub_dir="$RUNNER_TEMP/publish"
           mkdir -p "$pub_dir"
-
-          mac_tar=$(find "$RUNNER_TEMP/artifacts/macos" -name '*.app.tar.gz' -type f | head -n 1)
-          mac_dmg=$(find "$RUNNER_TEMP/artifacts/macos" -name '*.dmg' -type f | head -n 1)
-          win_exe=$(find "$RUNNER_TEMP/artifacts/windows" -name '*-setup.exe' -type f | head -n 1)
-          android_apk=$(find "$RUNNER_TEMP/artifacts/android" -name '*-release.apk' -type f | head -n 1)
-          ios_ipa=$(find "$RUNNER_TEMP/artifacts/ios" -name '*.ipa' -type f | head -n 1)
-
-          if [ -z "$mac_tar" ] || [ -z "$mac_dmg" ] || [ -z "$win_exe" ] || [ -z "$android_apk" ] || [ -z "$ios_ipa" ]; then
-            echo "Missing required build artifact(s)" >&2
-            exit 1
-          fi
-
-          cp "$mac_tar" "$pub_dir/agent-me-macos-universal.app.tar.gz"
-          cp "$mac_dmg" "$pub_dir/agent-me-macos-universal.dmg"
-          cp "$win_exe" "$pub_dir/agent-me-windows-x64-setup.exe"
-          cp "$android_apk" "$pub_dir/agent-me-android-universal-release.apk"
-          cp "$ios_ipa" "$pub_dir/agent-me-ios-unsigned.ipa"
-
-          if [ ! -f browser-extension/manifest.json ]; then
-            echo "Missing browser-extension/manifest.json" >&2
-            exit 1
-          fi
-          zip -r "$pub_dir/agent-me-browser-extension.zip" browser-extension \
-            -x '*.DS_Store' '*__MACOSX*' '*.map'
 
           cfg_version=$(jq -r '.version' src-tauri/tauri.conf.json)
           if [ "${{ github.ref_type }}" = "tag" ]; then
@@ -325,16 +503,96 @@ jobs:
             tag="v${version}"
           fi
 
-          mac_sha=$(sha256sum "$pub_dir/agent-me-macos-universal.app.tar.gz" | awk '{print $1}')
-          mac_size=$(stat -c%s "$pub_dir/agent-me-macos-universal.app.tar.gz")
-          win_sha=$(sha256sum "$pub_dir/agent-me-windows-x64-setup.exe" | awk '{print $1}')
-          win_size=$(stat -c%s "$pub_dir/agent-me-windows-x64-setup.exe")
-          apk_sha=$(sha256sum "$pub_dir/agent-me-android-universal-release.apk" | awk '{print $1}')
-          apk_size=$(stat -c%s "$pub_dir/agent-me-android-universal-release.apk")
-          ipa_sha=$(sha256sum "$pub_dir/agent-me-ios-unsigned.ipa" | awk '{print $1}')
-          ipa_size=$(stat -c%s "$pub_dir/agent-me-ios-unsigned.ipa")
-
           base_url="https://github.com/${GITHUB_REPOSITORY}/releases/download/${tag}"
+          platforms_json="{}"
+          if [ -f updates/latest.json ]; then
+            existing_ver=$(jq -r '.version // ""' updates/latest.json 2>/dev/null || echo "")
+            if [ "$existing_ver" = "$version" ]; then
+              platforms_json=$(jq -c '.platforms // {}' updates/latest.json 2>/dev/null || echo "{}")
+            fi
+          fi
+
+          if [ "$BUILT_MACOS" = "1" ]; then
+            mac_tar=$(find "$RUNNER_TEMP/artifacts/macos" -name '*.app.tar.gz' -type f | head -n 1)
+            mac_dmg=$(find "$RUNNER_TEMP/artifacts/macos" -name '*.dmg' -type f | head -n 1)
+            if [ -z "$mac_tar" ] || [ -z "$mac_dmg" ]; then
+              echo "Missing macOS build artifact(s)" >&2
+              exit 1
+            fi
+            cp "$mac_tar" "$pub_dir/agent-me-macos-universal.app.tar.gz"
+            cp "$mac_dmg" "$pub_dir/agent-me-macos-universal.dmg"
+            mac_sha=$(sha256sum "$pub_dir/agent-me-macos-universal.app.tar.gz" | awk '{print $1}')
+            mac_size=$(stat -c%s "$pub_dir/agent-me-macos-universal.app.tar.gz")
+            platforms_json=$(jq -c \
+              --argjson base "$platforms_json" \
+              --arg url "${base_url}/agent-me-macos-universal.app.tar.gz" \
+              --arg sha "$mac_sha" \
+              --argjson size "$mac_size" \
+              '$base + {macos: {url: $url, sha256: $sha, filename: "agent-me-macos-universal.app.tar.gz", size: $size}}' \
+              <<< '{}')
+          fi
+
+          if [ "$BUILT_WINDOWS" = "1" ]; then
+            win_exe=$(find "$RUNNER_TEMP/artifacts/windows" -name '*-setup.exe' -type f | head -n 1)
+            if [ -z "$win_exe" ]; then
+              echo "Missing Windows build artifact" >&2
+              exit 1
+            fi
+            cp "$win_exe" "$pub_dir/agent-me-windows-x64-setup.exe"
+            win_sha=$(sha256sum "$pub_dir/agent-me-windows-x64-setup.exe" | awk '{print $1}')
+            win_size=$(stat -c%s "$pub_dir/agent-me-windows-x64-setup.exe")
+            platforms_json=$(jq -c \
+              --argjson base "$platforms_json" \
+              --arg url "${base_url}/agent-me-windows-x64-setup.exe" \
+              --arg sha "$win_sha" \
+              --argjson size "$win_size" \
+              '$base + {windows: {url: $url, sha256: $sha, filename: "agent-me-windows-x64-setup.exe", size: $size}}' \
+              <<< '{}')
+          fi
+
+          if [ "$BUILT_ANDROID" = "1" ]; then
+            android_apk=$(find "$RUNNER_TEMP/artifacts/android" -name '*-release.apk' -type f | head -n 1)
+            if [ -z "$android_apk" ]; then
+              echo "Missing Android release artifact" >&2
+              exit 1
+            fi
+            cp "$android_apk" "$pub_dir/agent-me-android-universal-release.apk"
+            apk_sha=$(sha256sum "$pub_dir/agent-me-android-universal-release.apk" | awk '{print $1}')
+            apk_size=$(stat -c%s "$pub_dir/agent-me-android-universal-release.apk")
+            platforms_json=$(jq -c \
+              --argjson base "$platforms_json" \
+              --arg url "${base_url}/agent-me-android-universal-release.apk" \
+              --arg sha "$apk_sha" \
+              --argjson size "$apk_size" \
+              '$base + {android: {url: $url, sha256: $sha, filename: "agent-me-android-universal-release.apk", size: $size}}' \
+              <<< '{}')
+          fi
+
+          if [ "$BUILT_IOS" = "1" ]; then
+            ios_ipa=$(find "$RUNNER_TEMP/artifacts/ios" -name '*.ipa' -type f | head -n 1)
+            if [ -z "$ios_ipa" ]; then
+              echo "Missing iOS IPA artifact" >&2
+              exit 1
+            fi
+            cp "$ios_ipa" "$pub_dir/agent-me-ios-unsigned.ipa"
+            ipa_sha=$(sha256sum "$pub_dir/agent-me-ios-unsigned.ipa" | awk '{print $1}')
+            ipa_size=$(stat -c%s "$pub_dir/agent-me-ios-unsigned.ipa")
+            platforms_json=$(jq -c \
+              --argjson base "$platforms_json" \
+              --arg url "${base_url}/agent-me-ios-unsigned.ipa" \
+              --arg sha "$ipa_sha" \
+              --argjson size "$ipa_size" \
+              '$base + {ios: {url: $url, sha256: $sha, filename: "agent-me-ios-unsigned.ipa", size: $size}}' \
+              <<< '{}')
+          fi
+
+          if [ ! -f browser-extension/manifest.json ]; then
+            echo "Missing browser-extension/manifest.json" >&2
+            exit 1
+          fi
+          zip -r "$pub_dir/agent-me-browser-extension.zip" browser-extension \
+            -x '*.DS_Store' '*__MACOSX*' '*.map'
+
           pub_date=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
           prev_tag=$(git tag --sort=-creatordate | grep -vxF "$tag" | head -n 1 || true)
           if [ -n "$prev_tag" ]; then
@@ -349,49 +607,13 @@ jobs:
             --arg notes "$notes" \
             --arg pub_date "$pub_date" \
             --arg release_page_url "https://github.com/${GITHUB_REPOSITORY}/releases/tag/${tag}" \
-            --arg mac_url "${base_url}/agent-me-macos-universal.app.tar.gz" \
-            --arg mac_sha "$mac_sha" \
-            --argjson mac_size "$mac_size" \
-            --arg win_url "${base_url}/agent-me-windows-x64-setup.exe" \
-            --arg win_sha "$win_sha" \
-            --argjson win_size "$win_size" \
-            --arg apk_url "${base_url}/agent-me-android-universal-release.apk" \
-            --arg apk_sha "$apk_sha" \
-            --argjson apk_size "$apk_size" \
-            --arg ipa_url "${base_url}/agent-me-ios-unsigned.ipa" \
-            --arg ipa_sha "$ipa_sha" \
-            --argjson ipa_size "$ipa_size" \
+            --argjson platforms "$platforms_json" \
             '{
               version: $version,
               notes: $notes,
               pub_date: $pub_date,
               release_page_url: $release_page_url,
-              platforms: {
-                macos: {
-                  url: $mac_url,
-                  sha256: $mac_sha,
-                  filename: "agent-me-macos-universal.app.tar.gz",
-                  size: $mac_size
-                },
-                windows: {
-                  url: $win_url,
-                  sha256: $win_sha,
-                  filename: "agent-me-windows-x64-setup.exe",
-                  size: $win_size
-                },
-                android: {
-                  url: $apk_url,
-                  sha256: $apk_sha,
-                  filename: "agent-me-android-universal-release.apk",
-                  size: $apk_size
-                },
-                ios: {
-                  url: $ipa_url,
-                  sha256: $ipa_sha,
-                  filename: "agent-me-ios-unsigned.ipa",
-                  size: $ipa_size
-                }
-              }
+              platforms: $platforms
             }' > "$pub_dir/latest.json"
 
           echo "RELEASE_TAG=$tag" >> "$GITHUB_ENV"
@@ -401,15 +623,19 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           pub_dir="$RUNNER_TEMP/publish"
-          files=(
-            "$pub_dir/agent-me-macos-universal.app.tar.gz"
-            "$pub_dir/agent-me-macos-universal.dmg"
-            "$pub_dir/agent-me-windows-x64-setup.exe"
-            "$pub_dir/agent-me-android-universal-release.apk"
-            "$pub_dir/agent-me-ios-unsigned.ipa"
-            "$pub_dir/agent-me-browser-extension.zip"
-            "$pub_dir/latest.json"
-          )
+          files=()
+          for candidate in \
+            "$pub_dir/agent-me-macos-universal.app.tar.gz" \
+            "$pub_dir/agent-me-macos-universal.dmg" \
+            "$pub_dir/agent-me-windows-x64-setup.exe" \
+            "$pub_dir/agent-me-android-universal-release.apk" \
+            "$pub_dir/agent-me-ios-unsigned.ipa" \
+            "$pub_dir/agent-me-browser-extension.zip" \
+            "$pub_dir/latest.json"; do
+            if [ -f "$candidate" ]; then
+              files+=("$candidate")
+            fi
+          done
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
             gh release upload "$RELEASE_TAG" "${files[@]}" --clobber
             gh release edit "$RELEASE_TAG" --title "Agent Me $RELEASE_TAG" --notes-file "$pub_dir/release-notes.txt"

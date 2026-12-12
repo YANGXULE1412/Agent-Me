@@ -1,0 +1,108 @@
+name: Warm Rust Cache
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "src-tauri/Cargo.toml"
+      - "src-tauri/Cargo.lock"
+  schedule:
+    - cron: "0 19 */5 * *"
+  workflow_dispatch:
+    inputs:
+      platforms:
+        description: Platforms to warm
+        type: choice
+        options: [all, desktop, macos, windows, android, ios]
+        default: all
+        required: true
+
+concurrency:
+  group: warm-rust-cache-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  check_deps:
+    name: Check dependency changes
+    runs-on: ubuntu-24.04
+    outputs:
+      should_warm: ${{ steps.check.outputs.should_warm }}
+    steps:
+      - uses: actions/checkout@v7
+        if: github.event_name == 'push'
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - id: check
+        run: |
+          if [ "${{ github.event_name }}" != "push" ]; then
+            echo "should_warm=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          node <<'EOF'
+          const { execFileSync } = require("node:child_process");
+          const fs = require("node:fs");
+
+          function gitShow(rev, file) {
+            try {
+              return execFileSync("git", ["show", `${rev}:${file}`], { encoding: "utf8" });
+            } catch {
+              return null;
+            }
+          }
+
+          function normalizeCargoToml(txt) {
+            if (txt == null) return "";
+            let inPackage = false;
+            return txt.split(/\r?\n/).map((line) => {
+              const trimmed = line.trim();
+              if (trimmed.startsWith("[")) {
+                inPackage = trimmed === "[package]";
+              } else if (inPackage && /^version\s*=/.test(trimmed)) {
+                return 'version = "0.0.0"';
+              }
+              return line;
+            }).join("\n");
+          }
+
+          function normalizeCargoLock(txt) {
+            if (txt == null) return "";
+            let inSelfPkg = false;
+            return txt.split(/\r?\n/).map((line) => {
+              const trimmed = line.trim();
+              if (trimmed === "[[package]]") {
+                inSelfPkg = false;
+              } else if (trimmed === 'name = "multi-agent-account-manager"') {
+                inSelfPkg = true;
+              } else if (inSelfPkg && /^version\s*=/.test(trimmed)) {
+                return 'version = "0.0.0"';
+              }
+              return line;
+            }).join("\n");
+          }
+
+          const tomlChanged =
+            normalizeCargoToml(gitShow("HEAD~1", "src-tauri/Cargo.toml")) !==
+            normalizeCargoToml(fs.readFileSync("src-tauri/Cargo.toml", "utf8"));
+          const lockChanged =
+            normalizeCargoLock(gitShow("HEAD~1", "src-tauri/Cargo.lock")) !==
+            normalizeCargoLock(fs.readFileSync("src-tauri/Cargo.lock", "utf8"));
+
+          const shouldWarm = tomlChanged || lockChanged;
+          console.log("Dependency change detected:", { tomlChanged, lockChanged, shouldWarm });
+          fs.appendFileSync(process.env.GITHUB_OUTPUT, `should_warm=${shouldWarm}\n`);
+          EOF
+
+  warm:
+    name: Warm caches
+    needs: [check_deps]
+    if: needs.check_deps.outputs.should_warm == 'true'
+    uses: ./.github/workflows/release.yml
+    with:
+      platforms: ${{ inputs.platforms || 'all' }}
+      android_variant: release
+      publish_release: false
+      skip_pack: true
