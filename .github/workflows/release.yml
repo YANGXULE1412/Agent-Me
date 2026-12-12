@@ -22,24 +22,6 @@ on:
         type: boolean
         default: false
         required: false
-  workflow_call:
-    inputs:
-      platforms:
-        type: string
-        default: all
-        required: false
-      android_variant:
-        type: string
-        default: release
-        required: false
-      publish_release:
-        type: boolean
-        default: false
-        required: false
-      skip_pack:
-        type: boolean
-        default: false
-        required: false
 
 permissions:
   contents: read
@@ -87,14 +69,8 @@ jobs:
         run: node scripts/fetch-sing-box.mjs --targets ${{ matrix.target }}
       - name: Fetch Xray-core sidecar binary (for XHTTP nodes)
         run: node scripts/fetch-xray.mjs --targets ${{ matrix.target }}
-      - name: Build macOS binary (cache warm)
-        if: inputs.skip_pack == true
-        run: npm run tauri -- build --target ${{ matrix.target }} --no-bundle --config src-tauri/tauri.desktop.conf.json --ci
-      - name: Build macOS app bundle
-        if: inputs.skip_pack != true
-        run: npm run tauri -- build --target ${{ matrix.target }} --bundles app --config src-tauri/tauri.desktop.conf.json --ci
+      - run: npm run tauri -- build --target ${{ matrix.target }} --bundles app --config src-tauri/tauri.desktop.conf.json --ci
       - name: Tar single-arch macOS app bundle
-        if: inputs.skip_pack != true
         run: |
           macos_dir="src-tauri/target/${{ matrix.target }}/release/bundle/macos"
           app_path=$(find "$macos_dir" -maxdepth 1 -name '*.app' -type d | head -n 1)
@@ -105,7 +81,6 @@ jobs:
           app_name=$(basename "$app_path")
           COPYFILE_DISABLE=1 tar -cf "$RUNNER_TEMP/${{ matrix.artifact }}.tar" -C "$macos_dir" "$app_name"
       - uses: actions/upload-artifact@v7
-        if: inputs.skip_pack != true
         with:
           name: ${{ matrix.artifact }}
           path: ${{ runner.temp }}/${{ matrix.artifact }}.tar
@@ -116,13 +91,10 @@ jobs:
     name: macOS (Universal Pack)
     needs: [macos_arch]
     if: >-
-      (
-        github.ref_type == 'tag' ||
-        inputs.platforms == 'all' ||
-        inputs.platforms == 'desktop' ||
-        inputs.platforms == 'macos'
-      ) &&
-      inputs.skip_pack != true
+      github.ref_type == 'tag' ||
+      inputs.platforms == 'all' ||
+      inputs.platforms == 'desktop' ||
+      inputs.platforms == 'macos'
     runs-on: macos-15
     timeout-minutes: 20
     steps:
@@ -251,14 +223,8 @@ jobs:
         run: node scripts/fetch-sing-box.mjs --targets x86_64-pc-windows-msvc
       - name: Fetch Xray-core sidecar binary (for XHTTP nodes)
         run: node scripts/fetch-xray.mjs --targets x86_64-pc-windows-msvc
-      - name: Build Windows binary (cache warm)
-        if: inputs.skip_pack == true
-        run: npm run tauri -- build --target x86_64-pc-windows-msvc --no-bundle --config src-tauri/tauri.desktop.conf.json --ci
-      - name: Build Windows NSIS installer
-        if: inputs.skip_pack != true
-        run: npm run tauri -- build --target x86_64-pc-windows-msvc --bundles nsis --config src-tauri/tauri.desktop.conf.json --ci
+      - run: npm run tauri -- build --target x86_64-pc-windows-msvc --bundles nsis --config src-tauri/tauri.desktop.conf.json --ci
       - uses: actions/upload-artifact@v7
-        if: inputs.skip_pack != true
         with:
           name: windows-x64-nsis
           path: src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*-setup.exe
@@ -361,7 +327,7 @@ jobs:
             exit 1
           fi
       - name: Sign release APK
-        if: env.APK_VARIANT == 'release' && inputs.skip_pack != true
+        if: env.APK_VARIANT == 'release'
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
@@ -384,10 +350,8 @@ jobs:
             --out "$RUNNER_TEMP/account-manager-release.apk" \
             "$unsigned_apk"
       - name: Verify APK signature
-        if: inputs.skip_pack != true
         run: '"$ANDROID_HOME/build-tools/$BUILD_TOOLS/apksigner" verify "$RUNNER_TEMP"/account-manager-*.apk'
       - uses: actions/upload-artifact@v7
-        if: inputs.skip_pack != true
         with:
           name: android-universal-${{ env.APK_VARIANT }}
           path: ${{ runner.temp }}/account-manager-*.apk
@@ -429,7 +393,6 @@ jobs:
       - name: Build unsigned iOS IPA
         run: bash scripts/build-ios-ipa.sh
       - uses: actions/upload-artifact@v7
-        if: inputs.skip_pack != true
         with:
           name: ios-unsigned-ipa
           path: src-tauri/target/ios/account-manager-ios-unsigned.ipa
@@ -440,10 +403,22 @@ jobs:
     needs: [macos_arch, macos_universal, windows, android, ios]
     if: >-
       always() &&
-      inputs.skip_pack != true &&
-      !contains(needs.*.result, 'failure') &&
-      !contains(needs.*.result, 'cancelled') &&
-      contains(needs.*.result, 'success') &&
+      needs.macos_arch.result != 'failure' &&
+      needs.macos_arch.result != 'cancelled' &&
+      needs.macos_universal.result != 'failure' &&
+      needs.macos_universal.result != 'cancelled' &&
+      needs.windows.result != 'failure' &&
+      needs.windows.result != 'cancelled' &&
+      needs.android.result != 'failure' &&
+      needs.android.result != 'cancelled' &&
+      needs.ios.result != 'failure' &&
+      needs.ios.result != 'cancelled' &&
+      (
+        needs.macos_universal.result == 'success' ||
+        needs.windows.result == 'success' ||
+        needs.android.result == 'success' ||
+        needs.ios.result == 'success'
+      ) &&
       (
         github.ref_type == 'tag' ||
         (

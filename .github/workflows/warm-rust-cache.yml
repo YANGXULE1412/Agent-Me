@@ -96,13 +96,197 @@ jobs:
           fs.appendFileSync(process.env.GITHUB_OUTPUT, `should_warm=${shouldWarm}\n`);
           EOF
 
-  warm:
-    name: Warm caches
+  warm_macos:
+    name: Warm macOS (${{ matrix.arch }})
     needs: [check_deps]
-    if: needs.check_deps.outputs.should_warm == 'true'
-    uses: ./.github/workflows/release.yml
-    with:
-      platforms: ${{ inputs.platforms || 'all' }}
-      android_variant: release
-      publish_release: false
-      skip_pack: true
+    if: >-
+      needs.check_deps.outputs.should_warm == 'true' &&
+      (
+        github.event_name != 'workflow_dispatch' ||
+        inputs.platforms == 'all' ||
+        inputs.platforms == 'desktop' ||
+        inputs.platforms == 'macos'
+      )
+    runs-on: macos-15
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            target: aarch64-apple-darwin
+            cache_key: macos-arm64
+          - arch: x86_64
+            target: x86_64-apple-darwin
+            cache_key: macos-x86_64
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ./src-tauri -> target
+          shared-key: ${{ matrix.cache_key }}
+      - run: npm ci
+      - name: Fetch sing-box sidecar binary
+        run: node scripts/fetch-sing-box.mjs --targets ${{ matrix.target }}
+      - name: Fetch Xray-core sidecar binary (for XHTTP nodes)
+        run: node scripts/fetch-xray.mjs --targets ${{ matrix.target }}
+      - run: npm run tauri -- build --target ${{ matrix.target }} --no-bundle --config src-tauri/tauri.desktop.conf.json --ci
+
+  warm_windows:
+    name: Warm Windows
+    needs: [check_deps]
+    if: >-
+      needs.check_deps.outputs.should_warm == 'true' &&
+      (
+        github.event_name != 'workflow_dispatch' ||
+        inputs.platforms == 'all' ||
+        inputs.platforms == 'desktop' ||
+        inputs.platforms == 'windows'
+      )
+    runs-on: windows-2025
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ./src-tauri -> target
+          shared-key: windows-x64
+      - run: npm ci
+      - name: Fetch sing-box sidecar binary
+        run: node scripts/fetch-sing-box.mjs --targets x86_64-pc-windows-msvc
+      - name: Fetch Xray-core sidecar binary (for XHTTP nodes)
+        run: node scripts/fetch-xray.mjs --targets x86_64-pc-windows-msvc
+      - run: npm run tauri -- build --target x86_64-pc-windows-msvc --no-bundle --config src-tauri/tauri.desktop.conf.json --ci
+
+  warm_android:
+    name: Warm Android
+    needs: [check_deps]
+    if: >-
+      needs.check_deps.outputs.should_warm == 'true' &&
+      (
+        github.event_name != 'workflow_dispatch' ||
+        inputs.platforms == 'all' ||
+        inputs.platforms == 'android'
+      )
+    runs-on: ubuntu-24.04
+    timeout-minutes: 70
+    env:
+      NDK_VERSION: 28.2.13676358
+      BUILD_TOOLS: 37.0.0
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: npm
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Resolve Android SDK paths
+        id: android-sdk
+        run: echo "home=${ANDROID_HOME}" >> "$GITHUB_OUTPUT"
+      - name: Cache Android SDK and NDK
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ steps.android-sdk.outputs.home }}/ndk/${{ env.NDK_VERSION }}
+            ${{ steps.android-sdk.outputs.home }}/platforms/android-36
+            ${{ steps.android-sdk.outputs.home }}/platforms/android-37.0
+            ${{ steps.android-sdk.outputs.home }}/build-tools/${{ env.BUILD_TOOLS }}
+          key: android-sdk-${{ runner.os }}-${{ env.NDK_VERSION }}-${{ env.BUILD_TOOLS }}-api37
+      - name: Install Android SDK and NDK
+        run: |
+          if [ ! -d "$ANDROID_HOME/ndk/$NDK_VERSION" ] || [ ! -d "$ANDROID_HOME/platforms/android-36" ] || [ ! -d "$ANDROID_HOME/platforms/android-37.0" ] || [ ! -d "$ANDROID_HOME/build-tools/$BUILD_TOOLS" ]; then
+            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "platforms;android-37.0" "build-tools;$BUILD_TOOLS" "ndk;$NDK_VERSION"
+          fi
+          echo "NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ./src-tauri -> target
+          shared-key: android-arm64
+      - run: npm ci
+      - run: npm run tauri -- android init --ci --skip-targets-install
+      - name: Harden Android Gradle repositories
+        run: |
+          if [ -f src-tauri/gen/android/buildSrc/build.gradle.kts ] && ! grep -q "mavenCentral" src-tauri/gen/android/buildSrc/build.gradle.kts; then
+            printf '\nrepositories {\n  google()\n  mavenCentral()\n  gradlePluginPortal()\n}\n' >> src-tauri/gen/android/buildSrc/build.gradle.kts
+          fi
+      - name: Build release APK (warm cache)
+        run: |
+          ok=0
+          for attempt in 1 2 3; do
+            if npm run tauri -- android build --apk --target aarch64 --ci; then
+              ok=1
+              break
+            fi
+            echo "Android APK build failed on attempt $attempt, retrying..." >&2
+            [ -x src-tauri/gen/android/gradlew ] && (cd src-tauri/gen/android && ./gradlew --stop || true)
+            sleep 20
+          done
+          if [ "$ok" -ne 1 ]; then
+            exit 1
+          fi
+
+  warm_ios:
+    name: Warm iOS
+    needs: [check_deps]
+    if: >-
+      needs.check_deps.outputs.should_warm == 'true' &&
+      (
+        github.event_name != 'workflow_dispatch' ||
+        inputs.platforms == 'all' ||
+        inputs.platforms == 'ios'
+      )
+    runs-on: macos-15
+    timeout-minutes: 60
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: 1
+      IPHONEOS_DEPLOYMENT_TARGET: "16.0"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ./src-tauri -> target
+          shared-key: ios-arm64
+      - name: Ensure iOS CLI dependencies
+        run: |
+          for pkg in xcodegen libimobiledevice cocoapods; do
+            brew list "$pkg" >/dev/null 2>&1 || brew install "$pkg"
+          done
+      - run: npm ci
+      - name: Build unsigned iOS IPA (warm cache)
+        run: bash scripts/build-ios-ipa.sh
