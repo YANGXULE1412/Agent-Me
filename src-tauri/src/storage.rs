@@ -558,6 +558,8 @@ pub struct AccountKey {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct QuotaDetail {
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub observed_at_ms: Option<u64>,
   #[serde(default)]
   pub plan_label: String,
   #[serde(default)]

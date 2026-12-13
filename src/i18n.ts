@@ -396,6 +396,7 @@ const BACKEND_PATTERN_RULES: ReadonlyArray<readonly [RegExp, (...args: string[])
   [/^已注册并登录自建账号\s+(.+)$/, (_, u) => `Registered and signed in as ${u}`],
   [/^已登录自建账号\s+(.+)$/, (_, u) => `Signed in as ${u}`],
   [/^已同步\s*(\d+)\s*条最新消息与变更$/, (_, n) => `Synced ${n} new message(s) and update(s)`],
+  [/^云端快照拉取失败，已同步 (\d+) 条增量变更：(.+)$/, (_, n, reason) => `Cloud snapshot failed. Synced ${n} incremental update(s). ${tBackend(reason)}`],
   [/^自建同步连接成功，云端已有快照（版本\s*#(\d+)）$/, (_, rev) => `Self-hosted sync connected; remote snapshot found (v${rev})`],
   [/^Muse VM 状态异常 \(([^)]+)\)，回退 WebView$/, (_, s) => `Muse VM abnormal state (${s}); fell back to WebView`],
   [/^(启动|恢复)自动拉取跳过：(.*)$/, (_, phase, reason) => `${phase === "启动" ? "Startup" : "Resume"} auto-pull skipped: ${tBackend(reason)}`],

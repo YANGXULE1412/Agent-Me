@@ -7,6 +7,13 @@ pub(super) struct WebviewReadiness {
   pub input_ready: bool,
 }
 
+#[cfg(desktop)]
+impl WebviewReadiness {
+  pub(super) fn ready_before_finish(&self, started_url: &Url, current_url: Option<&Url>) -> bool {
+    self.input_ready && current_url == Some(started_url)
+  }
+}
+
 impl SessionManager {
   pub async fn set_modal_active(
     &self,
@@ -633,9 +640,21 @@ impl SessionManager {
     is_cold_start: bool,
   ) -> Result<ManagerSnapshot, String> {
     let next_seq = self.current_seq.fetch_add(1, Ordering::SeqCst) + 1;
+    self.switch_account_at_seq(app, key, is_cold_start, next_seq).await
+  }
 
+  pub(super) async fn switch_account_at_seq(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    key: AccountKey,
+    is_cold_start: bool,
+    next_seq: u64,
+  ) -> Result<ManagerSnapshot, String> {
     {
       let mut locked = self.inner.lock().await;
+      if self.current_seq.load(Ordering::SeqCst) != next_seq {
+        return Ok(Self::snapshot_from_locked(&locked));
+      }
       if locked.active_group_id.is_none() && !is_cold_start && !locked.store.profile_cleanup_pending(&key) {
         let is_native_stage = locked
           .store
@@ -771,6 +790,11 @@ impl SessionManager {
         if self.main_window_focused.load(Ordering::Acquire) {
           Self::consume_outgoing_foreground_reply_locked(app, &locked, &key);
         }
+        if let Some(outgoing) = locked.active_slot.as_ref().filter(|s| s.committed && s.account_key != key) {
+          if let Some(entry) = locked.warm_pool.get(&outgoing.account_key) {
+            entry.probe_notify.notify_one();
+          }
+        }
         if key.provider_id.is_external() {
           let ext = locked
             .store
@@ -870,6 +894,11 @@ impl SessionManager {
           }
 
           let warm_state = locked.warm_pool.get(&key).and_then(|entry| {
+            // A sync can update the account while its cached page is still open.
+            // Recreate the view on selection so its document-start script matches.
+            if entry.timezone_at_load != locked.store.accounts[account_idx].timezone {
+              return None;
+            }
             if app.get_webview(&entry.webview_label).is_some() {
               Some((
                 entry.view_instance_id,
@@ -890,6 +919,7 @@ impl SessionManager {
               if need_save_last_committed {
                 locked.store.last_committed = Some(key.clone());
               }
+              locked.warm_history.record(&key);
               locked
                 .last_active_per_provider
                 .insert(key.provider_id.clone(), key.clone());
@@ -1771,16 +1801,32 @@ impl SessionManager {
           input_ready_flag.store(false, Ordering::SeqCst);
           let mgr_reset = Arc::clone(&mgr_for_load);
           let key_reset = key_for_load.clone();
+          let started_url = payload.url().clone();
+          let app_started = app_for_load.clone();
           tauri::async_runtime::spawn(async move {
             let mut locked = mgr_reset.inner.lock().await;
-            if let Some(entry) = locked.warm_pool.get_mut(&key_reset) {
-              if entry.view_instance_id == view_instance_id
-                && entry.load_gen.load(Ordering::SeqCst) == started_gen
-              {
-                entry.paint_ready = false;
-                entry.input_ready = false;
-              }
+            let Some(entry) = locked.warm_pool.get_mut(&key_reset) else { return };
+            if entry.view_instance_id != view_instance_id
+              || entry.load_gen.load(Ordering::SeqCst) != started_gen
+            {
+              return;
             }
+            entry.paint_ready = false;
+            entry.input_ready = false;
+            // Only a new, verified foreground view can be shown before all subresources
+            // finish. Windows proxy views still require the native navigation result.
+            if !handle_page_load || started_gen != 1 || !entry.profile_verified
+              || entry.navigation_reached || entry.last_url.is_some()
+              || !locked.active_slot.as_ref().is_some_and(|slot| {
+                !slot.committed && slot.view_instance_id == view_instance_id && slot.account_key == key_reset
+              })
+            {
+              return;
+            }
+            drop(locked);
+            mgr_reset.wait_paint_and_finalize_desktop(
+              &app_started, key_reset, view_instance_id, started_url, started_gen, true,
+            ).await;
           });
         }
         tauri::webview::PageLoadEvent::Finished => {
@@ -2350,6 +2396,7 @@ impl SessionManager {
         key.clone(),
         WarmDesktopEntry {
           account_key: key.clone(),
+          timezone_at_load: account.timezone.clone(),
           view_instance_id,
           webview_label: webview_label.clone(),
           popup_label: None,
@@ -2365,6 +2412,8 @@ impl SessionManager {
           watcher_running: false,
           probe_notify: Arc::new(tokio::sync::Notify::new()),
           last_used_ms: now_ms(),
+          warmed_at_ms: now_ms(),
+          reply_pending_until_ms: 0,
           alive_flag: Arc::clone(&alive_flag),
           suspended: AtomicBool::new(false),
           last_bounds: std::sync::Mutex::new(None),
@@ -2381,8 +2430,6 @@ impl SessionManager {
       Self::apply_desktop_layout_locked(app, &locked);
       Self::snapshot_from_locked(&locked)
     };
-    self.emit_snapshot(app, &loading_snap);
-
     let mgr_open = Arc::clone(self);
     let app_open = app.clone();
     let key_open = key.clone();
@@ -2438,6 +2485,8 @@ impl SessionManager {
       }
     });
 
+    // Creating the actual page must not wait for a large first state event to serialize.
+    self.emit_snapshot(app, &loading_snap);
     Ok(loading_snap)
   }
 
@@ -2576,7 +2625,7 @@ impl SessionManager {
     view_instance_id: u64,
     loaded_url: Url,
     expected_load_gen: u64,
-    reset_paint_state: bool,
+    before_load_finished: bool,
   ) {
     let wait_params = {
       let mut locked = self.inner.lock().await;
@@ -2590,7 +2639,9 @@ impl SessionManager {
         if e.view_instance_id == view_instance_id
           && e.load_gen.load(Ordering::SeqCst) == expected_load_gen
         {
-          e.navigation_reached = true;
+          if !before_load_finished {
+            e.navigation_reached = true;
+          }
           Some((
             e.webview_label.clone(),
             e.paint_ready && e.input_ready,
@@ -2611,7 +2662,7 @@ impl SessionManager {
       let _ = wv.set_zoom(self.ui_zoom_factor());
     }
 
-    let mut readiness = if already_ready && !reset_paint_state {
+    let mut readiness = if already_ready && !before_load_finished {
       WebviewReadiness {
         paint_ready: true,
         input_ready: true,
@@ -2621,12 +2672,7 @@ impl SessionManager {
     };
     let mut fg_timed_out = false;
 
-    if !already_ready || reset_paint_state {
-      if reset_paint_state {
-        if let Some(wv) = app.get_webview(&wv_label) {
-          let _ = wv.eval("window.__maamReadySince = 0; window.__maamReadyFrames = 0;");
-        }
-      }
+    if !already_ready || before_load_finished {
       let mut fg_wait_started: Option<std::time::Instant> = None;
       let mut bg_paint_ready_since: Option<std::time::Instant> = None;
       for tick in 0..100 {
@@ -2645,10 +2691,16 @@ impl SessionManager {
               && !s.committed
           })
         };
+        if before_load_finished && !is_fg_now {
+          return;
+        }
         if is_fg_now {
           let started = fg_wait_started.get_or_insert_with(std::time::Instant::now);
           let fg_cap_ms: u64 = 2200;
           if started.elapsed() >= std::time::Duration::from_millis(fg_cap_ms) {
+            if before_load_finished {
+              return;
+            }
             fg_timed_out = true;
             break;
           }
@@ -2658,7 +2710,9 @@ impl SessionManager {
         let Some(wv) = app.get_webview(&wv_label) else {
           return;
         };
-        let sleep_ms = if is_fg_now {
+        let sleep_ms = if before_load_finished {
+          60
+        } else if is_fg_now {
           if tick < 20 { 30 } else { 60 }
         } else if tick < 20 {
           80
@@ -2666,11 +2720,15 @@ impl SessionManager {
           150
         };
         #[cfg(target_os = "macos")]
-        if platform::is_macos_webview_loading(&wv).await {
+        if !before_load_finished && platform::is_macos_webview_loading(&wv).await {
           tokio::time::sleep(std::time::Duration::from_millis(sleep_ms)).await;
           continue;
         }
         let probed = Self::eval_readiness_state(&wv).await;
+        if before_load_finished && !probed.input_ready {
+          tokio::time::sleep(std::time::Duration::from_millis(sleep_ms)).await;
+          continue;
+        }
         if probed.paint_ready {
           readiness.paint_ready = true;
           if bg_paint_ready_since.is_none() {
@@ -2715,6 +2773,12 @@ impl SessionManager {
       }
     }
 
+    if before_load_finished {
+      let Some(wv) = app.get_webview(&wv_label) else { return };
+      if !readiness.ready_before_finish(&loaded_url, wv.url().ok().as_ref()) {
+        return;
+      }
+    }
     let check_params = {
       let locked = self.inner.lock().await;
       locked.warm_pool.get(&key).and_then(|e| {
@@ -2795,6 +2859,9 @@ impl SessionManager {
         })
         .unwrap_or(false);
 
+      if before_load_finished && !is_foreground_waiting {
+        return;
+      }
       let mut need_watcher = false;
       let wv_label;
       let probe_notify;
@@ -2830,6 +2897,7 @@ impl SessionManager {
 
       if is_foreground_waiting {
         locked.store.last_committed = Some(key.clone());
+        locked.warm_history.record(&key);
         self.schedule_debounced_store_save();
         if let Some(slot) = &mut locked.active_slot {
           slot.committed = true;
@@ -3135,6 +3203,8 @@ impl SessionManager {
       });
       if !still_same_gen
         || !acc_ok
+        || (!allow_evict_for_group && (locked.active_slot.as_ref().is_some_and(|s| !s.committed)
+          || locked.warm_pool.values().filter(|entry| !entry.paint_ready).count() >= MAX_CONCURRENT_PREWARMS))
         || locked.warm_pool.contains_key(&key)
         || locked.store.profile_cleanup_pending(&key)
         || locked.warm_pool.len() >= max_warm
@@ -3149,6 +3219,7 @@ impl SessionManager {
         key.clone(),
         WarmDesktopEntry {
           account_key: key.clone(),
+          timezone_at_load: account.timezone.clone(),
           view_instance_id,
           webview_label: webview_label.clone(),
           popup_label: None,
@@ -3164,6 +3235,8 @@ impl SessionManager {
           watcher_running: false,
           probe_notify: Arc::new(tokio::sync::Notify::new()),
           last_used_ms: 0,
+          warmed_at_ms: now_ms(),
+          reply_pending_until_ms: 0,
           alive_flag: Arc::clone(&alive_flag),
           suspended: AtomicBool::new(false),
           last_bounds: std::sync::Mutex::new(None),
@@ -3451,7 +3524,12 @@ impl SessionManager {
           } else {
             HashSet::new()
           };
+          let allow_prediction = locked.warm_pool.len() < locked.warm_history.target(max_warm)
+            && crate::memory_pressure::current() == crate::memory_pressure::MemoryPressure::Normal;
           let is_eligible_cold = |a: &&AccountRecord| {
+            if !a.keep_ready && (!allow_prediction || a.auth_state == AuthState::LoggedOut) {
+              return false;
+            }
             if a.provider_id.is_cue() || a.provider_id.is_xiaodou() || a.provider_id.is_dot() || a.lightweight_chat {
               return false;
             }
@@ -3473,32 +3551,10 @@ impl SessionManager {
             .accounts
             .iter()
             .filter(is_eligible_cold)
-            .find(|a| a.keep_ready)
-            .or_else(|| {
-              locked
-                .store
-                .accounts
-                .iter()
-                .filter(is_eligible_cold)
-                .find(|a| a.auth_state == AuthState::Authenticated && a.provider_id == locked.selected_provider_id)
-            })
-            .or_else(|| {
-              locked
-                .store
-                .accounts
-                .iter()
-                .filter(is_eligible_cold)
-                .find(|a| a.auth_state == AuthState::Authenticated)
-            })
-            .or_else(|| {
-              locked
-                .store
-                .accounts
-                .iter()
-                .filter(is_eligible_cold)
-                .find(|a| a.provider_id == locked.selected_provider_id)
-            })
-            .or_else(|| locked.store.accounts.iter().find(is_eligible_cold))
+            .min_by_key(|a| std::cmp::Reverse((
+              a.keep_ready, a.auth_state == AuthState::Authenticated,
+              locked.warm_history.score(a), a.provider_id == locked.selected_provider_id,
+            )))
             .cloned()
         }
       };
@@ -3583,7 +3639,7 @@ impl SessionManager {
     view_instance_id: u64,
     is_cold_start: bool,
   ) -> Result<ManagerSnapshot, String> {
-    let caps = match crate::platform::mobile::check_capabilities(app).await {
+    let caps = match crate::platform::mobile::check_capabilities(app, is_cold_start).await {
       Ok(c) => c,
       Err(err) => {
         let mut locked = self.inner.lock().await;
@@ -4656,8 +4712,12 @@ impl SessionManager {
         let (resolved_identity, soft_identity) = {
           let mut locked = mgr.inner.lock().await;
           let cookie_hint = locked.cookie_identity_hints.get(&key).cloned();
-          if let Some(entry) = locked.warm_pool.get_mut(&key) {
+          let mut relayout = false;
+          let identity = if let Some(entry) = locked.warm_pool.get_mut(&key) {
             if entry.view_instance_id == view_instance_id {
+              let now = now_ms();
+              relayout = (entry.reply_pending_until_ms > now) != probe.reply_pending;
+              entry.reply_pending_until_ms = if probe.reply_pending { now + 45_000 } else { 0 };
               if !probe.typed.is_empty() {
                 entry.captured_identity_hint = Some(probe.typed.clone());
               }
@@ -4692,7 +4752,11 @@ impl SessionManager {
             }
           } else {
             (None, None)
+          };
+          if relayout {
+            Self::apply_desktop_layout_locked(&app, &locked);
           }
+          identity
         };
 
         if probe.is_auth {
@@ -4762,7 +4826,7 @@ impl SessionManager {
             consecutive_auth_ticks,
             is_active_slot,
             has_confirmed_auth,
-          ));
+          ).min(if probe.reply_pending { 12_000 } else { u64::MAX }));
         } else if probe.logged_out {
           consecutive_auth_ticks = 0;
           meta_center_probed = false;
@@ -4953,6 +5017,7 @@ impl SessionManager {
       .map(|n| n as u8);
 
     Some(DesktopProbeResult {
+      reply_pending: val["replyPending"].as_bool().unwrap_or(false),
       is_auth,
       logged_out,
       stale_session,
@@ -5350,14 +5415,31 @@ impl SessionManager {
       }
     }
 
-    if let Some(detail) = quota_detail_opt {
-      if target.quota_detail.as_ref() != Some(&detail) {
+    // A cached document can report again after a newer provider response.
+    // Treat its text, percent and detail as one sample.
+    let now = now_ms();
+    let last_seen = target.quota_detail.as_ref()
+      .and_then(|previous| previous.observed_at_ms)
+      .filter(|&t| t > 0 && t <= now + 5_000);
+    let mut accept_quota = last_seen.is_none();
+    if let Some(mut detail) = quota_detail_opt {
+      detail.observed_at_ms = detail.observed_at_ms.filter(|&t| t > 0 && t <= now + 5_000);
+      if let (Some(previous), Some(last)) = (&target.quota_detail, last_seen) {
+        accept_quota = detail.observed_at_ms.is_some_and(|t| t >= last);
+        if accept_quota && detail.observed_at_ms.is_some_and(|t| t < last + 60_000) {
+          let observed = detail.observed_at_ms.replace(last);
+          if detail != *previous {
+            detail.observed_at_ms = observed;
+          }
+        }
+      }
+      if accept_quota && target.quota_detail.as_ref() != Some(&detail) {
         target.quota_detail = Some(detail);
         changed = true;
       }
     }
 
-    if let Some(qt) = quota_text_opt {
+    if let Some(qt) = quota_text_opt.filter(|_| accept_quota) {
       let cleaned_qt = qt.trim();
       if !cleaned_qt.is_empty() && cleaned_qt.len() <= 60 {
         let is_placeholder = cleaned_qt == "额度充足" || cleaned_qt == "正在同步额度…";
@@ -5914,6 +5996,7 @@ fn is_usable_display_name(raw: &str) -> bool {
 
 #[cfg(desktop)]
 pub(super) struct DesktopProbeResult {
+  pub(super) reply_pending: bool,
   pub(super) is_auth: bool,
   pub(super) logged_out: bool,
   pub(super) stale_session: bool,

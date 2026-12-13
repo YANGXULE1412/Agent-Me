@@ -310,6 +310,28 @@ pub struct BuiltinBrowserChatTurn {
   pub content: String,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum MuseTabPhase {
+  Created,
+  Running,
+  Confirmed,
+  Blank,
+  Unconfirmed,
+  Failed,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MuseTabActivity {
+  pub account_uuid: String,
+  pub tab_id: String,
+  pub action: String,
+  pub phase: MuseTabPhase,
+  pub sequence: u64,
+  pub updated_at_ms: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct MuseBrowserPluginStatus {
@@ -323,7 +345,11 @@ pub struct MuseBrowserPluginStatus {
   #[serde(default)]
   pub active_muse_tabs: usize,
   #[serde(default)]
+  pub tab_activities: Vec<MuseTabActivity>,
+  #[serde(default)]
   pub native_connected_uuids: Vec<String>,
+  #[serde(default)]
+  pub native_errors: std::collections::BTreeMap<String, String>,
   pub last_activity: Option<String>,
   pub last_error: Option<String>,
 }

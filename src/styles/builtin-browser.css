@@ -312,6 +312,44 @@
   flex-shrink: 0;
 }
 
+.bb-task-strip {
+  display: flex;
+  flex: none;
+  container-type: inline-size;
+  gap: 5px;
+  padding: 4px 6px;
+  overflow-x: auto;
+  scrollbar-width: thin;
+  background: var(--wx-card-bg);
+  border-bottom: 1px solid var(--wx-border);
+}
+.bb-task-strip:empty { display: none; }
+.bb-task {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  max-width: 100%;
+  padding: 4px 7px;
+  font-size: 11.5px;
+  color: var(--wx-text-sub);
+  background: var(--wx-stage-bg);
+  border: 1px solid var(--wx-border);
+  border-radius: 6px;
+  cursor: pointer;
+}
+.bb-task span { white-space: nowrap; }
+.bb-task .bb-task-owner { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.bb-task time { font-size: 10px; font-variant-numeric: tabular-nums; }
+@container (max-width: 300px) {
+  .bb-task time { display: none; }
+}
+.bb-task::before { content: ""; flex: none; width: 6px; height: 6px; background: currentColor; border-radius: 50%; }
+.bb-task.running, .bb-task:hover { color: var(--wx-accent, #2563eb); border-color: currentColor; }
+.bb-task.confirmed::before { background: #10b981; }
+.bb-task.blank::before, .bb-task.unconfirmed::before { background: #f59e0b; }
+.bb-task.failed::before { background: #ef4444; }
+
 .bb-page-actions {
   display: flex;
   align-items: center;
@@ -733,6 +771,19 @@
 .bb-plugin-acc-status.connecting {
   background: rgba(245, 158, 11, 0.12);
   color: #b45309;
+}
+
+.bb-plugin-acc-status.failed {
+  max-width: 48%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  background: rgba(239, 68, 68, 0.09);
+  color: #dc2626;
+}
+
+.bb-plugin-account-row .bb-plugin-reconn-btn {
+  flex: none;
+  padding: 3px 6px;
 }
 
 .bb-plugin-accounts-empty {

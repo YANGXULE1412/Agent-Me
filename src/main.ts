@@ -1,6 +1,6 @@
 /// <reference types="vite/client" />
 import { invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
+import { listen, type EventCallback } from "@tauri-apps/api/event";
 import { ensureLanguageLoaded, escapeHtml, getLanguage, setLanguage, t, tBackend, tHtml } from "./i18n";
 
 import "./styles.css";
@@ -44,8 +44,9 @@ import {
 } from "./constants/ui";
 import { renderRailPanel } from "./views/railPanel";
 import { renderGroupsPanel } from "./views/groupsPanel";
-import { renderPoolsPanel } from "./views/poolsPanel";
+import { renderPoolsPanel, routeStatusText } from "./views/poolsPanel";
 import { buildDirectHandoverContext } from "./utils/handover";
+import { AccountRouteChecks, canRestoreRoute, proxyHealthKey, routeChoice, sameAccountRoute, type RouteChoice } from "./utils/routeChecks";
 import {
   applyChatStreamDelta,
   isCurrentStreamDelta,
@@ -58,6 +59,7 @@ import { initMobileTouchGestures } from "./utils/mobileGestures";
 import {
   shouldTriggerBuiltinBrowserControl,
   renderBuiltinBrowserSidePane,
+  renderMuseTabActivities,
   patchBuiltinBrowserStatusDom,
   patchBuiltinBrowserTabsDom,
 } from "./views/builtinBrowserPane";
@@ -148,17 +150,18 @@ import {
   compareAccountAvailability,
   findBestAvailableAccount,
   formatCookieExpiry,
-  formatShortExtraText,
+  quotaDetailDisplay,
   formatShortResetText,
+  renderMobileQuotaCaption,
   renderPresencePip,
   renderQuotaDetailPanel,
   renderQuotaOrb,
-  renderSidebarQuotaStrip,
+  renderQuotaTime,
+  refreshQuotaTimes,
   resolveAccountPresence,
   resolveQuotaState,
-  scoreAccountAvailability,
 } from "./utils/quota";
-import { collectDashboardAlertItems, searchAllMessages } from "./utils/search";
+import { countDashboardAlerts, searchAllMessages } from "./utils/search";
 import {
   ensureNotifyAudioContext,
   invalidateCachedCustomReplySound,
@@ -236,10 +239,99 @@ import type {
 } from "./types";
 
 const proxyHealthMap = new Map<string, AccountProxyHealthResult>();
-let proxyHealthInFlight = false;
+const routeChecks = new AccountRouteChecks();
+const switchedRoutes = new Map<string, { previous: RouteChoice; timer: number; rechecked: boolean }>();
 
-function proxyHealthKey(providerId: ProviderId, uuid: string): string {
-  return `${providerId}:${uuid}`;
+function forgetRouteSwitch(key: string): void {
+  window.clearTimeout(switchedRoutes.get(key)?.timer);
+  switchedRoutes.delete(key);
+}
+
+function syncRouteChecks(state: ManagerSnapshot): void {
+  routeChecks.sync(state, (key, resolved) => {
+    proxyHealthMap.delete(key);
+    poolsAccountIpResultMap.delete(key);
+    const saved = switchedRoutes.get(key);
+    if (resolved && saved && !saved.rechecked) {
+      saved.rechecked = true;
+      queueMicrotask(() => {
+        if (switchedRoutes.get(key) !== saved || !snapshot) return;
+        const current = findAccountRecord(snapshot, resolved);
+        if (current && sameAccountRoute(current, resolved)) void verifyRouteSwitch(saved.previous, current, true);
+        else forgetRouteSwitch(key);
+      });
+    } else forgetRouteSwitch(key);
+  });
+}
+
+function renderRouteVerification(state: ManagerSnapshot, acc: AccountRecord): string {
+  const key = proxyHealthKey(acc.providerId, acc.uuid);
+  const previous = switchedRoutes.get(key)?.previous;
+  if (!previous) return "";
+  const result = proxyHealthMap.get(key);
+  const text = routeStatusText(state, acc, result, musePluginStatus);
+  const canUndo = canRestoreRoute(state, previous);
+  return `<div class="wx-pools-status wx-route-check ${!result ? "checking" : result.ok ? "ok" : "err"}" role="status">
+    <span data-route-check="${escapeHtml(key)}">${escapeHtml(text)}</span>
+    ${canUndo ? `<button type="button" class="mini-btn" data-restore-route="${escapeHtml(key)}" ${poolsAssigningAccountKey ? "disabled" : ""}>${tHtml("切回原线路")}</button>` : ""}
+  </div>`;
+}
+
+function patchRouteStates(): void {
+  if (!snapshot || !switchedRoutes.size) return;
+  const state = snapshot;
+  document.querySelectorAll<HTMLElement>("[data-route-check]").forEach((el) => {
+    const key = el.dataset.routeCheck!;
+    const acc = state.accounts.find((a) => proxyHealthKey(a.providerId, a.uuid) === key);
+    if (acc && switchedRoutes.has(key)) {
+      const next = routeStatusText(state, acc, proxyHealthMap.get(key), musePluginStatus);
+      if (el.textContent !== next) el.textContent = next;
+    }
+  });
+}
+
+async function verifyRouteSwitch(previous: RouteChoice, acc: AccountRecord, recheck = false): Promise<void> {
+  if (!snapshot) return;
+  syncRouteChecks(snapshot);
+  const { providerId, uuid } = acc;
+  const key = proxyHealthKey(providerId, uuid);
+  const check = routeChecks.beginManual(acc);
+  if (!recheck) {
+    forgetRouteSwitch(key);
+    const timer = window.setTimeout(() => {
+      forgetRouteSwitch(key);
+      if (document.querySelector(`[data-route-check="${CSS.escape(key)}"]`)) rerenderPreservingScroll();
+    }, 3 * 60_000);
+    switchedRoutes.set(key, { previous: routeChoice(previous), timer, rechecked: false });
+  }
+  proxyHealthMap.delete(key);
+  poolsAccountIpResultMap.delete(key);
+  rerenderPreservingScroll();
+  try {
+    const verifyDirect = !acc.proxyPoolId && !acc.proxyUrl && !acc.proxyViaRelay;
+    const rows = await invoke<AccountProxyHealthResult[]>("check_accounts_proxy_health", {
+      providerId, accountUuid: uuid, verifyDirect,
+    });
+    if (!check.isCurrent()) return;
+    const result = rows.find((r) => r.providerId === providerId && r.uuid === uuid);
+    if (!result || (!result.configured && (!verifyDirect || (result.ok && result.latencyMs == null)))) {
+      throw new Error(t("线路未就绪"));
+    }
+    proxyHealthMap.set(key, result);
+  } catch (error) {
+    if (!check.isCurrent()) return;
+    proxyHealthMap.set(key, { providerId, uuid, configured: Boolean(acc.proxyPoolId || acc.proxyUrl),
+      ok: false, latencyMs: null, message: redactProxyCredentialsInText(String(error)) });
+  } finally {
+    check.finish();
+  }
+  if (!snapshot || !check.isCurrent()) return;
+  const current = findAccountRecord(snapshot, acc);
+  if (!current || !sameAccountRoute(current, acc)) return;
+  rerenderPreservingScroll();
+  if (!document.querySelector(`[data-route-check="${CSS.escape(key)}"]`)) {
+    showInlineNotice(`${current.alias} · ${routeStatusText(snapshot, current, proxyHealthMap.get(key), musePluginStatus)}`);
+  }
 }
 
 function resolvePoolNodeDisplayName(pool: ProxyPool, nodeId: string | null | undefined): string | null {
@@ -338,6 +430,15 @@ function resolveProxyPoolTestProviderId(
   return fallback;
 }
 
+function proxyDotDisplay(item: AccountProxyHealthResult): { dotCls: string; dotTitle: string } {
+  if (!item.ok) return { dotCls: "is-err", dotTitle: item.message || t("代理异常") };
+  const latency = typeof item.latencyMs === "number" ? `${t("代理延迟")} ${item.latencyMs}ms` : t("代理正常");
+  return {
+    dotCls: typeof item.latencyMs === "number" && item.latencyMs < 1200 ? "is-fast" : "is-mid",
+    dotTitle: item.routeLabel ? `${item.routeLabel} · ${latency}` : latency,
+  };
+}
+
 function patchProxyHealthDotsInDom(list: AccountProxyHealthResult[]): void {
   if (list.length === 0) return;
   for (const item of list) {
@@ -351,16 +452,7 @@ function patchProxyHealthDotsInDom(list: AccountProxyHealthResult[]): void {
       existing?.remove();
       continue;
     }
-    const dotCls = !item.ok
-      ? "is-err"
-      : typeof item.latencyMs === "number" && item.latencyMs < 1200
-        ? "is-fast"
-        : "is-mid";
-    const dotTitle = item.ok
-      ? typeof item.latencyMs === "number"
-        ? `${t("代理延迟")} ${item.latencyMs}ms`
-        : t("代理正常")
-      : item.message || t("代理异常");
+    const { dotCls, dotTitle } = proxyDotDisplay(item);
     if (existing) {
       existing.className = `wx-proxy-dot ${dotCls}`;
       existing.title = dotTitle;
@@ -378,26 +470,73 @@ function patchProxyHealthDotsInDom(list: AccountProxyHealthResult[]): void {
   }
 }
 
-async function refreshProxyHealth(providerId: ProviderId): Promise<void> {
-  if (proxyHealthInFlight) return;
-  proxyHealthInFlight = true;
+async function refreshProxyHealth(providerId: ProviderId, accountUuid?: string): Promise<void> {
+  if (!snapshot) return;
+  const checks = new Map(snapshot.accounts
+    .filter((a) => a.providerId === providerId && (!accountUuid || a.uuid === accountUuid) && (a.proxyPoolId || a.proxyUrl))
+    .filter((a) => routeChecks.canRefresh(a) && !switchedRoutes.has(proxyHealthKey(a.providerId, a.uuid)))
+    .map((a) => [a.uuid, routeChecks.begin(a)]));
+  if (!checks.size) return;
   try {
-    const list = await invoke<AccountProxyHealthResult[]>("check_accounts_proxy_health", {
-      providerId,
+    const results = await invoke<AccountProxyHealthResult[]>("check_accounts_proxy_health", {
+      providerId, accountUuid: accountUuid ?? null,
     });
+    const list = results.filter((item) => item.providerId === providerId && checks.get(item.uuid)?.());
+    if (!list.length) return;
     for (const item of list) {
       proxyHealthMap.set(proxyHealthKey(item.providerId, item.uuid), item);
     }
-    if (modal.kind === "none") {
+    if (modal.kind === "none" && !isMobilePlatform(snapshot.platform)) {
       if (desktopDrawerOpen) {
         rerenderPreservingScroll();
       } else {
         patchProxyHealthDotsInDom(list);
       }
     }
-  } catch {
+  } catch (err) {
+    if (accountUuid && checks.get(accountUuid)?.()) showInlineNotice(redactProxyCredentialsInText(String(err)));
+  }
+}
+
+async function testSavedAccountRoute(acc: AccountRecord, source: "pools" | "drawer"): Promise<void> {
+  const key = proxyHealthKey(acc.providerId, acc.uuid);
+  const check = routeChecks.beginManual(acc);
+  try {
+    const res = await invoke<ProxyTestResult>("test_account_proxy", {
+      providerId: acc.providerId,
+      proxyUrl: acc.proxyPoolId ? "" : (acc.proxyUrl ?? ""),
+      accountUuid: acc.uuid,
+      proxyPoolId: acc.proxyPoolId ?? null,
+      proxyPoolNodeId: acc.proxyPoolNodeId ?? null,
+      proxyViaRelay: Boolean(acc.proxyViaRelay),
+    }).catch((err): ProxyTestResult => ({
+      ok: false, latencyMs: 0, statusCode: null, targetHost: "", usedProxy: false,
+      message: redactProxyCredentialsInText(String(err)),
+    }));
+    if (!check.isCurrent()) return;
+    proxyHealthMap.set(key, {
+      providerId: acc.providerId,
+      uuid: acc.uuid,
+      configured: Boolean(acc.proxyPoolId || acc.proxyUrl),
+      ok: res.ok,
+      latencyMs: res.ok ? res.latencyMs : null,
+      message: redactProxyCredentialsInText(res.message),
+      routeLabel: res.routeLabel ?? proxyHealthMap.get(key)?.routeLabel,
+    });
+    if (source === "pools") {
+      poolsAccountIpResultMap.set(key, res);
+    } else {
+      poolsAccountIpResultMap.delete(key);
+    }
+    if (acc.proxyPoolId && acc.proxyPoolNodeId) {
+      const node = acc.proxyPoolNodeId.replace(/^manual:/, "");
+      poolsNodeLatencyMap.set(`${acc.proxyPoolId}:${node}`, {
+        ok: res.ok, latencyMs: res.latencyMs, message: res.ok ? t("连通正常") : t("代理异常"),
+      });
+      if (source === "pools") saveNodeLatencyCache(poolsNodeLatencyMap);
+    }
   } finally {
-    proxyHealthInFlight = false;
+    check.finish();
   }
 }
 
@@ -781,6 +920,26 @@ let builtinBrowserActiveTabId = "";
 let builtinBrowserActiveTabReady = false;
 let museBrowserSharing = false;
 let musePluginStatus: MuseBrowserPluginStatus | null = null;
+let museActivityTimeout: number | undefined;
+
+function patchMuseActivities(): void {
+  window.clearTimeout(museActivityTimeout);
+  const strip = document.querySelector<HTMLElement>(".bb-task-strip");
+  if (!strip || !snapshot || !builtinBrowserOpen) return;
+  const height = strip.offsetHeight;
+  strip.innerHTML = renderMuseTabActivities(snapshot, builtinBrowserTabs, musePluginStatus);
+  if (height !== strip.offsetHeight) syncBuiltinBrowserLayoutToBackend(true);
+  scheduleMuseActivityExpiry();
+}
+
+function scheduleMuseActivityExpiry(): void {
+  window.clearTimeout(museActivityTimeout);
+  const now = Date.now();
+  const next = Math.min(...(musePluginStatus?.tabActivities ?? [])
+    .filter((a) => a.phase === "running" && a.updatedAtMs + 30_000 > now)
+    .map((a) => a.updatedAtMs + 30_000 - now));
+  if (Number.isFinite(next)) museActivityTimeout = window.setTimeout(patchMuseActivities, next + 20);
+}
 let musePluginPanelOpen = false;
 let musePluginBusy = false;
 let builtinBrowserRunning = false;
@@ -934,16 +1093,18 @@ function applyBuiltinBrowserState(
   const prevPlugin = musePluginStatus;
   const nextPlugin = st.musePluginStatus ?? null;
   musePluginStatus = nextPlugin;
-  const pluginChanged = musePluginPanelOpen
-    ? JSON.stringify(prevPlugin) !== JSON.stringify(nextPlugin)
-    : prevPlugin?.running !== nextPlugin?.running ||
-      prevPlugin?.connected !== nextPlugin?.connected ||
-      prevPlugin?.nativeConnectedUuids?.length !== nextPlugin?.nativeConnectedUuids?.length ||
-      Boolean(prevPlugin?.lastError) !== Boolean(nextPlugin?.lastError);
-  if (!pluginChanged && (prevPlugin?.lastActivity !== nextPlugin?.lastActivity || prevPlugin?.lastError !== nextPlugin?.lastError)) {
-    const pill = document.getElementById("bb-muse-share");
-    if (pill) pill.title = nextPlugin?.lastError || nextPlugin?.lastActivity || t("Muse 原生浏览器插件（打开即自动连接）");
-  }
+  if (switchedRoutes.size) patchRouteStates();
+  const pluginChanged = prevPlugin?.enabled !== nextPlugin?.enabled ||
+    prevPlugin?.running !== nextPlugin?.running ||
+    prevPlugin?.connected !== nextPlugin?.connected ||
+    JSON.stringify(prevPlugin?.nativeConnectedUuids) !== JSON.stringify(nextPlugin?.nativeConnectedUuids) ||
+    JSON.stringify(prevPlugin?.nativeErrors) !== JSON.stringify(nextPlugin?.nativeErrors) ||
+    prevPlugin?.lastError !== nextPlugin?.lastError ||
+    (musePluginPanelOpen && (
+      prevPlugin?.activeMuseTabs !== nextPlugin?.activeMuseTabs ||
+      (prevPlugin?.tabActivities?.length ? null : prevPlugin?.lastActivity) !==
+        (nextPlugin?.tabActivities?.length ? null : nextPlugin?.lastActivity)
+    ));
   const prevTitle = builtinBrowserTitle;
   const nextTitle = st.title ?? "";
   const prevBlocked = builtinBrowserProxyBlockedError;
@@ -962,6 +1123,10 @@ function applyBuiltinBrowserState(
     render();
     syncBuiltinBrowserLayoutToBackend(true);
     return;
+  }
+  if (allowRerender && builtinBrowserOpen &&
+      (tabsChanged || JSON.stringify(prevPlugin?.tabActivities) !== JSON.stringify(nextPlugin?.tabActivities))) {
+    patchMuseActivities();
   }
   if (
     allowRerender &&
@@ -1879,7 +2044,7 @@ function showQuotaHoverPopover(stripEl: HTMLElement, fromRerender = false): void
           ? t("额度偏低")
           : t("在线可用");
   const detailHtml = acc.quotaDetail
-    ? `${renderQuotaDetailPanel(acc.quotaDetail, quotaState.status, quotaState.extraDepleted)}${
+    ? `${renderQuotaDetailPanel(acc.quotaDetail, quotaState)}${
         acc.quotaDetail.extraSubtext
           ? `<div class="wx-quota-popover-note">${escapeHtml(tBackend(acc.quotaDetail.extraSubtext))}</div>`
           : ""
@@ -1894,7 +2059,7 @@ function showQuotaHoverPopover(stripEl: HTMLElement, fromRerender = false): void
       </div>
       <span class="wx-quota-popover-badge ${badgeTone}"><i></i>${escapeHtml(badgeText)}</span>
     </div>
-    <div class="wx-quota-popover-body">${detailHtml}</div>
+    <div class="wx-quota-popover-body">${detailHtml}${renderQuotaTime(acc)}</div>
   `;
 
   const rowRect = (stripEl.closest<HTMLElement>(".wx-chat-row, .wx-contact-row") || stripEl).getBoundingClientRect();
@@ -2284,16 +2449,7 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
     const hasProxy = Boolean(acc.proxyPoolId || acc.proxyUrl);
     let proxyDotHtml = "";
     if (!isMobilePlatform(state.platform) && hasProxy && accHealth) {
-      const dotCls = !accHealth.ok
-        ? "is-err"
-        : typeof accHealth.latencyMs === "number" && accHealth.latencyMs < 1200
-          ? "is-fast"
-          : "is-mid";
-      const dotTitle = accHealth.ok
-        ? typeof accHealth.latencyMs === "number"
-          ? `${t("代理延迟")} ${accHealth.latencyMs}ms`
-          : t("代理正常")
-        : accHealth.message || t("代理异常");
+      const { dotCls, dotTitle } = proxyDotDisplay(accHealth);
       proxyDotHtml = `<span class="wx-proxy-dot ${dotCls}" title="${escapeHtml(dotTitle)}"></span>`;
     }
     const lightweight = usesNativeDirectStage(acc);
@@ -2491,7 +2647,7 @@ function renderDesktopGroupsTab(state: ManagerSnapshot, query: string): string {
     state,
     query,
     viewMode,
-    alertCount: collectDashboardAlertItems(state).length,
+    alertCount: countDashboardAlerts(state),
     renderGroupAvatarGrid,
   });
 }
@@ -2513,6 +2669,7 @@ function renderDesktopPoolsTab(state: ManagerSnapshot, query: string): string {
     clashSwitchingGroup: poolsClashSwitchingGroup,
     assigningAccountKey: poolsAssigningAccountKey,
     assignFeedback: poolsAssignFeedback,
+    renderVerification: (acc) => renderRouteVerification(state, acc),
     testingAccountKey: poolsTestingAccountKey,
     accountIpResultMap: poolsAccountIpResultMap,
     testingPoolId: poolsTestingPoolId,
@@ -2605,49 +2762,44 @@ function positionRoutePickerPopover(pop: HTMLElement, stateOpen: RoutePickerOpen
 async function applyPoolsAccountRoutePick(
   providerId: string,
   uuid: string,
-  val: string
+  val: string | RouteChoice
 ): Promise<void> {
-  if (val === "custom") return;
+  if (!snapshot || poolsAssigningAccountKey || val === "custom") return;
+  const before = findAccountRecord(snapshot, { providerId, uuid });
+  if (!before) return;
   const keyStr = `${providerId}:${uuid}`;
+  let choice: RouteChoice;
+  if (typeof val !== "string") {
+    if (val !== switchedRoutes.get(keyStr)?.previous || !canRestoreRoute(snapshot, val)) return;
+    choice = val;
+  } else if (val === "direct") {
+    choice = { proxyUrl: null, proxyPoolId: null, proxyPoolNodeId: null };
+  } else if (val.startsWith("pool:")) {
+    const rest = val.slice(5);
+    const sep = rest.indexOf("|");
+    choice = { proxyUrl: null, proxyPoolId: sep < 0 ? rest : rest.slice(0, sep),
+      proxyPoolNodeId: sep < 0 ? null : rest.slice(sep + 1) };
+  } else return;
   poolsAssigningAccountKey = keyStr;
   poolsAssignFeedback = null;
-  poolsAccountIpResultMap.delete(keyStr);
   rerenderPreservingScroll();
+  let saved: AccountRecord | undefined;
   try {
-    if (val === "direct") {
-      snapshot = await invoke<ManagerSnapshot>("rename_account", {
-        providerId,
-        uuid,
-        alias: "",
-        proxyUrl: "",
-        timezone: null,
-        proxyPoolId: "",
-        proxyPoolNodeId: "",
-        proxyViaRelay: null,
-      });
-      poolsAssignFeedback = { key: keyStr, ok: true, text: t("已切换为直连") };
-    } else if (val.startsWith("pool:")) {
-      const rest = val.slice("pool:".length);
-      const sep = rest.indexOf("|");
-      const poolId = sep >= 0 ? rest.slice(0, sep) : rest;
-      const nodeId = sep >= 0 ? rest.slice(sep + 1) : "";
-      snapshot = await invoke<ManagerSnapshot>("rename_account", {
-        providerId,
-        uuid,
-        alias: "",
-        proxyUrl: null,
-        timezone: null,
-        proxyPoolId: poolId,
-        proxyPoolNodeId: nodeId,
-        proxyViaRelay: null,
-      });
-      poolsAssignFeedback = { key: keyStr, ok: true, text: t("已更新账号节点") };
-    }
+    snapshot = await invoke<ManagerSnapshot>("rename_account", {
+      providerId, uuid, alias: "", timezone: null,
+      proxyUrl: choice.proxyPoolId ? null : choice.proxyUrl ?? "",
+      proxyPoolId: choice.proxyPoolId ?? "", proxyPoolNodeId: choice.proxyPoolNodeId ?? "",
+      proxyViaRelay: Boolean(choice.proxyViaRelay),
+    });
+    saved = findAccountRecord(snapshot, before);
   } catch (err) {
-    poolsAssignFeedback = { key: keyStr, ok: false, text: String(err) };
+    const text = redactProxyCredentialsInText(String(err));
+    poolsAssignFeedback = { key: keyStr, ok: false, text };
+    if (desktopTab !== "pools" || isMobilePlatform(snapshot.platform)) showInlineNotice(text);
   } finally {
     poolsAssigningAccountKey = null;
-    rerenderPreservingScroll();
+    if (saved && !sameAccountRoute(before, saved)) void verifyRouteSwitch(before, saved);
+    else rerenderPreservingScroll();
   }
 }
 
@@ -2960,8 +3112,8 @@ function renderDesktopMiddleColumn(state: ManagerSnapshot, _provider: ProviderIn
           ? t("搜索笔记标题、正文或标签...")
           : t("搜索代理池、账号或节点...");
 
-  const alertCount = collectDashboardAlertItems(state).length;
   const hasSubbar = desktopTab === "chats";
+  const alertCount = hasSubbar ? countDashboardAlerts(state) : 0;
   const isMacCmd = navigator.userAgent.includes("Mac");
   return `
     <section class="middle-column wx-middle-col ${desktopSidebarLayout.listVisible ? "" : "is-collapsed"}">
@@ -2979,7 +3131,7 @@ function renderDesktopMiddleColumn(state: ManagerSnapshot, _provider: ProviderIn
           ? `
             <div class="wx-quick-action-bar">
               <button id="sync-all-btn" class="wx-quick-action-btn" title="${tHtml("刷新全平台可用额度")}" type="button">${ICON_REFRESH}<span>${tHtml("刷新")}</span></button>
-              <button id="open-dashboard-btn" class="wx-quick-action-btn ${alertCount > 0 ? "has-alert" : ""}" title="${tHtml("额度与登录态总览看板")}" type="button">${ICON_DASHBOARD}<span>${tHtml("总览")}</span>${alertCount > 0 ? `<span class="wx-icon-alert-dot"></span>` : ""}</button>
+              <button id="open-dashboard-btn" data-alert-count="${alertCount}" class="wx-quick-action-btn ${alertCount > 0 ? "has-alert" : ""}" title="${tHtml("额度与登录态总览看板")}" type="button">${ICON_DASHBOARD}<span>${tHtml("总览")}</span>${alertCount > 0 ? `<span class="wx-icon-alert-dot"></span>` : ""}</button>
             </div>
           `
           : ""
@@ -3155,18 +3307,16 @@ function renderDesktopDetailDrawer(
       : t("网页模式");
   const cookieShortClean = cookieExp ? cookieExp.shortText.replace(/^Cookie\s*/i, "").trim() : "";
 
-  const quotaRemPct =
-    typeof acc.quotaDetail?.planUsedPercent === "number"
-      ? Math.max(0, Math.min(100, Math.round(100 - acc.quotaDetail.planUsedPercent)))
-      : (drawerQuotaSummary?.remainingPct ?? null);
-  const quotaPlanLabel = acc.quotaDetail ? tBackend(acc.quotaDetail.planLabel) : t("可用额度");
+  const detail = acc.quotaDetail ? quotaDetailDisplay(acc.quotaDetail, quotaState) : null;
+  const quotaRemPct = detail?.remainingPct ?? drawerQuotaSummary?.remainingPct ?? null;
+  const quotaPlanLabel = detail?.label ?? t("可用额度");
   const quotaValLabel =
     quotaRemPct !== null
       ? t("余 {0}%", quotaRemPct)
       : (drawerQuotaSummary?.wideText ?? (acc.quotaText ? tBackend(acc.quotaText) : ""));
   const quotaSubLine =
     formatShortResetText(acc.quotaDetail?.planSubtext ?? null) || (drawerQuotaSummary?.resetText ?? "");
-  const quotaExtraLine = acc.quotaDetail ? formatShortExtraText(acc.quotaDetail, quotaState.extraDepleted) : null;
+  const quotaExtraLine = detail?.secondary;
   const canCopyCookie =
     acc.providerId !== "cue" &&
     (supportsAccountProxy(state.platform) || isMobilePlatform(state.platform));
@@ -3209,6 +3359,7 @@ function renderDesktopDetailDrawer(
                    </div>
                    ${quotaSubLine ? `<div class="wx-drawer-quota-sub" title="${escapeHtml(quotaSubLine)}">${escapeHtml(quotaSubLine)}</div>` : ""}
                    ${quotaExtraLine ? `<div class="wx-drawer-extra-badge" title="${escapeHtml(quotaExtraLine)}">${escapeHtml(quotaExtraLine)}</div>` : ""}
+                   ${renderQuotaTime(acc)}
                  </div>
                </div>`
             : acc.quotaText
@@ -3249,6 +3400,7 @@ function renderDesktopDetailDrawer(
               <div class="wx-drawer-kv"><span class="wx-drawer-kv-key">${ICON_PROXY_STATUS}<span>${tHtml("链路状态")}</span></span><strong class="${diagCls}" title="${escapeHtml(diagTitle)}">${escapeHtml(diagText)}</strong></div>
               <div class="wx-drawer-kv"><span class="wx-drawer-kv-key">${ICON_HISTORY}<span>${tHtml("伪装时区")}</span></span><strong title="${escapeHtml(acc.timezone || t("跟随系统"))}">${escapeHtml(acc.timezone || t("跟随系统"))}</strong></div>
             </div>
+            ${renderRouteVerification(state, acc)}
             <div class="wx-drawer-diag-ops">
               ${
                 supportsAccountProxy(state.platform)
@@ -3379,6 +3531,11 @@ function buildBuiltinBrowserPaneHtml(state: ManagerSnapshot): string {
 }
 
 function bindMuseBrowserShare(state: ManagerSnapshot): void {
+  scheduleMuseActivityExpiry();
+  document.querySelector(".bb-task-strip")?.addEventListener("click", (event) => {
+    const tab = (event.target as Element).closest<HTMLElement>("[data-task-tab]")?.dataset.taskTab;
+    if (tab && builtinBrowserTabs.some((item) => item.id === tab)) switchBuiltinBrowserTabAction(tab);
+  });
   const refresh = () => {
     render();
     syncBuiltinBrowserLayoutToBackend(true);
@@ -3452,20 +3609,24 @@ function bindMuseBrowserShare(state: ManagerSnapshot): void {
     void applyPluginConfig();
   });
 
-  panel.querySelector("#bb-plugin-reconnect-all")?.addEventListener("click", async () => {
+  const reconnect = async (accountUuid: string | null) => {
     if (musePluginBusy) return;
     musePluginBusy = true;
     refresh();
     try {
-      musePluginStatus = await invoke<MuseBrowserPluginStatus>("reconnect_muse_browser_plugin");
-      snapshot = await invoke<ManagerSnapshot>("get_manager_state");
-      showInlineNotice(t("已触发全部 Muse 原生浏览器通道重新连接"));
+      musePluginStatus = await invoke<MuseBrowserPluginStatus>("reconnect_muse_browser_plugin", { accountUuid });
+      if (!accountUuid) showInlineNotice(t("已触发全部 Muse 原生浏览器通道重新连接"));
     } catch (err) {
       showInlineNotice(String(err));
     } finally {
       musePluginBusy = false;
       refresh();
     }
+  };
+  panel.querySelector("#bb-plugin-reconnect-all")?.addEventListener("click", () => void reconnect(null));
+  panel.querySelectorAll<HTMLElement>("[data-bb-reconnect-account]").forEach((button) => {
+    const id = button.dataset.bbReconnectAccount;
+    if (id) button.addEventListener("click", () => void reconnect(id));
   });
 }
 
@@ -3764,7 +3925,9 @@ function saveScrollPosition(preserveModalScroll = true): void {
   }
   const mobileScrollEl = document.querySelector<HTMLElement>(".mobile-im-scroll");
   if (mobileScrollEl) {
-    scrollOffsets[`mobile:${mobileTab}`] = mobileScrollEl.scrollTop;
+    // 切换标签时，mobileTab 已更新，屏幕上仍是上一页的列表。
+    const visibleTab = document.querySelector<HTMLElement>(".mobile-nav-item.active")?.dataset.mobileTab;
+    scrollOffsets[`mobile:${visibleTab ?? mobileTab}`] = mobileScrollEl.scrollTop;
   }
   const desktopScrollEl = document.querySelector<HTMLElement>(".wx-list-scroll");
   if (desktopScrollEl) {
@@ -4041,9 +4204,20 @@ async function setModal(
   modal = next;
   if (wasActive !== isActive) {
     try {
-      snapshot = await invoke<ManagerSnapshot>("set_modal_active", {
+      const reply = await invoke<AccountSwitchReply>("set_modal_active", {
         active: isActive,
+        groupChatsVersion: snapshot?.groupChatsVersion,
+        cueDirectChatsVersion: snapshot?.cueDirectChats ? snapshot.cueDirectChatsVersion : undefined,
       });
+      if (modal !== next) return;
+      const restored = restoreSwitchHistory(reply, snapshot);
+      if (restored) {
+        snapshot = restored;
+      } else {
+        const full = await invoke<ManagerSnapshot>("get_manager_state");
+        if (modal !== next) return;
+        snapshot = reconcileHistory(full, snapshot);
+      }
     } catch (err) {
       if (snapshot) {
         snapshot = { ...snapshot, notice: String(err) };
@@ -5195,7 +5369,6 @@ function renderAccountRowHtml(
   const {
     status: alertStatus,
     label: alertLabel,
-    extraDepleted,
   } = quotaState;
 
   const isMac = navigator.userAgent.includes("Mac");
@@ -5354,7 +5527,9 @@ function renderAccountRowHtml(
           <button class="action-icon-btn danger" data-provider-id="${escapeHtml(acc.providerId)}" data-remove-uuid="${escapeHtml(acc.uuid)}" title="${tHtml("从本机移除")}" type="button">${ICON_TRASH}</button>
         </div>
       </div>
-      ${!isLoggedOut && !hasPageError && acc.quotaDetail ? renderQuotaDetailPanel(acc.quotaDetail, alertStatus, extraDepleted) : ""}
+      ${!isLoggedOut && !hasPageError && acc.quotaDetail ? renderQuotaDetailPanel(acc.quotaDetail, quotaState) : ""}
+      ${!isLoggedOut && !hasPageError ? renderQuotaTime(acc) : ""}
+      ${renderRouteVerification(state, acc)}
       ${hasDetail && cookieInfo ? `<div class="cookie-expiry-line ${cookieInfo.tone}" title="${escapeHtml(cookieInfo.tooltip)}"><span class="cookie-expiry-dot"></span><span>${escapeHtml(cookieInfo.shortText)}</span></div>` : ""}
     </div>
   `;
@@ -5395,6 +5570,30 @@ function renderMobileQuickMenu(state: ManagerSnapshot): string {
         .join("")}
       <button class="mobile-quick-item" data-quick-action="external" type="button">${ICON_USER_PLUS}<span>${tHtml("API / CLI 成员")}</span></button>
       <button class="mobile-quick-item" data-quick-action="sync" type="button">${ICON_SYNC}<span>${tHtml("多端加密同步")}</span></button>
+    </div>
+  `;
+}
+
+function renderMobileListHeader(state: ManagerSnapshot, tab: "messages" | "contacts"): string {
+  const messages = tab === "messages";
+  const searchId = messages ? "mobile-messages-search" : "mobile-contact-search";
+  const query = messages ? mobileMessagesQuery : mobileContactQuery;
+  const placeholder = messages ? tHtml("搜索对话、账号或群聊") : tHtml("搜索账号或群聊");
+  return `
+    <div class="mobile-im-header wx-mob-header">
+      <div class="mobile-im-title">
+        ${messages ? `<span aria-hidden="true">${renderAppLogoSvg("wx-mob-logo")}</span>${tHtml("AgentMe")}` : tHtml("联系人")}
+      </div>
+      <div class="mobile-im-header-actions">
+        <button id="open-dashboard-btn" class="ghost-icon-btn" type="button" aria-label="${tHtml("额度与登录态总览看板")}">${ICON_DASHBOARD}</button>
+        <button id="mobile-quick-menu-btn" class="ghost-icon-btn mobile-plus-btn" type="button" aria-label="${tHtml("快捷菜单")}" aria-haspopup="menu" aria-expanded="${mobileQuickMenuOpen}">${ICON_PLUS}</button>
+      </div>
+      ${renderMobileQuickMenu(state)}
+    </div>
+    <div class="mobile-search-bar wx-mob-search-bar">
+      <span class="mobile-search-icon">${ICON_SEARCH}</span>
+      <input id="${searchId}" class="mobile-search-input" type="search" placeholder="${placeholder}" aria-label="${placeholder}" value="${escapeHtml(query)}" />
+      ${query ? `<button id="${searchId}-clear" class="mini-link-btn" type="button">${tHtml("清空")}</button>` : ""}
     </div>
   `;
 }
@@ -5494,11 +5693,10 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
     const pageError = findAccountPageError(state, acc);
     const isAlertSub = presence.state === "offline" || presence.state === "limited";
     const sidebarQuota = buildSidebarQuotaSummary(acc, presence, quotaState);
-    let preview = lightweight ? t("⚡ 轻量原生对话") : t("网页隔离会话");
+    const orbHtml = renderQuotaOrb(acc, sidebarQuota, "row");
+    let preview = "";
     if (presence.state === "offline") {
       preview = pageError ? tBackend(pageError) : t("登录态失效，请重登");
-    } else if (presence.state === "limited" && !lastMsg) {
-      preview = t("已限额{0}", presence.resetText ? ` · ${presence.resetText}` : "");
     } else if (lastMsg) {
       preview =
         lastMsg.role === "user"
@@ -5509,11 +5707,10 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
               : lastMsg.status === "error"
                 ? t("[失败] {0}", lastMsg.error ? tBackend(lastMsg.error) : t("发送失败"))
                 : t("正在回复…"));
-    } else if (!sidebarQuota && acc.quotaText) {
-      preview = tBackend(acc.quotaText);
-    } else if (sidebarQuota) {
-      preview = lightweight ? t("点击开始对话") : t("点击打开会话");
     }
+    const providerLabel = localizeProviderShortName(prov);
+    const displayName = localizeAccountAlias(acc.alias);
+    const modeLabel = `${providerLabel} · ${lightweight ? t("⚡ 协议模式") : t("网页隔离")}`;
 
     const timeText = lastMsg ? formatShortTime(lastMsg.createdAtMs) : "";
     const unread = getUnreadCount(unreadKeyForAccount(acc.providerId, acc.uuid));
@@ -5534,20 +5731,20 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
           </div>
           <div class="wx-chat-body">
             <div class="wx-chat-top">
-              <span class="wx-chat-name">${escapeHtml(localizeAccountAlias(acc.alias))}</span>
-              <span class="wx-brand-tag ${lightweight ? "proto" : "web"}">${escapeHtml(localizeProviderShortName(prov))}${lightweight ? t(" ⚡协议") : t(" · 网页")}</span>
+              <span class="wx-chat-name">${escapeHtml(displayName)}</span>
+              <span class="wx-mode-icon-badge ${lightweight ? "proto" : "web"}" role="img" aria-label="${escapeHtml(modeLabel)}" title="${escapeHtml(modeLabel)}">
+                ${lightweight ? ICON_BOLT : ICON_GLOBE}<span>${escapeHtml(providerLabel)}</span>
+              </span>
               ${timeText ? `<span class="wx-chat-time">${escapeHtml(timeText)}</span>` : ""}
             </div>
-            <div class="wx-chat-sub">
-              <span class="wx-chat-preview ${presence.state === "limited" ? "limited" : isAlertSub ? "warn" : ""}">${escapeHtml(preview)}</span>
-              ${
-                presence.state === "offline"
-                  ? `<button class="wx-mob-del-btn" data-provider-id="${escapeHtml(acc.providerId)}" data-remove-uuid="${escapeHtml(acc.uuid)}" title="${tHtml("移除该账号")}" type="button">${ICON_TRASH}</button>`
-                  : ""
-              }
+            <div class="wx-chat-sub wx-mob-account-sub">
+              ${preview ? `<span class="wx-chat-preview ${presence.state === "offline" ? "warn" : ""}">${escapeHtml(preview)}</span>` : ""}
+              <span class="wx-mob-caption">${renderMobileQuotaCaption(sidebarQuota, Boolean(preview), lightweight)}</span>
             </div>
-            ${renderSidebarQuotaStrip(acc, sidebarQuota)}
+            ${renderRouteVerification(state, acc)}
           </div>
+          ${orbHtml ? `<div class="wx-chat-orb-col">${orbHtml}</div>` : ""}
+          ${presence.state === "offline" ? `<button class="wx-mob-del-btn" data-provider-id="${escapeHtml(acc.providerId)}" data-remove-uuid="${escapeHtml(acc.uuid)}" aria-label="${tHtml("移除该账号")}" type="button">${ICON_TRASH}</button>` : ""}
         </div>
       `,
     });
@@ -5566,6 +5763,7 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
     }
     const directChat = directChatMap.get(`${pid}:${ext.id}`);
     const lastMsg = directChat?.messages[directChat.messages.length - 1];
+    const active = viewMode === "provider" && state.activeAccount?.providerId === pid && state.activeAccount.uuid === ext.id;
     const preview = lastMsg
       ? lastMsg.role === "user"
         ? t("我: {0}", lastMsg.content)
@@ -5580,7 +5778,7 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
       sortMs: lastMsg?.createdAtMs ?? ext.createdAtMs,
       rank: lastMsg ? 0 : 3,
       html: `
-        <div class="wx-chat-row wx-mob-chat-row" data-mobile-ext-chat-id="${escapeHtml(ext.id)}">
+        <div class="wx-chat-row wx-mob-chat-row ${active ? "active" : ""}" data-mobile-ext-chat-id="${escapeHtml(ext.id)}">
           <div class="wx-chat-avatar wx-ext-avatar">
             <span>${escapeHtml(Array.from(ext.name.trim())[0] || "A")}</span>
           </div>
@@ -5668,18 +5866,7 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
       : `<div class="im-chat-list wx-mob-chat-list">${entries.map((e) => e.html).join("")}${mobHitsHtml}</div>`;
 
   return `
-    <div class="mobile-im-header wx-mob-header">
-      <div class="mobile-im-title">${tHtml("AgentMe")}</div>
-      <div class="mobile-im-header-actions">
-        <button id="mobile-quick-menu-btn" class="ghost-icon-btn mobile-plus-btn" type="button" title="${tHtml("快捷菜单")}" aria-label="${tHtml("快捷菜单")}">${ICON_PLUS}</button>
-      </div>
-      ${renderMobileQuickMenu(state)}
-    </div>
-    <div class="mobile-search-bar wx-mob-search-bar">
-      <span class="mobile-search-icon">${ICON_SEARCH}</span>
-      <input id="mobile-messages-search" class="mobile-search-input" type="search" placeholder="${tHtml("搜索对话、账号或群聊")}" value="${escapeHtml(mobileMessagesQuery)}" />
-      ${mobileMessagesQuery ? `<button id="mobile-messages-search-clear" class="mini-link-btn" type="button">${tHtml("清空")}</button>` : ""}
-    </div>
+    ${renderMobileListHeader(state, "messages")}
     ${renderChatPlatformFilterBar(pills, "mobile")}
     ${conflictsHtml}
     <div class="mobile-im-scroll">${bodyHtml}</div>
@@ -5861,18 +6048,7 @@ function renderMobileContactsTab(state: ManagerSnapshot): string {
       `;
 
   return `
-    <div class="mobile-im-header wx-mob-header">
-      <div class="mobile-im-title">${tHtml("联系人")}</div>
-      <div class="mobile-im-header-actions">
-        <button id="mobile-quick-menu-btn" class="ghost-icon-btn mobile-plus-btn" type="button" title="${tHtml("快捷菜单")}" aria-label="${tHtml("快捷菜单")}">${ICON_PLUS}</button>
-      </div>
-      ${renderMobileQuickMenu(state)}
-    </div>
-    <div class="mobile-search-bar wx-mob-search-bar">
-      <span class="mobile-search-icon">${ICON_SEARCH}</span>
-      <input id="mobile-contact-search" class="mobile-search-input" type="search" placeholder="${tHtml("搜索账号或群聊")}" value="${escapeHtml(mobileContactQuery)}" />
-      ${mobileContactQuery ? `<button id="mobile-contact-search-clear" class="mini-link-btn" type="button">${tHtml("清空")}</button>` : ""}
-    </div>
+    ${renderMobileListHeader(state, "contacts")}
     ${conflictsHtml}
     <div class="mobile-im-scroll">
       <div class="qq-group-list">
@@ -5886,6 +6062,7 @@ function renderMobileContactsTab(state: ManagerSnapshot): string {
 
 function renderMobileMeTab(state: ManagerSnapshot): string {
   const hasUpdate = Boolean(updateState.result?.hasUpdate);
+  const alertCount = countDashboardAlerts(state);
   const supportsPool = supportsAccountProxy(state.platform);
   const poolCount = (state.proxyPools ?? []).length;
   const extCount = (state.externalAgents ?? []).length;
@@ -5906,13 +6083,13 @@ function renderMobileMeTab(state: ManagerSnapshot): string {
 
         <div class="me-section-title">${tHtml("账号与协作")}</div>
         <div class="me-section">
-          <button id="open-dashboard-btn" class="me-cell" type="button">
+          <button id="open-dashboard-btn" data-alert-count="${alertCount}" class="me-cell" type="button">
             <span class="me-cell-icon">${ICON_DASHBOARD}</span>
             <span class="me-cell-main">
               <span class="me-cell-label">${tHtml("额度与登录态看板")}</span>
               <span class="me-cell-sub">${tHtml("剩余额度、Cookie 有效期总览与一键切换")}</span>
             </span>
-            ${collectDashboardAlertItems(state).length > 0 ? `<span class="me-update-badge">${tHtml("{0} 提醒", collectDashboardAlertItems(state).length)}</span>` : ""}
+            ${alertCount > 0 ? `<span class="me-update-badge">${tHtml("{0} 提醒", alertCount)}</span>` : ""}
             <span class="me-cell-arrow">›</span>
           </button>
           <button id="open-custom-provider-btn" class="me-cell" type="button">
@@ -8224,6 +8401,7 @@ const PRESERVED_INPUT_IDS = new Set([
 function render(): void {
   const root = document.querySelector<HTMLElement>("#app");
   if (!root || !snapshot) return;
+  syncRouteChecks(snapshot);
   const sameModal = modal.kind !== "none" && modal.kind === lastRenderedModalKind;
   saveScrollPosition(sameModal);
 
@@ -8274,15 +8452,15 @@ function render(): void {
         <div class="mobile-shell mobile-im-shell wx-mobile">
           <div class="mobile-im-body">${mobileBodyHtml}</div>
           <nav class="mobile-bottom-nav" aria-label="${tHtml("主导航")}">
-            <button class="mobile-nav-item ${mobileTab === "messages" ? "active" : ""}" data-mobile-tab="messages" type="button">
+            <button class="mobile-nav-item ${mobileTab === "messages" ? "active" : ""}" data-mobile-tab="messages" aria-current="${mobileTab === "messages" ? "page" : "false"}" type="button">
               <span class="mobile-nav-icon">${ICON_CHAT_BUBBLE}${unreadTotal > 0 ? renderUnreadBadgeHtml(unreadTotal, "wx-unread-badge mobile-nav-badge") : anyGroupNeedsAuth ? `<span class="warn-dot" aria-hidden="true"></span>` : ""}</span>
               <span class="mobile-nav-label">${tHtml("消息")}</span>
             </button>
-            <button class="mobile-nav-item ${mobileTab === "contacts" ? "active" : ""}" data-mobile-tab="contacts" type="button">
+            <button class="mobile-nav-item ${mobileTab === "contacts" ? "active" : ""}" data-mobile-tab="contacts" aria-current="${mobileTab === "contacts" ? "page" : "false"}" type="button">
               <span class="mobile-nav-icon">${ICON_CONTACTS}</span>
               <span class="mobile-nav-label">${tHtml("联系人")}</span>
             </button>
-            <button class="mobile-nav-item ${mobileTab === "me" ? "active" : ""}" data-mobile-tab="me" type="button">
+            <button class="mobile-nav-item ${mobileTab === "me" ? "active" : ""}" data-mobile-tab="me" aria-current="${mobileTab === "me" ? "page" : "false"}" type="button">
               <span class="mobile-nav-icon">${ICON_ME}${hasAppUpdate ? `<span class="update-dot" aria-hidden="true"></span>` : ""}</span>
               <span class="mobile-nav-label">${tHtml("我")}</span>
             </button>
@@ -8443,6 +8621,10 @@ function render(): void {
   syncRoutePickerPopoverAfterRender();
   lastRenderedModalKind = modal.kind;
   shouldAnimateModal = false;
+  refreshActiveQuotaHover();
+}
+
+function refreshActiveQuotaHover(): void {
   if (
     activeQuotaHoverKey &&
     snapshot &&
@@ -9042,6 +9224,16 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     });
   });
 
+  document.querySelectorAll<HTMLButtonElement>("[data-restore-route]").forEach((btn) => {
+    const key = btn.dataset.restoreRoute!;
+    const account = state.accounts.find((a) => proxyHealthKey(a.providerId, a.uuid) === key);
+    btn.addEventListener("click", (event) => {
+      event.stopPropagation();
+      const previous = switchedRoutes.get(key)?.previous;
+      if (account && previous) void applyPoolsAccountRoutePick(account.providerId, account.uuid, previous);
+    });
+  });
+
   document.querySelectorAll<HTMLButtonElement>("[data-test-account-route]").forEach((btn) => {
     btn.addEventListener("click", async () => {
       const keyStr = btn.dataset.testAccountRoute;
@@ -9055,35 +9247,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       poolsTestingAccountKey = keyStr;
       rerenderPreservingScroll();
       try {
-        const res = await invoke<ProxyTestResult>("test_account_proxy", {
-          providerId: acc.providerId,
-          proxyUrl: acc.proxyPoolId ? "" : (acc.proxyUrl ?? ""),
-          accountUuid: acc.uuid,
-          proxyPoolId: acc.proxyPoolId ?? null,
-          proxyPoolNodeId: acc.proxyPoolNodeId ?? null,
-          proxyViaRelay: Boolean(acc.proxyViaRelay),
-        });
-        poolsAccountIpResultMap.set(keyStr, res);
-        if (acc.proxyPoolId && acc.proxyPoolNodeId) {
-          const rawNodeKey = acc.proxyPoolNodeId.startsWith("manual:")
-            ? acc.proxyPoolNodeId.slice("manual:".length)
-            : acc.proxyPoolNodeId;
-          poolsNodeLatencyMap.set(`${acc.proxyPoolId}:${rawNodeKey}`, {
-            ok: res.ok,
-            latencyMs: res.latencyMs,
-            message: res.message,
-          });
-          saveNodeLatencyCache(poolsNodeLatencyMap);
-        }
-      } catch (err) {
-        poolsAccountIpResultMap.set(keyStr, {
-          ok: false,
-          latencyMs: 0,
-          statusCode: null,
-          targetHost: "",
-          usedProxy: false,
-          message: String(err),
-        });
+        await testSavedAccountRoute(acc, "pools");
       } finally {
         poolsTestingAccountKey = null;
         rerenderPreservingScroll();
@@ -11877,6 +12041,13 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     const inputEl = ev.currentTarget as HTMLInputElement;
     const file = inputEl.files?.[0];
     if (!file) return;
+    if (file.size > 16 * 1024 * 1024) {
+      cur.fileImportFileName = undefined;
+      cur.fileImportJsonDraft = "";
+      cur.error = t("加密备份超过 16 MiB，请减少导出内容后重试");
+      render();
+      return;
+    }
     try {
       const text = await file.text();
       if (modal !== cur) return;
@@ -12643,12 +12814,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
 
   const handleSmartSwitchProvider = async (targetPid: ProviderId) => {
     if (modal.kind !== "none" || state.conflicts.length > 0) return;
-    const candidates = state.accounts.filter((a) => a.providerId === targetPid);
-    if (candidates.length === 0) return;
-    const ranked = [...candidates]
-      .filter((a) => scoreAccountAvailability(a, findAccountPageError(state, a)).available)
-      .sort((a, b) => compareAccountAvailability(a, b, state));
-    const best = ranked[0];
+    const best = findBestAvailableAccount(state, targetPid);
     if (!best) {
       if (snapshot) {
         snapshot = { ...snapshot, notice: t("暂无可用在线账号，请先登录或等待同步") };
@@ -13765,35 +13931,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     drawerDiagTestingKey = key;
     rerenderPreservingScroll();
     try {
-      const res = await invoke<ProxyTestResult>("test_account_proxy", {
-        providerId: acc.providerId,
-        proxyUrl: acc.proxyPoolId ? "" : (acc.proxyUrl ?? ""),
-        accountUuid: acc.uuid,
-        proxyPoolId: acc.proxyPoolId ?? null,
-        proxyPoolNodeId: acc.proxyPoolNodeId ?? null,
-        proxyViaRelay: Boolean(acc.proxyViaRelay),
-      });
-      const existing = proxyHealthMap.get(key);
-      proxyHealthMap.set(key, {
-        providerId: acc.providerId,
-        uuid: acc.uuid,
-        configured: Boolean(acc.proxyPoolId || acc.proxyUrl),
-        ok: res.ok,
-        latencyMs: res.ok ? res.latencyMs : null,
-        message: redactProxyCredentialsInText(res.message),
-        routeLabel: res.routeLabel ?? existing?.routeLabel,
-      });
-    } catch (err) {
-      const existing = proxyHealthMap.get(key);
-      proxyHealthMap.set(key, {
-        providerId: acc.providerId,
-        uuid: acc.uuid,
-        configured: Boolean(acc.proxyPoolId || acc.proxyUrl),
-        ok: false,
-        latencyMs: null,
-        message: redactProxyCredentialsInText(String(err)),
-        routeLabel: existing?.routeLabel,
-      });
+      await testSavedAccountRoute(acc, "drawer");
     } finally {
       if (drawerDiagTestingKey === key) drawerDiagTestingKey = null;
       rerenderPreservingScroll();
@@ -15574,6 +15712,10 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       }
       if (saved && modal === currentModal) {
         await setModal({ kind: "none" });
+        if (currentModal.kind === "rename" && snapshot) {
+          const acc = findAccountRecord(snapshot, currentModal.account);
+          if (acc && !sameAccountRoute(acc, currentModal.account)) void verifyRouteSwitch(currentModal.account, acc);
+        }
       }
     } else if (currentModal.kind === "settings") {
       if (currentModal.saving) return;
@@ -16974,12 +17116,23 @@ function flushPendingMetaPatches(): void {
   const patches = Array.from(pendingMetaPatches.values());
   pendingMetaPatches.clear();
 
-  if (modal.kind === "dashboard" || modal.kind === "rename") {
+  if (modal.kind === "dashboard" || modal.kind === "rename" ||
+      (modal.kind === "none" && isMobilePlatform(snapshot.platform) &&
+        (mobileTab === "contacts" || mobileMessagesQuery.trim()))) {
     scheduleCoalescedRender();
     return;
   }
 
+  const dashboard = document.querySelector<HTMLElement>("#open-dashboard-btn[data-alert-count]");
   let needsFullRender = false;
+  if (dashboard && modal.kind === "none") {
+    const count = countDashboardAlerts(snapshot);
+    const previous = Number(dashboard.dataset.alertCount);
+    // The quick action uses a dot. The other dashboard buttons show the number.
+    needsFullRender = dashboard.classList.contains("wx-quick-action-btn")
+      ? (count > 0) !== (previous > 0)
+      : count !== previous;
+  }
   for (const patch of patches) {
     const acc = snapshot.accounts.find(
       (a) => a.providerId === patch.providerId && a.uuid === patch.accountUuid
@@ -17044,6 +17197,24 @@ function flushPendingMetaPatches(): void {
         delBtn.classList.toggle("always-show", presence.state === "offline");
       }
 
+      const caption = row.classList.contains("wx-mob-chat-row") ? row.querySelector<HTMLElement>(".wx-mob-caption") : null;
+      if (caption) {
+        const lightweight = usesNativeDirectStage(acc);
+        const preview = row.querySelector<HTMLElement>(".wx-chat-preview");
+        // 登录态变化会增减操作按钮，需重新绑定事件。常规用量更新只替换行内信息。
+        const wasOffline = Boolean(row.querySelector(".wx-mob-del-btn"));
+        const wasLightweight = Boolean(row.querySelector(".wx-mode-icon-badge.proto"));
+        if (wasOffline !== (presence.state === "offline") || wasLightweight !== lightweight) {
+          needsFullRender = true;
+        } else {
+          caption.innerHTML = renderMobileQuotaCaption(sidebarQuota, Boolean(preview), lightweight);
+          if (preview && presence.state === "offline") {
+            const error = patch.pageError;
+            preview.textContent = error ? tBackend(error) : t("登录态失效，请重登");
+          }
+        }
+      }
+
       const orbHtml = renderQuotaOrb(acc, sidebarQuota, "row");
       const orbCol = row.querySelector<HTMLElement>(".wx-chat-orb-col");
       if (orbHtml) {
@@ -17069,9 +17240,9 @@ function flushPendingMetaPatches(): void {
       if (canShowDesktopDrawer()) {
         needsFullRender = true;
       } else {
-        const hdr = document.querySelector<HTMLElement>(".wx-stage-header");
+        const hdr = document.querySelector<HTMLElement>(".wx-stage-header, .wx-direct-header");
         if (hdr) {
-          const titleEl = hdr.querySelector<HTMLElement>(".wx-stage-title");
+          const titleEl = hdr.querySelector<HTMLElement>(".wx-stage-title, .cue-direct-name");
           if (titleEl && titleEl.textContent !== displayName) {
             titleEl.textContent = displayName;
           }
@@ -17081,12 +17252,13 @@ function flushPendingMetaPatches(): void {
             hdrPip.title = presence.label;
           }
           const orbWrap = hdr.querySelector<HTMLElement>(".wx-stage-quota-orb-wrap");
-          const limitBtn = hdr.querySelector<HTMLElement>(".wx-limit-switch-btn");
-          if (presence.state === "limited" && !limitBtn) {
+          const limited = hdr.querySelector(".wx-limit-switch-btn, .wx-stage-quota-pill.critical");
+          if ((presence.state === "limited") !== Boolean(limited)) {
             needsFullRender = true;
           } else if (presence.state !== "limited" && orbWrap && sidebarQuota) {
+            if (orbWrap.hasAttribute("title")) orbWrap.title = sidebarQuota.title;
             orbWrap.innerHTML = `${renderQuotaOrb(acc, sidebarQuota, "mini")}<span class="wx-stage-quota-label">${escapeHtml(sidebarQuota.wideText)}</span>`;
-          } else if (presence.state !== "limited" && !orbWrap && sidebarQuota) {
+          } else if (presence.state !== "limited" && Boolean(orbWrap) !== Boolean(sidebarQuota)) {
             needsFullRender = true;
           }
         }
@@ -17096,6 +17268,8 @@ function flushPendingMetaPatches(): void {
 
   if (needsFullRender) {
     scheduleCoalescedRender();
+  } else if (activeQuotaHoverKey && patches.some((p) => activeQuotaHoverKey === `${p.providerId}:${p.accountUuid}`)) {
+    refreshActiveQuotaHover();
   }
 }
 
@@ -17431,7 +17605,12 @@ async function bootstrap(): Promise<void> {
     }
   });
 
-  await listen<ChatStreamDeltaEvent>("chat-stream-delta", (event) => {
+  // Register independently; all listeners must be ready before fetching the initial state.
+  const subscriptions: Promise<unknown>[] = [ensureLanguageLoaded(getLanguage())];
+  function subscribe<T>(name: string, handler: EventCallback<T>): void {
+    subscriptions.push(listen<T>(name, handler));
+  }
+  subscribe<ChatStreamDeltaEvent>("chat-stream-delta", (event) => {
     const evt = event.payload;
     if (!snapshot || !applyChatStreamDelta(snapshot, evt)) return;
     if (evt.kind === "direct" && evt.providerId && evt.accountUuid) {
@@ -17440,7 +17619,7 @@ async function bootstrap(): Promise<void> {
     scheduleStreamDeltaPatch(evt);
   });
 
-  await listen<AccountMetaPatchEvent>("account-meta-patch", (event) => {
+  subscribe<AccountMetaPatchEvent>("account-meta-patch", (event) => {
     const patch = event.payload;
     if (!snapshot) return;
     const acc = snapshot.accounts.find(
@@ -17468,12 +17647,30 @@ async function bootstrap(): Promise<void> {
       });
     }
     snapshot.accountErrors = restErrors;
+    patchRouteStates();
     scheduleMetaPatch(patch);
   });
 
-  await listen<ManagerSnapshot>("manager-state-changed", (event) => {
+  let stateEventSeq = 0;
+  subscribe<AccountSwitchReply>("manager-state-changed", async (event) => {
+    const seq = ++stateEventSeq;
+    let restored = restoreSwitchHistory(event.payload, snapshot);
+    if (!restored) {
+      // The shell may have reloaded or missed a previous event. Never render an
+      // omitted history as an empty conversation, nor apply a late fallback.
+      const nav = navSwitchGen;
+      try {
+        const full = await invoke<ManagerSnapshot>("get_manager_state");
+        if (seq !== stateEventSeq || nav !== navSwitchGen) return;
+        restored = reconcileHistory(full, snapshot);
+      } catch (err) {
+        if (seq === stateEventSeq && nav === navSwitchGen) showInlineNotice(tBackend(String(err)));
+        return;
+      }
+    }
+    const nextSnapshot = restored;
     const prevSnapshot = snapshot;
-    const nextSnapshot = reconcileHistory(event.payload, prevSnapshot);
+    syncRouteChecks(nextSnapshot);
     if (
       modal.kind === "group" &&
       !modal.saving &&
@@ -17566,7 +17763,7 @@ async function bootstrap(): Promise<void> {
     scheduleCoalescedRender();
   });
 
-  await listen<DownloadNoticeEvent>("download-event", (event) => {
+  subscribe<DownloadNoticeEvent>("download-event", (event) => {
     downloadToast = event.payload;
     clearDownloadToastTimer();
     if (!patchDownloadToastDom()) {
@@ -17621,11 +17818,11 @@ async function bootstrap(): Promise<void> {
     }
   };
 
-  await listen<NotificationClickTarget>("notification-open-target", (event) => {
+  subscribe<NotificationClickTarget>("notification-open-target", (event) => {
     void navigateNotificationTarget(event.payload);
   });
 
-  await listen<AiReplyNotificationPayload>("ai-reply-notify", (event) => {
+  subscribe<AiReplyNotificationPayload>("ai-reply-notify", (event) => {
     const p = event.payload;
     const isFocused = Boolean(p.windowFocused) || document.hasFocus();
     const viewingSameGroup = Boolean(
@@ -17671,7 +17868,7 @@ async function bootstrap(): Promise<void> {
     }
   });
 
-  await listen<UpdateProgressEvent>("update-progress", (event) => {
+  subscribe<UpdateProgressEvent>("update-progress", (event) => {
     const evt = event.payload;
     updateState.progress = evt;
     if (evt.stage === "error") {
@@ -17699,23 +17896,23 @@ async function bootstrap(): Promise<void> {
     rerenderPreservingScroll();
   });
 
-  await listen("open-command-palette", () => {
+  subscribe("open-command-palette", () => {
     void openCommandPalette();
   });
 
-  await listen("toggle-builtin-browser", () => {
+  subscribe("toggle-builtin-browser", () => {
     void toggleBuiltinBrowserFromShortcut(true);
   });
 
-  await listen("trigger-refresh-quotas", () => {
+  subscribe("trigger-refresh-quotas", () => {
     void triggerQuotaSyncAction();
   });
 
-  await listen("toggle-notification-sound", () => {
+  subscribe("toggle-notification-sound", () => {
     void toggleNotificationSoundAction();
   });
 
-  await listen<BuiltinBrowserNavEvent>("builtin-browser-nav", (event) => {
+  subscribe<BuiltinBrowserNavEvent>("builtin-browser-nav", (event) => {
     const nav = event.payload;
     if (nav.title) {
       builtinBrowserTitle = nav.title;
@@ -17749,12 +17946,12 @@ async function bootstrap(): Promise<void> {
     }
   });
 
-  await listen<BuiltinBrowserState>("builtin-browser-state", (event) => {
+  subscribe<BuiltinBrowserState>("builtin-browser-state", (event) => {
     applyBuiltinBrowserState(event.payload, true);
   });
-  await listen<string>("muse-browser-share-notice", (event) => showInlineNotice(t(event.payload)));
+  subscribe<string>("muse-browser-share-notice", (event) => showInlineNotice(t(event.payload)));
 
-  await listen<BuiltinBrowserSelectionEvent>("builtin-browser-selection", (event) => {
+  subscribe<BuiltinBrowserSelectionEvent>("builtin-browser-selection", (event) => {
     const sel = event.payload;
     const picked = (sel.text || "").trim();
     if (!picked) return;
@@ -17784,7 +17981,7 @@ async function bootstrap(): Promise<void> {
     );
   });
 
-  await listen<BuiltinBrowserEvent>("builtin-browser-event", (event) => {
+  subscribe<BuiltinBrowserEvent>("builtin-browser-event", (event) => {
     const ev = event.payload;
     if (ev.kind === "started") {
       builtinBrowserTaskId = ev.taskId;
@@ -17866,7 +18063,7 @@ async function bootstrap(): Promise<void> {
     }
   });
 
-  await listen<{ providerId: string; uuid: string }>("tray-switch-account", (event) => {
+  subscribe<{ providerId: string; uuid: string }>("tray-switch-account", (event) => {
     const payload = event.payload;
     if (payload?.providerId && payload?.uuid) {
       void switchToAccountAction(payload.providerId, payload.uuid);
@@ -18124,12 +18321,16 @@ async function bootstrap(): Promise<void> {
     }
   });
 
-  await ensureLanguageLoaded(getLanguage());
-  snapshot = await invoke<ManagerSnapshot>("get_manager_state");
+  await Promise.all(subscriptions);
+  void syncNativeLanguage();
+  const initialStateSeq = stateEventSeq;
+  const initialState = await invoke<ManagerSnapshot>("get_manager_state");
+  if (!snapshot || stateEventSeq === initialStateSeq) {
+    snapshot = reconcileHistory(initialState, snapshot);
+  }
   document.documentElement.dataset.platform = snapshot.platform;
   syncAndroidDocumentZoom(clampUiZoomPercent(snapshot.settings.uiZoomPercent));
   applyTheme();
-  await syncNativeLanguage();
   syncViewModeFromSnapshot(snapshot);
   if (isMobilePlatform(snapshot.platform)) {
     const syncIosViewport = () => {
@@ -18144,11 +18345,13 @@ async function bootstrap(): Promise<void> {
       );
       const keyboardVisible = hasEditableFocus && vv.height < window.innerHeight - 150;
       if (keyboardVisible) {
+        // Android 的页面缩放会再次放大固定定位的尺寸，先把可视区域换算为布局尺寸。
+        const zoom = Number(document.documentElement.style.zoom) || 1;
         document.documentElement.classList.add("ios-kb-open");
-        document.documentElement.style.setProperty("--ios-vv-height", `${Math.round(vv.height)}px`);
+        document.documentElement.style.setProperty("--ios-vv-height", `${Math.floor(vv.height / zoom)}px`);
         document.documentElement.style.setProperty(
           "--ios-vv-top",
-          `${Math.max(0, Math.round(vv.offsetTop))}px`
+          `${Math.max(0, Math.round(vv.offsetTop / zoom))}px`
         );
       } else {
         document.documentElement.classList.remove("ios-kb-open");
@@ -18238,6 +18441,8 @@ async function bootstrap(): Promise<void> {
   };
   window.addEventListener("resize", handleDesktopLayoutChange);
   window.visualViewport?.addEventListener("resize", handleDesktopLayoutChange);
+  window.setInterval(refreshQuotaTimes, 60_000);
+  document.addEventListener("visibilitychange", () => refreshQuotaTimes());
   const initialProviderId = snapshot.selectedProviderId;
   window.setTimeout(() => {
     void refreshProxyHealth(snapshot?.selectedProviderId ?? initialProviderId);

@@ -393,6 +393,7 @@ fn map_muse_subscription_value(node: &Value) -> Option<(Option<String>, Option<u
 
   let rem_pct = plan_used_percent.map(|p| 100u8.saturating_sub(p));
   let detail = QuotaDetail {
+    observed_at_ms: Some(crate::storage::now_ms()),
     plan_label,
     plan_value: plan_value.clone(),
     plan_subtext,

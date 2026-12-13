@@ -36,6 +36,7 @@ assert.equal(current.activeAccount.uuid, "one");
 // Concurrent updates, local stream text and a missing cache all require a fresh full snapshot.
 assert.equal(restoreSwitchHistory(reply, null), null);
 assert.equal(restoreSwitchHistory(reply, { ...current, groupChatsVersion: "9" }), null);
+assert.equal(restoreSwitchHistory(reply, { ...current, groupChats: undefined }), null);
 assert.equal(restoreSwitchHistory(reply, { ...current, cueDirectChatsVersion: undefined }), null);
 assert.equal(restoreSwitchHistory(reply, { ...current, cueDirectChats: undefined }), null);
 const cleared = restoreSwitchHistory({ ...reply, groupChats: [], groupChatsVersion: "10" }, current);
@@ -91,3 +92,214 @@ const completed = messages.map((m) => ({ ...m, status: "done" }));
 assert.equal(getChatActivity(completed).pending, undefined);
 assert.equal(getChatActivity(completed).needsAuth, false);
 console.log("Account switch history, interleaved updates and message status checks passed.");
+
+// The initial mobile row and later account updates share one quota ring and caption.
+const quota = await loadModule("src/utils/quota.ts");
+const account = {
+  providerId: "muse", uuid: "one", authState: "authenticated", quotaPercent: 99,
+  quotaDetail: { planLabel: "免费版", planValue: "已用 3%", planUsedPercent: 3,
+    planSubtext: "周限额重置时间：12月15日", extraUsedPercent: null },
+};
+function mobileQuotaRow(acc) {
+  const presence = quota.resolveAccountPresence({ accountErrors: [] }, acc);
+  const summary = quota.buildSidebarQuotaSummary(acc, presence, quota.resolveQuotaState(acc));
+  const caption = quota.renderMobileQuotaCaption(summary, true, false);
+  assert.doesNotMatch(caption, /wx-quota-orb/);
+  return quota.renderQuotaOrb(acc, summary, "row") + caption;
+}
+const row = mobileQuotaRow(account);
+assert.match(row, /wx-quota-ring-val">97%</);
+assert.match(row, /wx-quota-reset">[^<]*15/);
+assert.doesNotMatch(row, /99%|wx-quota-text/);
+assert.equal(mobileQuotaRow({ ...account, authState: "logged_out" }), "");
+const weekly = mobileQuotaRow({ ...account, quotaDetail: {
+  ...account.quotaDetail, extraLabel: "周限额", extraUsedPercent: 88,
+} });
+assert.match(weekly, /wx-quota-ring-val">12%</);
+assert.match(weekly, /wx-quota-text">[^<]*97%[^<]*12%/);
+const unmeasured = mobileQuotaRow({ ...account, quotaDetail: {
+  ...account.quotaDetail, planUsedPercent: 100, extraLabel: "额外额度",
+} });
+assert.match(unmeasured, /wx-quota-ring-val">—</);
+for (const used of [0, 84, 85, 90, 99, 100]) {
+  const extra = { ...account, quotaDetail: {
+    ...account.quotaDetail, planUsedPercent: 100, planValue: "已使用 100%",
+    extraLabel: "额外额度", extraValue: "已使用 " + used + "%", extraUsedPercent: used,
+  } };
+  const presence = quota.resolveAccountPresence({ accountErrors: [] }, extra);
+  const summary = quota.buildSidebarQuotaSummary(extra, presence, quota.resolveQuotaState(extra));
+  assert.equal(summary.remainingPct, 100 - used);
+  assert.equal(summary.tone, used === 100 ? "limited" : used >= 85 ? "low" : "extra");
+  if (used < 100) {
+    assert.match(summary.wideText, /额外/);
+    const panel = quota.renderQuotaDetailPanel(extra.quotaDetail, quota.resolveQuotaState(extra));
+    assert.ok(panel.includes("余 " + (100 - used) + "%"));
+    assert.match(panel, /quota-extra-pill [^>]+>[^<]*100% · [^<]+</);
+  }
+}
+const withQuota = (uuid, quotaPercent) => ({ ...account, uuid, quotaPercent, quotaDetail: null });
+const ranked = { accounts: [
+  withQuota("a", 10), withQuota("b", 75), withQuota("c", 98),
+  { ...withQuota("d", 99), authState: "logged_out" }, withQuota("e", 96),
+], accountErrors: [{ providerId: "muse", uuid: "e", message: "offline" }] };
+assert.equal(quota.findBestAvailableAccount(ranked, "muse", "c")?.uuid, "b");
+assert.equal(quota.findBestAvailableAccount(ranked, "muse")?.uuid, "c");
+assert.equal(quota.findBestAvailableAccount(ranked, "dot"), null);
+console.log("Mobile quota ring, reset caption and smart switch checks passed.");
+
+const { renderBuiltinBrowserSidePane, renderMuseTabActivities } = await loadModule("src/views/builtinBrowserPane.ts");
+const accounts = ["one", "two", "three"].map((uuid) => ({
+  uuid, alias: uuid, providerId: "muse", authState: "authenticated",
+}));
+function renderPlugin(active, overrides = {}) {
+  return renderBuiltinBrowserSidePane({
+    state: { accounts, activeAccount: accounts[active], settings: {} },
+    tabs: [], activeTabId: "", widthPct: 50, urlInput: "", title: "", statusText: "",
+    pluginPanelOpen: true, pluginBusy: false, museSharing: false,
+    pluginStatus: {
+      enabled: true, running: true, connected: true, nativeConnectedUuids: ["one", "two"],
+      nativeErrors: { three: "代理隧道不可用" }, lastError: "代理隧道不可用", ...overrides,
+    },
+  });
+}
+const offline = renderPlugin(2);
+assert.match(offline, /id="bb-muse-share"[^>]*has-error/);
+assert.match(offline, /2\/3 在线/);
+assert.match(offline, /代理隧道不可用/);
+assert.match(offline, /当前账号无法通过代理连接 Muse/);
+assert.doesNotMatch(offline, /正在连接…/);
+assert.deepEqual(offline.match(/data-bb-reconnect-account="[^"]*"/g), ['data-bb-reconnect-account="three"']);
+assert.match(renderPlugin(0), /id="bb-muse-share"[^>]*is-online/);
+assert.match(renderPlugin(2, { nativeErrors: {}, lastError: null }), /当前账号 · 连接中/);
+const recovered = renderPlugin(2, { nativeConnectedUuids: ["one", "two", "three"], nativeErrors: {}, lastError: null });
+assert.match(recovered, /3\/3 在线/);
+assert.doesNotMatch(recovered, /data-bb-reconnect-account|has-error|代理隧道/);
+console.log("Per-account Muse connection state and retry controls passed.");
+
+const { AccountRouteChecks } = await loadModule("src/utils/routeChecks.ts");
+const checks = new AccountRouteChecks();
+const clearedKeys = [];
+const routed = (node, updatedAt = 1) => ({
+  accounts: [{ ...accounts[0], proxyPoolId: "pool", proxyPoolNodeId: node }, accounts[1]],
+  proxyPools: [{ id: "pool", subscriptionUpdatedAtMs: updatedAt }],
+  activeRoutes: [{ providerId: "muse", uuid: "one", nodeId: node }],
+});
+const sync = (state) => checks.sync(state, (key) => clearedKeys.push(key));
+const first = routed("old");
+sync(first);
+const oldCheck = checks.begin(first.accounts[0]);
+const peer = checks.begin(first.accounts[1]);
+sync(routed("old"));
+assert.ok(oldCheck() && peer());
+const changed = routed("new");
+sync(changed);
+assert.deepEqual(clearedKeys, ["muse:one"]);
+const fresh = checks.begin(changed.accounts[0]);
+assert.ok(!oldCheck() && fresh() && peer());
+sync(first);
+assert.ok(!fresh() && !oldCheck() && peer());
+const slow = checks.begin(first.accounts[0]);
+const retest = checks.begin(first.accounts[0]);
+assert.ok(retest() && !slow());
+sync(routed("old", 2));
+assert.ok(!retest() && peer());
+const beforeDirect = checks.begin(first.accounts[0]);
+sync({ accounts: accounts.slice(0, 2), proxyPools: [] });
+assert.ok(!beforeDirect() && peer());
+sync({ accounts: [] });
+assert.ok(!peer());
+console.log("Route change, delayed results, direct mode and account removal checks passed.");
+
+const manualPool = {
+  ...first,
+  proxyPools: [{ id: "pool", updatedAtMs: 1, subscriptionUpdatedAtMs: null }],
+};
+sync(manualPool);
+const beforeEdit = checks.begin(manualPool.accounts[0]);
+sync({ ...manualPool, proxyPools: [{ ...manualPool.proxyPools[0], updatedAtMs: 2 }] });
+assert.ok(!beforeEdit(), "replacing a pool under the same ID expires the old result");
+const active = checks.beginManual(first.accounts[0]);
+assert.ok(!checks.canRefresh(first.accounts[0]) && checks.canRefresh(first.accounts[1]));
+sync(changed);
+assert.ok(!active.isCurrent() && checks.canRefresh(changed.accounts[0]));
+const replacement = checks.beginManual(changed.accounts[0]);
+active.finish();
+assert.ok(replacement.isCurrent() && !checks.canRefresh(changed.accounts[0]));
+replacement.finish();
+assert.ok(checks.canRefresh(changed.accounts[0]));
+
+const relayed = { ...accounts[0], proxyViaRelay: true };
+const viaRelay = (nodeId) => ({
+  accounts: [relayed, accounts[1]],
+  settings: { relayProxy: { enabled: true, poolId: "r", nodeId } },
+});
+sync(viaRelay("one"));
+const relayCheck = checks.begin(relayed);
+const directCheck = checks.begin(accounts[1]);
+sync(viaRelay("two"));
+assert.ok(!relayCheck() && directCheck());
+console.log("Manual retests, in-place pool edits and relay changes passed.");
+
+const now = Date.now();
+const observed = { ...account, quotaDetail: { ...account.quotaDetail, observedAtMs: now } };
+assert.match(quota.renderQuotaTime(observed), /额度更新于/);
+assert.doesNotMatch(mobileQuotaRow(observed), / stale/);
+assert.equal(quota.quotaFreshness(now, now + 899_999).stale, false);
+assert.equal(quota.quotaFreshness(now, now + 900_000).stale, true);
+assert.equal(quota.quotaFreshness(now + 60_000, now).stale, true);
+assert.match(quota.renderQuotaTime(account), /缓存额度/);
+assert.match(mobileQuotaRow(account), / stale/);
+assert.equal(quota.renderQuotaTime({}), "");
+
+const tabs = [{ id: "tab_1" }, { id: "tab_2" }];
+const tabActivities = [
+  { accountUuid: "one", tabId: "tab_1", action: "read", phase: "confirmed", updatedAtMs: now, sequence: 3 },
+  { accountUuid: "two", tabId: "tab_2", action: "navigate", phase: "running", updatedAtMs: now, sequence: 2 },
+];
+const tabState = { enabled: true, tabActivities };
+const activeTasks = renderMuseTabActivities({ accounts }, tabs, tabState, now);
+assert.match(activeTasks.replace(/<[^>]*>/g, ""), /two · 标签 2 · 正在加载网页[\s\S]*one · 标签 1 · 已读取网页/);
+assert.match(renderMuseTabActivities({ accounts }, tabs, tabState, now + 30_000), /结果未确认/);
+assert.doesNotMatch(renderMuseTabActivities({ accounts }, tabs.slice(1), tabState, now), /已读取网页/);
+assert.equal(renderMuseTabActivities({ accounts: [] }, tabs, tabState, now), "");
+assert.equal(renderMuseTabActivities({ accounts }, tabs, { ...tabState, enabled: false }, now), "");
+for (const phase of ["created", "blank", "failed", "unconfirmed"]) {
+  const result = renderMuseTabActivities({ accounts: [{ ...accounts[0], alias: "<example>" }] }, tabs,
+    { enabled: true, tabActivities: [{ ...tabActivities[0], phase }] }, now);
+  assert.match(result, /&lt;example&gt;/);
+  assert.doesNotMatch(result, /已读取网页|已加载网页|<example>/);
+}
+const { canRestoreRoute, routeChoice } = await loadModule("src/utils/routeChecks.ts");
+const { routeStatusText } = await loadModule("src/views/poolsPanel.ts");
+const routeState = { platform: "macos", accounts, proxyPools: [
+  { id: "pool", proxies: ["manual-node"], subscriptionNodes: [
+    { id: "new", enabled: true }, { id: "old", enabled: false },
+  ] },
+] };
+assert.equal(canRestoreRoute(routeState, routeChoice(changed.accounts[0])), true);
+assert.equal(canRestoreRoute(routeState, routeChoice(first.accounts[0])), false);
+for (const platform of ["ios", "android"]) {
+  const phone = { ...routeState, platform };
+  assert.equal(canRestoreRoute(phone, routeChoice(changed.accounts[0])), false);
+  assert.equal(canRestoreRoute(phone, { proxyPoolId: "pool", proxyPoolNodeId: "manual:manual-node" }), true);
+  assert.equal(canRestoreRoute(phone, { proxyPoolId: "pool", proxyPoolNodeId: "manual:gone" }), false);
+  assert.doesNotMatch(routeStatusText(phone, accounts[0], { ok: true }), /插件/);
+}
+const plugin = { enabled: true, nativeConnectedUuids: ["two"], nativeErrors: { one: "failed" } };
+assert.match(routeStatusText(routeState, accounts[0], undefined, plugin), /正在验证/);
+assert.match(routeStatusText(routeState, accounts[0], { ok: true }, null), /插件待确认/);
+const resolving = new AccountRouteChecks();
+const pendingRoute = { ...changed, activeRoutes: [] };
+resolving.sync(pendingRoute, assert.fail);
+const beforeResolution = resolving.beginManual(pendingRoute.accounts[0]);
+let resolved;
+resolving.sync(changed, (_key, account) => { resolved = account; });
+assert.equal(resolved, changed.accounts[0]);
+assert.ok(!beforeResolution.isCurrent());
+resolving.beginManual(resolved);
+resolving.sync(first, (_key, account) => { resolved = account; });
+assert.equal(resolved, undefined, "switching again must invalidate any scheduled recheck");
+assert.match(routeStatusText(routeState, accounts[0], { ok: true, latencyMs: 123 }, plugin), /线路可用.*123ms.*插件连接失败/);
+assert.match(routeStatusText(routeState, accounts[1], { ok: false }, plugin), /线路验证失败.*插件已连接/);
+assert.match(routeStatusText({ ...routeState, accountErrors: [accounts[1]] }, accounts[1], { ok: true }, plugin), /账号页面异常/);
+console.log("Quota freshness, tab receipts and route verification/restore checks passed.");

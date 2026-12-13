@@ -1492,6 +1492,7 @@ pub fn format_dot_quota(plan_type: Option<&str>) -> (Option<String>, Option<Quot
   };
   let summary = format!("{pretty} · Dot");
   let detail = QuotaDetail {
+    observed_at_ms: None,
     plan_label: "ChatGPT 订阅".to_string(),
     plan_value: summary.clone(),
     plan_subtext: Some("ChatGPT Dot 原生通道".to_string()),
@@ -1778,6 +1779,7 @@ pub fn parse_dot_wham_usage(val: &Value, fallback_plan_type: Option<&str>) -> Op
       summary,
       remaining_percent,
       detail: Some(QuotaDetail {
+        observed_at_ms: Some(crate::storage::now_ms()),
         plan_label,
         plan_value,
         plan_subtext: p_reset,
@@ -1814,6 +1816,7 @@ pub fn parse_dot_wham_usage(val: &Value, fallback_plan_type: Option<&str>) -> Op
       summary: Some(parts.join(" · ")),
       remaining_percent: Some(100u8.saturating_sub(s_used)),
       detail: Some(QuotaDetail {
+        observed_at_ms: Some(crate::storage::now_ms()),
         plan_label,
         plan_value,
         plan_subtext: s_reset,
@@ -1835,6 +1838,7 @@ pub fn parse_dot_wham_usage(val: &Value, fallback_plan_type: Option<&str>) -> Op
       summary: Some(summary.clone()),
       remaining_percent: None,
       detail: Some(QuotaDetail {
+        observed_at_ms: Some(crate::storage::now_ms()),
         plan_label: plan_pretty.unwrap_or_else(|| "ChatGPT 订阅".to_string()),
         plan_value: cn,
         plan_subtext: Some("ChatGPT Dot 原生通道".to_string()),

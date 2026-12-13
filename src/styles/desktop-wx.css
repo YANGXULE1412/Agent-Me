@@ -1,4 +1,6 @@
-.desktop-shell.wx-desktop {
+/* 两端共用会话、导航和输入区的主题色，布局分别定义。 */
+.desktop-shell.wx-desktop,
+.wx-mobile {
   --wx-rail-bg: #eef2f8;
   --wx-rail-icon: #526075;
   --wx-rail-hover: rgba(37, 99, 235, 0.08);
@@ -23,7 +25,9 @@
   --wx-text: #0f172a;
   --wx-text-sub: #475569;
   --wx-text-muted: #94a3b8;
+}
 
+.desktop-shell.wx-desktop {
   display: flex;
   width: 100vw;
   height: 100vh;
@@ -32,7 +36,8 @@
   color: var(--wx-text);
 }
 
-:root[data-theme="dark"] .desktop-shell.wx-desktop {
+:root[data-theme="dark"] .desktop-shell.wx-desktop,
+:root[data-theme="dark"] .wx-mobile {
   --wx-rail-bg: #0f172a;
   --wx-rail-icon: #94a3b8;
   --wx-rail-hover: rgba(59, 130, 246, 0.14);
@@ -1777,6 +1782,20 @@
   color: #ef4444;
 }
 
+.wx-route-check {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  margin-top: 4px;
+}
+.wx-route-check span { flex: 1 1 125px; overflow-wrap: anywhere; }
+.wx-route-check.checking { color: var(--wx-text-sub); background: var(--wx-stage-bg); }
+.wx-route-check button { font-size: 11px; padding: 3px 6px; }
+.wx-route-check.err button { color: inherit; }
+.wx-mobile .wx-route-check { font-size: 12px; color: var(--wx-text); }
+.wx-mobile .wx-route-check button { min-height: 40px; padding: 6px 10px; font-size: 13px; }
+
 .wx-clash-sub-block {
   display: flex;
   flex-direction: column;
@@ -3111,6 +3130,21 @@
 .wx-quota-orb.row {
   width: 36px;
   height: 36px;
+}
+
+.wx-quota-time { margin-top: 3px; color: var(--wx-text-sub); font-size: 11px; line-height: 1.4; }
+.wx-quota-time.stale { font-style: italic; }
+.wx-quota-orb.stale .wx-ring-arc { opacity: .55; }
+.wx-quota-orb.stale::after {
+  content: "";
+  position: absolute;
+  bottom: 0;
+  right: 0;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--wx-text-muted, #8793a5);
+  box-shadow: 0 0 0 1px var(--wx-card-bg);
 }
 
 .wx-quota-orb.mini {

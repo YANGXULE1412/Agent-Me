@@ -23,7 +23,7 @@
 ### 2. Z-Order 实时叠层 + 页面常驻保活（切过去直接打字）
 - **Live Deck 实时叠层架构**：后台已预热网页不再 `hide()` 销毁帧缓存，而是保持在右侧真实视口尺寸下于底层待命；切号仅执行微秒级层级置顶与焦距唤醒，免去重复布局重排与等待。
 - **Page Visibility 常驻钩子**：自动保持后台网页 `document.visibilityState === "visible"`，防止网页因切走而断开 WebSocket / SSE 连接或停止生成。
-- **智能输入框自动聚焦 & 预测预热**：默认保活 `6` 个暖窗、保留最近 `4` 个活跃会话、`80ms` 悬浮与按下预热，切换过去即可直接输入发送。
+- **账号预热与内存管理**。桌面端默认最多保留 `6` 个账号网页，优先加载当前账号、设置为“保持就绪”的账号和常用账号。前台加载期间会暂缓后台预热，内存紧张时会收紧上限。
 - **AES-256-GCM 加密 Cookie 保险库**：在系统休眠唤醒、定时巡检及退出软件时自动加密备份与续期会话，并在 **「设置 → 性能与保活」** 顶部提供 **「立即全量保活」** 入口。
 
 ### 3. 代理池路由与 Clash 一键节点绑定
@@ -81,6 +81,8 @@ npm run tauri -- build --config src-tauri/tauri.desktop.conf.json
 ```bash
 node scripts/benchmark-search.mjs
 node scripts/test-account-switch.mjs
+npm run build
+cargo test --manifest-path src-tauri/Cargo.toml --locked --offline --lib --quiet
 cargo test --manifest-path src-tauri/Cargo.toml --locked --offline --lib --release --features tauri/custom-protocol benchmark_account -- --ignored --nocapture --test-threads=1
 ```
 
@@ -88,7 +90,23 @@ cargo test --manifest-path src-tauri/Cargo.toml --locked --offline --lib --relea
 
 若 Muse 额度不一致，检查 `session_manager/webview_scripts.rs` 的 `visibleMuseQuota`。对照设置页的周额度、额外额度和重置日期。周额度用完后，额外额度是否耗尽会影响账号可用性。运行 `cargo test --manifest-path src-tauri/Cargo.toml --locked --offline --lib visible_muse_weekly` 可用中英文模拟页面验证。
 
+额度详情的 `observedAtMs` 来自实际采集。重复读取缓存不会重置时间。`src/utils/quota.ts` 把没有时间或超过 15 分钟的样本标成缓存。后台到达的旧数据不能覆盖更新的样本。验证时对照侧栏、悬浮提示、账号详情及手机联系人页，确认周额度已用 3% 时剩余 97%。
+
+排查账号首次显示慢时，分别测量启动到对话内容出现、点击账号到网页可交互的时间。前端在 `src/main.ts` 的 `bootstrap` 并行注册事件。桌面端在 `session_manager/webview_lifecycle.rs` 检查前台账号、容器绑定、导航代次、网址和输入控件，符合条件时可在图片加载完成前显示网页。Windows 代理窗口仍等待原生导航结果。移动端在需要校验已有资料时才枚举资料列表。
+
+桌面端的 `WarmHistory` 参考近 7 天内最多 32 条成功使用记录和本次运行的前台切换。闲置回收默认 30 分钟，最近使用的少量网页可多保留一个周期。设为 0 可关闭按时间回收。检查 `has_active_work` 时覆盖群聊、单聊回复、浏览器操作和任务结束后超出上限的情形。Android 的 `RecentAccountPages` 根据可用内存保留 0 至 2 个最近页面。iOS 的 `AccountWebViewController` 在收到内存警告时降低已确认页面的例行检查频率。
+
+切换节点后若仍提示旧节点失效，检查 `src/utils/routeChecks.ts` 和 `proxy_bridge.rs` 的 `route_revision`。单账号保存后只复测该账号。代理池面板与账号详情都通过 `src/main.ts` 的 `testSavedAccountRoute` 手动测速。验证时让后台检测与手动测速交错返回，确认侧栏和详情采用手动结果。更换节点、原地编辑代理池或切换前置线路后，旧测速结果应失效。
+
+`verifyRouteSwitch` 单独验证所选线路到服务入口的连通性。登录状态和桌面 Muse 插件状态来自该账号已有的观测结果。原线路仍可选时，3 分钟内可切回。若实际线路在保存后才确定，最多再核验一次。验证时在首个请求返回前切回，确认较晚到达的旧结果不会改变当前线路状态。
+
+Muse 插件在线数是所有账号的汇总。若当前账号报错，查看右栏对应行，代理隧道故障时先核对该账号的节点或系统代理。可单独重连失败账号。批量修改代理池后，`session_manager/mod.rs` 的 `pool_route_changed` 判断固定节点是否受影响，`session_manager/muse_browser_share.rs` 的 `prepare_muse_restarts` 只替换已登录账号的现有通道。运行 `node scripts/test-account-switch.mjs` 验证多账号提示和过期检测结果。
+
+桌面右栏的 `renderMuseTabActivities` 显示每个标签最近一次本机操作。新建标签与网页加载分开确认，30 秒未收到结果时显示“结果未确认”。复测两个账号交错操作、重建标签、断线和关闭标签，确认旧回执不会覆盖新页面。单步操作完成仅代表本机收到回执，整项任务以 Muse 对话为准。
+
 单独执行 `benchmark_account_switch` 可测量切号快照生成和 JSON 编码。设置环境变量 `AGENTME_BENCH_FULL_REPLY=1` 可在同一版本下对照完整返回。该开关仅用于测试。
+
+`manager-state-changed` 的首次事件携带完整聊天列表。后续由 `session_manager/mod.rs` 的 `prepare_snapshot_event` 分别判断群聊、私聊是否变化，前端沿用切号时的版本校验与补读逻辑。`benchmark_account_events` 用 32 个账号和 2 万条消息对比首次事件与仅更新额度时的 JSON 大小，并记录后续事件准备和编码的耗时中位数。
 
 ---
 

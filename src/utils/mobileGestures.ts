@@ -27,7 +27,7 @@ export function initMobileTouchGestures(hooks: MobileTouchGestureHooks): void {
       if (
         target &&
         target.closest(
-          "input, textarea, select, [contenteditable], .bb-bookmarks-bar, .bb-tab-bar-tabs, .dash-table-wrap, pre, code"
+          "input, textarea, select, [contenteditable], .wx-chat-filter-bar, .wx-mob-hdr-ops, .group-workflow-bar, .group-target-chips, .bb-bookmarks-bar, .bb-tab-bar-tabs, .dash-table-wrap, pre, code"
         )
       ) {
         tracking = false;

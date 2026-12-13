@@ -179,6 +179,7 @@ export function renderSettingsModalHtml(
       </div>
       <div class="settings-group-card">
         <div class="settings-group-title">${tHtml("内存与保活调度")}</div>
+        <div class="modal-hint">${tHtml("下次预热优先考虑常用账号。闲置回收会保留当前页、正在执行任务和已设为保持就绪的账号，设为 0 可关闭闲置回收。")}</div>
         <div class="setting-field">
           <div class="setting-field-head">
             <label class="modal-desc" for="modal-max-warm-input">${tHtml("后台保活窗口上限")}</label>

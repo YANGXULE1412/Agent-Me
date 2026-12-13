@@ -38,14 +38,11 @@ function scoreSearchMatch(
   tokens: string[]
 ): number {
   if (tokens.length <= 1) {
-    if (!contentLower.includes(phrase) && !titleLower.includes(phrase) && !badgeLower.includes(phrase)) {
-      return 0;
-    }
-    return (titleLower.includes(phrase) ? 30 : 0) + (contentLower.includes(phrase) ? 20 : 0);
+    const score = (titleLower.includes(phrase) ? 30 : 0) + (contentLower.includes(phrase) ? 20 : 0);
+    return score || (badgeLower.includes(phrase) ? 10 : 0);
   }
-  const haystack = `${titleLower} ${badgeLower} ${contentLower}`;
   for (const tk of tokens) {
-    if (!haystack.includes(tk)) return 0;
+    if (!titleLower.includes(tk) && !badgeLower.includes(tk) && !contentLower.includes(tk)) return 0;
   }
   let score = 10;
   if (contentLower.includes(phrase)) score += 40;
@@ -158,83 +155,75 @@ export function searchAllMessages(state: ManagerSnapshot, rawQuery: string, limi
   }));
 }
 
-export function collectDashboardAlertItems(state: ManagerSnapshot): Array<{
+type DashboardAlert = {
   acc: AccountRecord;
   providerName: string;
   issueType: "logged_out" | "limited" | "low_quota" | "cookie_expired" | "cookie_expiring" | "error";
   issueText: string;
   replacement: AccountRecord | null;
-}> {
+};
+
+// Badge renders only need the count. Rank replacements when the dashboard is opened.
+function scanDashboardAlerts(state: ManagerSnapshot, items?: DashboardAlert[]): number {
   const enabledProviders = new Map(
     state.providers.filter((p) => p.enabled).map((p) => [p.id, p])
   );
-  const lowThreshold = Math.max(
-    0,
-    Math.min(95, state.settings.lowQuotaAlertThresholdPct ?? 10)
-  );
-  const items: Array<{
-    acc: AccountRecord;
-    providerName: string;
-    issueType: "logged_out" | "limited" | "low_quota" | "cookie_expired" | "cookie_expiring" | "error";
-    issueText: string;
-    replacement: AccountRecord | null;
-  }> = [];
-
+  const lowThreshold = Math.max(0, Math.min(95, state.settings.lowQuotaAlertThresholdPct ?? 10));
+  let count = 0;
   for (const acc of state.accounts) {
     const prov = enabledProviders.get(acc.providerId);
     if (!prov) continue;
+    let issueType: DashboardAlert["issueType"];
+    let issueText = "";
     const pageError = findAccountPageError(state, acc);
-    const presence = resolveAccountPresence(state, acc);
-    const quotaState = resolveQuotaState(acc);
-    const summary = buildSidebarQuotaSummary(acc, presence, quotaState);
-    const cookieInfo = formatCookieExpiry(acc);
-
     if (acc.authState === "logged_out") {
-      items.push({
-        acc,
-        providerName: localizeProviderShortName(prov),
-        issueType: "logged_out",
-        issueText: t("登录已失效"),
-        replacement: findBestAvailableAccount(state, acc.providerId, acc.uuid),
-      });
+      issueType = "logged_out";
+      if (items) issueText = t("登录已失效");
     } else if (pageError) {
-      items.push({
-        acc,
-        providerName: localizeProviderShortName(prov),
-        issueType: "error",
-        issueText: tBackend(pageError),
-        replacement: findBestAvailableAccount(state, acc.providerId, acc.uuid),
-      });
-    } else if (presence.state === "limited") {
-      items.push({
-        acc,
-        providerName: localizeProviderShortName(prov),
-        issueType: "limited",
-        issueText: t("额度耗尽{0}", presence.resetText ? ` (${presence.resetText})` : ""),
-        replacement: findBestAvailableAccount(state, acc.providerId, acc.uuid),
-      });
-    } else if (
-      lowThreshold > 0 &&
-      summary &&
-      typeof summary.remainingPct === "number" &&
-      summary.remainingPct <= lowThreshold
-    ) {
-      items.push({
-        acc,
-        providerName: localizeProviderShortName(prov),
-        issueType: "low_quota",
-        issueText: t("剩余额度偏低 ({0}%)", Math.round(summary.remainingPct)),
-        replacement: findBestAvailableAccount(state, acc.providerId, acc.uuid),
-      });
-    } else if (cookieInfo && (cookieInfo.tone === "expired" || cookieInfo.tone === "critical")) {
-      items.push({
-        acc,
-        providerName: localizeProviderShortName(prov),
-        issueType: cookieInfo.tone === "expired" ? "cookie_expired" : "cookie_expiring",
-        issueText: cookieInfo.shortText,
-        replacement: findBestAvailableAccount(state, acc.providerId, acc.uuid),
-      });
+      issueType = "error";
+      if (items) issueText = tBackend(pageError);
+    } else {
+      const presence = resolveAccountPresence(state, acc);
+      if (presence.state === "limited") {
+        issueType = "limited";
+        if (items) issueText = t("额度耗尽{0}", presence.resetText ? ` (${presence.resetText})` : "");
+      } else {
+        const remaining = lowThreshold > 0
+          ? buildSidebarQuotaSummary(acc, presence, resolveQuotaState(acc))?.remainingPct
+          : null;
+        if (typeof remaining === "number" && remaining <= lowThreshold) {
+          issueType = "low_quota";
+          if (items) issueText = t("剩余额度偏低 ({0}%)", Math.round(remaining));
+        } else {
+          const cookie = formatCookieExpiry(acc);
+          if (!cookie || (cookie.tone !== "expired" && cookie.tone !== "critical")) continue;
+          issueType = cookie.tone === "expired" ? "cookie_expired" : "cookie_expiring";
+          if (items) issueText = cookie.shortText;
+        }
+      }
     }
+    count++;
+    items?.push({ acc, providerName: localizeProviderShortName(prov), issueType, issueText, replacement: null });
+  }
+  return count;
+}
+
+export function countDashboardAlerts(state: ManagerSnapshot): number {
+  return scanDashboardAlerts(state);
+}
+
+export function collectDashboardAlertItems(state: ManagerSnapshot): DashboardAlert[] {
+  const items: DashboardAlert[] = [];
+  scanDashboardAlerts(state, items);
+  const bestByProvider = new Map<string, AccountRecord | null>();
+  for (const item of items) {
+    const { providerId, uuid } = item.acc;
+    let best = bestByProvider.get(providerId);
+    if (best === undefined) {
+      best = findBestAvailableAccount(state, providerId);
+      bestByProvider.set(providerId, best);
+    }
+    item.replacement = best?.uuid === uuid ? findBestAvailableAccount(state, providerId, uuid) : best;
   }
   return items;
 }

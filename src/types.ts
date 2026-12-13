@@ -85,6 +85,15 @@ export interface BuiltinBrowserRecoverableTab {
   error: string;
 }
 
+export interface MuseTabActivity {
+  accountUuid: string;
+  tabId: string;
+  action: "create" | "navigate" | "read" | "click" | "input" | "scroll" | "wait" | "interact";
+  phase: "created" | "running" | "confirmed" | "blank" | "unconfirmed" | "failed";
+  sequence: number;
+  updatedAtMs: number;
+}
+
 export interface MuseBrowserPluginStatus {
   enabled: boolean;
   running: boolean;
@@ -94,7 +103,9 @@ export interface MuseBrowserPluginStatus {
   relayMode: string;
   enrolledMuseCount: number;
   activeMuseTabs?: number;
+  tabActivities?: MuseTabActivity[];
   nativeConnectedUuids?: string[];
+  nativeErrors?: Record<string, string>;
   lastActivity: string | null;
   lastError: string | null;
 }
@@ -334,6 +345,7 @@ export interface ProxyTestResult {
 }
 
 export interface QuotaDetail {
+  observedAtMs?: number | null;
   planLabel: string;
   planValue: string;
   planSubtext: string | null;
@@ -365,6 +377,7 @@ export interface ProxyPool {
   nodeFilter?: string | null;
   subscriptionNodes?: SubscriptionNode[];
   subscriptionUpdatedAtMs?: number | null;
+  updatedAtMs?: number;
   bypassTun?: boolean;
   dynamicRotating?: boolean;
 }

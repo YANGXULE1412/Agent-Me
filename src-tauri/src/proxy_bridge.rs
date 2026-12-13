@@ -31,6 +31,7 @@ pub fn hash_pool_node_index(account_uuid: &str, len: usize) -> usize {
 
 #[derive(Debug, Clone)]
 pub struct PoolRouteState {
+  route_revision: u64,
   pub pool_id: String,
   pub proxies: Vec<url::Url>,
   pub pinned_index: usize,
@@ -56,6 +57,7 @@ impl PoolRouteState {
       _ => hash_pool_node_index(account_uuid, proxies.len()),
     };
     Self {
+      route_revision: 0,
       pool_id: pool_id.to_string(),
       fail_counts: vec![0; proxies.len()],
       cooldown_until: vec![None; proxies.len()],
@@ -94,6 +96,9 @@ impl PoolRouteState {
       }
     }
 
+    // A previous connection may finish after a node change or a pool reorder.
+    // Its index belongs to the old configuration only.
+    self.route_revision = self.route_revision.wrapping_add(1);
     self.pool_id = pool_id.to_string();
     self.dynamic_rotating = dynamic_rotating;
     let prev_pinned_url = self.proxies.get(self.pinned_index).map(|u| u.as_str().to_string());
@@ -161,7 +166,7 @@ impl PoolRouteState {
       }
     }
 
-    if pool_changed || next_manual {
+    if pool_changed || next_manual || self.manual_pinned {
       self.last_active_url = new_proxies.get(new_pinned).cloned();
     } else if let Some(ref prev_active) = self.last_active_url {
       if !new_proxies.iter().any(|u| u.as_str() == prev_active.as_str()) {
@@ -207,8 +212,8 @@ impl PoolRouteState {
     out
   }
 
-  fn mark_success(&mut self, idx: usize) {
-    if idx < self.proxies.len() {
+  fn mark_success(&mut self, revision: u64, idx: usize) {
+    if revision == self.route_revision && idx < self.proxies.len() {
       self.fail_counts[idx] = 0;
       self.cooldown_until[idx] = None;
       self.last_active_url = Some(self.proxies[idx].clone());
@@ -238,8 +243,8 @@ impl PoolRouteState {
     }
   }
 
-  fn mark_failure(&mut self, idx: usize) {
-    if idx < self.proxies.len() {
+  fn mark_failure(&mut self, revision: u64, idx: usize) {
+    if revision == self.route_revision && idx < self.proxies.len() {
       self.fail_counts[idx] = self.fail_counts[idx].saturating_add(1);
       if self.fail_counts[idx] >= POOL_FAIL_THRESHOLD {
         self.enter_cooldown(idx);
@@ -247,8 +252,8 @@ impl PoolRouteState {
     }
   }
 
-  fn mark_immediate_cooldown(&mut self, idx: usize) {
-    if idx < self.proxies.len() {
+  fn mark_immediate_cooldown(&mut self, revision: u64, idx: usize) {
+    if revision == self.route_revision && idx < self.proxies.len() {
       self.fail_counts[idx] = self.fail_counts[idx].max(POOL_FAIL_THRESHOLD);
       self.enter_cooldown(idx);
     }
@@ -1154,9 +1159,12 @@ async fn handle_pool_client(mut client: TcpStream, state: Arc<RwLock<PoolRouteSt
   let version = parts.next().unwrap_or("HTTP/1.1");
   let extra_bytes = &buf[head_end..];
 
-  let (candidates, proxies_snapshot) = {
+  let (revision, candidates) = {
     let mut guard = state.write().await;
-    (guard.candidate_indices(), guard.proxies.clone())
+    let candidates = guard.candidate_indices().into_iter()
+      .map(|idx| (idx, guard.proxies[idx].clone()))
+      .collect::<Vec<_>>();
+    (guard.route_revision, candidates)
   };
 
   if candidates.is_empty() {
@@ -1175,12 +1183,9 @@ async fn handle_pool_client(mut client: TcpStream, state: Arc<RwLock<PoolRouteSt
   let mut client_200_sent = false;
   let mut buffered_client_chunk: Option<Vec<u8>> = None;
 
-  for idx in candidates {
-    let Some(upstream) = proxies_snapshot.get(idx) else {
-      continue;
-    };
+  for (idx, upstream) in candidates {
     match connect_upstream_for_request_with_timeout(
-      upstream,
+      &upstream,
       head_str,
       method,
       target,
@@ -1192,7 +1197,7 @@ async fn handle_pool_client(mut client: TcpStream, state: Arc<RwLock<PoolRouteSt
       Ok((mut remote, send_200, extra_downstream)) => {
         {
           let mut guard = state.write().await;
-          guard.mark_success(idx);
+          guard.mark_success(revision, idx);
         }
         if send_200 {
           if !client_200_sent {
@@ -1245,7 +1250,7 @@ async fn handle_pool_client(mut client: TcpStream, state: Arc<RwLock<PoolRouteSt
                 Ok(Ok(true)) => return finish_tunnel(client, remote, false, Vec::new(), &[]).await.map(|_| ()),
                 _ => {
                   let mut guard = state.write().await;
-                  guard.mark_immediate_cooldown(idx);
+                  guard.mark_immediate_cooldown(revision, idx);
                   continue;
                 }
               }
@@ -1254,7 +1259,7 @@ async fn handle_pool_client(mut client: TcpStream, state: Arc<RwLock<PoolRouteSt
               if let Ok((c2r, r2c)) = res {
                 if c2r > 0 && r2c == 0 {
                   let mut guard = state.write().await;
-                  guard.mark_failure(idx);
+                  guard.mark_failure(revision, idx);
                 }
               }
               return res.map(|_| ());
@@ -1264,7 +1269,7 @@ async fn handle_pool_client(mut client: TcpStream, state: Arc<RwLock<PoolRouteSt
             if let Ok((c2r, r2c)) = res {
               if c2r > 0 && r2c == 0 {
                 let mut guard = state.write().await;
-                guard.mark_failure(idx);
+                guard.mark_failure(revision, idx);
               }
             }
             return res.map(|_| ());
@@ -1274,7 +1279,7 @@ async fn handle_pool_client(mut client: TcpStream, state: Arc<RwLock<PoolRouteSt
           if let Ok((c2r, r2c)) = res {
             if c2r > 0 && r2c == 0 {
               let mut guard = state.write().await;
-              guard.mark_failure(idx);
+              guard.mark_failure(revision, idx);
             }
           }
           return res.map(|_| ());
@@ -1282,7 +1287,7 @@ async fn handle_pool_client(mut client: TcpStream, state: Arc<RwLock<PoolRouteSt
       }
       Err(_) => {
         let mut guard = state.write().await;
-        guard.mark_failure(idx);
+        guard.mark_failure(revision, idx);
       }
     }
   }
@@ -1453,6 +1458,36 @@ mod tests {
     assert_ne!(e1.username(), e2.username());
   }
 
+  #[test]
+  fn late_route_results_cannot_restore_a_previous_node_or_penalize_its_replacement() {
+    let a = url::Url::parse("http://127.0.0.1:19001").unwrap();
+    let b = url::Url::parse("http://127.0.0.1:19002").unwrap();
+    let nodes = vec![a.clone(), b.clone()];
+    let mut st = PoolRouteState::new("switch", "pool", nodes.clone(), Some(0), false);
+    let old = st.route_revision;
+    st.mark_success(old, 0);
+    st.update_proxies(Some("switch"), "pool", nodes.clone(), Some(Some(1)), false);
+    st.mark_success(old, 0);
+    assert_eq!(st.last_active_url, Some(b.clone()));
+    assert_eq!(st.candidate_indices(), vec![1]);
+    let current = st.route_revision;
+    st.update_proxies(Some("switch"), "pool", nodes, Some(Some(1)), false);
+    assert_eq!(st.route_revision, current);
+    st.update_proxies(Some("switch"), "pool", vec![b.clone(), a], Some(Some(0)), false);
+    st.mark_immediate_cooldown(old, 0);
+    st.mark_failure(old, 0);
+    st.mark_success(current, 1);
+    assert_eq!(st.last_active_url, Some(b));
+    assert_eq!(st.fail_counts, vec![0, 0]);
+    assert!(st.cooldown_until.iter().all(Option::is_none));
+    st.mark_failure(st.route_revision, 0);
+    assert_eq!(st.fail_counts[0], 1);
+    let reordered = st.proxies.clone();
+    st.update_proxies(Some("switch"), "pool", reordered, Some(None), false);
+    assert!(!st.manual_pinned);
+    assert_eq!(st.last_active_url.as_ref(), st.proxies.get(st.pinned_index));
+  }
+
   #[tokio::test]
   async fn manual_pinned_node_never_fails_over_to_other_nodes() {
     let url_a = url::Url::parse("socks5://127.0.0.1:19011").unwrap();
@@ -1460,7 +1495,7 @@ mod tests {
     let mut st = PoolRouteState::new("acc-sticky", "pool-sticky", vec![url_a, url_b], Some(1), false);
     assert_eq!(st.candidate_indices(), vec![1]);
     for _ in 0..(POOL_FAIL_THRESHOLD + 2) {
-      st.mark_failure(1);
+      st.mark_failure(st.route_revision, 1);
     }
     // Even after repeated failures, a manually pinned node must NOT drift to another node/region.
     assert_eq!(st.candidate_indices(), vec![1]);
@@ -1534,8 +1569,8 @@ mod tests {
     let u2 = url::Url::parse("http://127.0.0.1:21002").unwrap();
     let u3 = url::Url::parse("http://127.0.0.1:21003").unwrap();
     let mut st = PoolRouteState::new("acc-cool", "pool-cool", vec![u1.clone(), u2.clone()], None, false);
-    st.mark_failure(0);
-    st.mark_failure(0);
+    st.mark_failure(st.route_revision, 0);
+    st.mark_failure(st.route_revision, 0);
     assert!(st.cooldown_until[0].is_some());
 
     // Repeating exact same config must preserve fail count & cooldown.

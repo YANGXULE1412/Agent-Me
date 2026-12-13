@@ -1222,8 +1222,11 @@ async fn set_modal_active(
   app: AppHandle,
   mgr: State<'_, Arc<SessionManager>>,
   active: bool,
+  group_chats_version: Option<String>,
+  cue_direct_chats_version: Option<String>,
 ) -> Result<ManagerSnapshot, String> {
-  mgr.set_modal_active(&app, active).await
+  let snap = mgr.set_modal_active(&app, active).await?;
+  Ok(snap.for_account_switch(group_chats_version.as_deref(), cue_direct_chats_version.as_deref()))
 }
 
 #[tauri::command]
@@ -1560,11 +1563,13 @@ async fn check_accounts_proxy_health(
   mgr: State<'_, Arc<SessionManager>>,
   webview: tauri::Webview,
   provider_id: String,
+  account_uuid: Option<String>,
+  verify_direct: Option<bool>,
 ) -> Result<Vec<session_manager::AccountProxyHealthResult>, String> {
   if webview.label() != "manager" {
     return Err("仅账号管理页可以检测代理延迟".to_string());
   }
-  mgr.check_accounts_proxy_health(&provider_id).await
+  mgr.check_accounts_proxy_health(&provider_id, account_uuid.as_deref(), verify_direct.unwrap_or(false)).await
 }
 
 #[tauri::command]
@@ -2125,17 +2130,18 @@ async fn reconnect_muse_browser_plugin(
   app: AppHandle,
   mgr: State<'_, Arc<SessionManager>>,
   webview: tauri::Webview,
+  account_uuid: Option<String>,
 ) -> Result<builtin_browser::MuseBrowserPluginStatus, String> {
   if webview.label() != "manager" {
     return Err("仅本地管理页可以重连 Muse 插件".to_string());
   }
   #[cfg(desktop)]
   {
-    Ok(mgr.reconnect_muse_browser_plugin(&app).await)
+    Ok(mgr.reconnect_muse_browser_plugin(&app, account_uuid.as_deref()).await)
   }
   #[cfg(not(desktop))]
   {
-    let _ = (app, mgr);
+    let _ = (app, mgr, account_uuid);
     Err("内置浏览器插件仅支持桌面端".to_string())
   }
 }

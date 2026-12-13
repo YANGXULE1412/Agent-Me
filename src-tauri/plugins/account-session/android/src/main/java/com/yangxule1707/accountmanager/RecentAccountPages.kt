@@ -20,7 +20,7 @@ import androidx.webkit.WebViewCompat
 internal object RecentAccountPages : ComponentCallbacks2 {
     private const val MAX_ACCOUNT_PAGES = 2
     private const val IDLE_TIMEOUT_MS = 120_000L
-    private data class Entry(val view: WebView, val expiresAt: Long)
+    private data class Entry(val view: WebView, val expiresAt: Long, val initScript: String?)
 
     private val pages = linkedMapOf<Pair<String, String>, Entry>()
     private val handler = Handler(Looper.getMainLooper())
@@ -39,13 +39,19 @@ internal object RecentAccountPages : ComponentCallbacks2 {
         }
     }
 
-    private fun canRetain(context: Context): Boolean {
+    private fun pageBudget(context: Context): Int {
         val app = context.applicationContext
         val manager = memoryManager ?: app.getSystemService(ActivityManager::class.java).also {
             memoryManager = it
             app.registerComponentCallbacks(this)
         }
-        return !manager.isLowRamDevice && !ActivityManager.MemoryInfo().also(manager::getMemoryInfo).lowMemory
+        if (manager.isLowRamDevice) return 0
+        val info = ActivityManager.MemoryInfo().also(manager::getMemoryInfo)
+        return when {
+            info.lowMemory || info.availMem <= info.threshold -> 0
+            info.availMem - info.threshold < 512L * 1024 * 1024 -> 1
+            else -> MAX_ACCOUNT_PAGES
+        }
     }
 
     private fun isReusable(view: WebView, spec: AndroidAccountSessionSpec): Boolean {
@@ -57,15 +63,17 @@ internal object RecentAccountPages : ComponentCallbacks2 {
     }
 
     fun take(context: Context, spec: AndroidAccountSessionSpec): WebView? {
-        if (!canRetain(context)) {
+        val budget = pageBudget(context)
+        if (budget == 0) {
             trim(0)
             return null
         }
         trim(MAX_ACCOUNT_PAGES)
-        val view = pages.remove(spec.providerId to spec.uuid)?.view
-        trim(MAX_ACCOUNT_PAGES - 1)
-        if (view == null) return null
-        if (spec.isColdStart || !isReusable(view, spec)) {
+        val entry = pages.remove(spec.providerId to spec.uuid)
+        trim(budget - 1)
+        val view = entry?.view ?: return null
+        // Document-start scripts stay installed for the lifetime of the WebView.
+        if (spec.isColdStart || entry.initScript != spec.timezoneInitScript || !isReusable(view, spec)) {
             view.destroy()
             return null
         }
@@ -73,7 +81,8 @@ internal object RecentAccountPages : ComponentCallbacks2 {
     }
 
     fun park(view: WebView, spec: AndroidAccountSessionSpec) {
-        if (!canRetain(view.context)) {
+        val budget = pageBudget(view.context)
+        if (budget == 0) {
             trim(0)
             view.destroy()
             return
@@ -91,8 +100,8 @@ internal object RecentAccountPages : ComponentCallbacks2 {
         context.baseContext = context.applicationContext
         val key = spec.providerId to spec.uuid
         pages.remove(key)?.view?.destroy()
-        pages[key] = Entry(view, SystemClock.elapsedRealtime() + IDLE_TIMEOUT_MS)
-        trim(MAX_ACCOUNT_PAGES)
+        pages[key] = Entry(view, SystemClock.elapsedRealtime() + IDLE_TIMEOUT_MS, spec.timezoneInitScript)
+        trim(budget)
     }
 
     fun discardProfile(uuid: String) {
@@ -121,6 +130,7 @@ internal object RecentAccountPages : ComponentCallbacks2 {
 
     override fun onTrimMemory(level: Int) {
         if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) trim(0)
+        else if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_MODERATE) trim(1)
     }
 
     override fun onLowMemory() = trim(0)

@@ -8,6 +8,8 @@ import android.content.ContentValues
 import android.content.Intent
 import android.content.MutableContextWrapper
 import android.content.pm.PackageManager
+import android.content.res.ColorStateList
+import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
@@ -19,6 +21,7 @@ import android.os.Environment
 import android.os.Handler
 import android.os.Looper
 import android.os.Message
+import android.os.SystemClock
 import android.provider.MediaStore
 import android.text.TextUtils
 import android.util.Base64
@@ -208,6 +211,7 @@ class AccountWebActivity : AppCompatActivity() {
                 };
                 const saveDetail = (detail) => {
                   if (!detail || !detail.planLabel) return;
+                  detail.observedAtMs = Date.now();
                   window.__maamQuotaDetail = detail;
                   try { localStorage.setItem('__maam_cached_quota_detail_v2__', JSON.stringify(detail)); } catch (_) {}
                   const rem = typeof detail.planUsedPercent === 'number'
@@ -951,6 +955,7 @@ class AccountWebActivity : AppCompatActivity() {
                             if (typeof window.__maamSaveDetail === 'function') {
                               window.__maamSaveDetail(mapped);
                             } else {
+                              mapped.observedAtMs = Date.now();
                               window.__maamQuotaDetail = mapped;
                               try { localStorage.setItem('__maam_cached_quota_detail_v2__', JSON.stringify(mapped)); } catch (_) {}
                             }
@@ -1181,8 +1186,24 @@ class AccountWebActivity : AppCompatActivity() {
     }
 
     private fun buildNativeHierarchy() {
+        val dark = resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK == Configuration.UI_MODE_NIGHT_YES
+        val headerColor = Color.parseColor(if (dark) "#131B2E" else "#F6F8FC")
+        val titleColor = Color.parseColor(if (dark) "#F1F5F9" else "#0F172A")
+        val accentColor = Color.parseColor(if (dark) "#93C5FD" else "#1D4ED8")
+        val actionTint = ColorStateList.valueOf(Color.parseColor(if (dark) "#243352" else "#E9EEF6"))
+        fun headerButton() = Button(this).apply {
+            textSize = 14f
+            isAllCaps = false
+            minWidth = dp(48)
+            minimumWidth = dp(48)
+            minHeight = dp(48)
+            setPadding(dp(12), 0, dp(12), 0)
+            setTextColor(accentColor)
+            backgroundTintList = actionTint
+        }
+
         val root = FrameLayout(this).apply {
-            setBackgroundColor(Color.parseColor("#F7F7F7"))
+            setBackgroundColor(headerColor)
             layoutParams = ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -1200,7 +1221,7 @@ class AccountWebActivity : AppCompatActivity() {
         val topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setBackgroundColor(Color.parseColor("#EDEDED"))
+            setBackgroundColor(headerColor)
             setPadding(dp(10), dp(6), dp(12), dp(6))
             minimumHeight = dp(52)
             layoutParams = LinearLayout.LayoutParams(
@@ -1209,9 +1230,7 @@ class AccountWebActivity : AppCompatActivity() {
             )
         }
 
-        backBtn = Button(this).apply {
-            textSize = 13f
-            isAllCaps = false
+        backBtn = headerButton().apply {
             setOnClickListener {
                 if (popupWebView != null) {
                     destroyPopupWebView()
@@ -1222,8 +1241,8 @@ class AccountWebActivity : AppCompatActivity() {
         }
 
         headerTitleView = TextView(this).apply {
-            setTextColor(Color.parseColor("#191919"))
-            textSize = 15f
+            setTextColor(titleColor)
+            textSize = 16f
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
             setPadding(dp(10), 0, dp(10), 0)
@@ -1234,9 +1253,7 @@ class AccountWebActivity : AppCompatActivity() {
             )
         }
 
-        refreshBtn = Button(this).apply {
-            textSize = 13f
-            isAllCaps = false
+        refreshBtn = headerButton().apply {
             setOnClickListener {
                 val target = popupWebView ?: mainWebView
                 if (target != null) {
@@ -1294,7 +1311,7 @@ class AccountWebActivity : AppCompatActivity() {
         val popupHeader = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setBackgroundColor(Color.parseColor("#F2F5FA"))
+            setBackgroundColor(headerColor)
             setPadding(dp(12), dp(6), dp(10), dp(6))
             minimumHeight = dp(48)
             layoutParams = LinearLayout.LayoutParams(
@@ -1305,7 +1322,7 @@ class AccountWebActivity : AppCompatActivity() {
 
         popupDomainLabel = TextView(this).apply {
             text = ""
-            setTextColor(Color.parseColor("#111827"))
+            setTextColor(titleColor)
             textSize = 13f
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
@@ -1316,9 +1333,7 @@ class AccountWebActivity : AppCompatActivity() {
             )
         }
 
-        closePopupBtn = Button(this).apply {
-            textSize = 12f
-            isAllCaps = false
+        closePopupBtn = headerButton().apply {
             setOnClickListener {
                 destroyPopupWebView()
             }
@@ -2018,14 +2033,28 @@ class AccountWebActivity : AppCompatActivity() {
         var consecutiveLoggedOut = 0
         var loggedOutReported = false
         val task = object : Runnable {
+            private var probeSeq = 0L
+            private var busyUntil = 0L
+            private var refreshQueued = false
+
             override fun run() {
                 if (!AccountSessionCoordinator.isCurrent(spec.switchSeq, spec.viewInstanceId)) {
                     stopIdentityProbeLoop()
                     return
                 }
+                val now = SystemClock.elapsedRealtime()
+                if (now < busyUntil) {
+                    // onPageFinished requested a check while the prior document was still being read.
+                    refreshQueued = true
+                    uiHandler.postDelayed(this, busyUntil - now)
+                    return
+                }
+                refreshQueued = false
+                val seq = ++probeSeq
+                busyUntil = now + 4500L
                 val popup = popupWebView
                 popup?.evaluateJavascript(probeScript) { raw ->
-                    if (identityProbeRunnable !== this || popup !== popupWebView ||
+                    if (seq != probeSeq || identityProbeRunnable !== this || popup !== popupWebView ||
                         !AccountSessionCoordinator.isCurrent(spec.switchSeq, spec.viewInstanceId)) return@evaluateJavascript
                     parseProbeOutput(raw)?.let { parsed ->
                         if (parsed.typed.isNotEmpty()) {
@@ -2034,8 +2063,14 @@ class AccountWebActivity : AppCompatActivity() {
                     }
                 }
                 mainWebView?.evaluateJavascript(probeScript) { raw ->
-                    if (identityProbeRunnable !== this ||
+                    if (seq != probeSeq || identityProbeRunnable !== this ||
                         !AccountSessionCoordinator.isCurrent(spec.switchSeq, spec.viewInstanceId)) return@evaluateJavascript
+                    busyUntil = 0L
+                    if (refreshQueued) {
+                        uiHandler.removeCallbacks(this)
+                        uiHandler.post(this)
+                        return@evaluateJavascript
+                    }
                     val parsed = parseProbeOutput(raw)
                     if (parsed != null) {
                         if (parsed.typed.isNotEmpty()) {

@@ -86,6 +86,11 @@ class SubscribeEventsArgs {
 }
 
 @InvokeArg
+class CapabilitiesArgs {
+    var includeProfileNames: Boolean = true
+}
+
+@InvokeArg
 class OpenSessionArgs {
     var providerId: String = ""
     var providerName: String = ""
@@ -248,9 +253,10 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
     fun checkCapabilities(invoke: Invoke) {
         activity.runOnUiThread {
             try {
+                val args = invoke.parseArgs(CapabilitiesArgs::class.java)
                 val supported = WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)
                 val profiles = JSArray()
-                if (supported) {
+                if (supported && args.includeProfileNames) {
                     for (name in ProfileStore.getInstance().allProfileNames) {
                         profiles.put(name)
                     }

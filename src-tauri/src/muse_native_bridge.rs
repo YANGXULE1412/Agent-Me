@@ -8,7 +8,7 @@ use tauri::{AppHandle, Manager};
 use tokio::sync::{mpsc, watch, Mutex};
 use uuid::Uuid;
 
-use crate::builtin_browser::{eval_webview_json, normalize_browser_url};
+use crate::builtin_browser::{eval_webview_json, normalize_browser_url, MuseTabPhase};
 use crate::protocol_muse::{MuseExtensionConnectOutcome, MuseExtensionNoiseConn};
 use crate::session_manager::SessionManager;
 
@@ -705,6 +705,39 @@ struct PageExecErr {
 }
 
 type PageExecResult = Result<PageExecOk, PageExecErr>;
+
+const PAGE_READY_TIMEOUT: &str = "等待页面就绪超时";
+
+fn failed_page_phase(err: &PageExecErr, blank: bool) -> MuseTabPhase {
+  if blank && err.code == "unavailable" {
+    MuseTabPhase::Blank
+  } else if err.ambiguous || err.detail == PAGE_READY_TIMEOUT {
+    MuseTabPhase::Unconfirmed
+  } else {
+    MuseTabPhase::Failed
+  }
+}
+
+// Keep page text, destinations and command arguments out of the manager UI.
+fn activity_kind(cmd: &str) -> &'static str {
+  match cmd {
+    "navigate" | "reload" | "history" => "navigate",
+    "observe" | "readPage" | "readElement" => "read",
+    "click" | "clickAt" => "click",
+    "fill" | "fillAt" | "press" | "select" | "setChecked" => "input",
+    "scroll" | "scrollAt" => "scroll",
+    "wait" => "wait",
+    _ => "interact",
+  }
+}
+
+fn receipt_phase(metadata: &Value) -> MuseTabPhase {
+  match metadata["url"].as_str().map(str::trim) {
+    Some("about:blank" | "") => MuseTabPhase::Blank,
+    Some(url) if url.starts_with("https://") || url.starts_with("http://") => MuseTabPhase::Confirmed,
+    _ => MuseTabPhase::Unconfirmed,
+  }
+}
 
 fn is_mutating_page_command(cmd_kind: &str) -> bool {
   matches!(
@@ -2068,7 +2101,7 @@ async fn handle_page_command(
     return endpoint_error_payload(request_id, "page_unavailable", false);
   };
 
-  let (app, mgr, target, task, runtime_id, generation, account_name, blocked_rules, trace_dir) = {
+  let (app, mgr, target, task, runtime_id, generation, caller, blocked_rules, trace_dir) = {
     let st = state_arc.lock().await;
     if st.is_ambiguous_op(binding_id, &op_id) {
       return endpoint_error_payload(request_id, "ambiguous_mutation", true);
@@ -2134,7 +2167,7 @@ async fn handle_page_command(
       task,
       st.runtime_id.clone(),
       st.generation,
-      st.display_name.clone(),
+      st.caller_key.clone(),
       st.blocked_rules.clone(),
       st.trace_dir.clone(),
     )
@@ -2178,9 +2211,6 @@ async fn handle_page_command(
       )
       .await;
     }
-    if matches!(cmd_kind, "observe" | "readPage" | "readElement") && cur_live_url != "about:blank" {
-      mgr.record_native_muse_activity(&app, format!("{account_name}: 正在读取网页")).await;
-    }
   }
 
   if remaining() == 0 {
@@ -2188,6 +2218,9 @@ async fn handle_page_command(
       state_arc, request_id, &op_id, &page_lifecycle_ref, &task_ref, "unavailable",
     ).await;
   }
+  let activity = mgr.begin_muse_tab_action(
+    &app, &caller, &target.tab_id, &target.tab_label, activity_kind(cmd_kind),
+  ).await;
   let exec_result: PageExecResult = match cmd_kind {
     "navigate" | "history" | "reload" => async {
       let unavailable = |message: &str, ambiguous| PageExecErr {
@@ -2253,7 +2286,6 @@ async fn handle_page_command(
       let reload = cmd_kind == "reload" || (cmd_kind == "history" && delta == 0);
       if let Some(url) = destination.as_ref() {
         wv.navigate(url.clone()).map_err(|_| unavailable("浏览器未接受导航请求", false))?;
-        mgr.record_native_muse_activity(&app, format!("{account_name}: 正在打开网页")).await;
       } else {
         let nav_js = if reload {
           "(() => { location.reload(); return JSON.stringify(true); })()".to_owned()
@@ -2338,7 +2370,7 @@ async fn handle_page_command(
           }
         }
         if timed_out {
-          break Err(PageExecErr { code: "unavailable", detail: "等待页面就绪超时".into(), ambiguous: false });
+          break Err(PageExecErr { code: "unavailable", detail: PAGE_READY_TIMEOUT.into(), ambiguous: false });
         }
         tokio::time::sleep(Duration::from_millis(remaining().min(160))).await;
       }
@@ -2382,6 +2414,9 @@ async fn handle_page_command(
   };
 
   let exec_ms = started.elapsed().as_millis() as u64;
+  let blank = exec_result.is_err() && activity.is_some()
+    && matches!(cmd_kind, "navigate" | "reload" | "history" | "observe" | "readPage" | "wait")
+    && wv.url().is_ok_and(|url| url.as_str() == "about:blank");
   let (reply_payload, is_error_cache) = match exec_result {
     Ok(PageExecOk {
       receipt,
@@ -2394,8 +2429,12 @@ async fn handle_page_command(
         let Some(t) = st.targets.get_mut(&target.target_id).filter(|t| t.same_view(&target)) else {
           if is_mutating_page_command(cmd_kind) {
             st.record_ambiguous_op(binding_id, &op_id);
+            drop(st);
+            mgr.finish_muse_tab_action(&app, &target.tab_id, activity, MuseTabPhase::Unconfirmed).await;
             return endpoint_error_payload(request_id, "ambiguous_mutation", true);
           }
+          drop(st);
+          mgr.finish_muse_tab_action(&app, &target.tab_id, activity, MuseTabPhase::Unconfirmed).await;
           return endpoint_error_payload(request_id, "stale_page", false);
         };
         t.accept_document(&doc_id, &metadata);
@@ -2405,6 +2444,7 @@ async fn handle_page_command(
         &app, &target.tab_id, &target.tab_label, metadata["url"].as_str().unwrap_or_default(),
         metadata["title"].as_str().unwrap_or_default(),
       );
+      mgr.finish_muse_tab_action(&app, &target.tab_id, activity, receipt_phase(&metadata)).await;
       let effect_str = if is_mutating_page_command(cmd_kind) {
         "completed"
       } else {
@@ -2442,18 +2482,12 @@ async fn handle_page_command(
         let mut st = state_arc.lock().await;
         st.record_ambiguous_op(binding_id, &op_id);
       }
-      mgr
-        .record_native_muse_activity(
-          &app,
-          format!("{account_name}: 页面交互结果未知 ({})", err.detail),
-        )
-        .await;
+      mgr.finish_muse_tab_action(&app, &target.tab_id, activity, failed_page_phase(&err, blank)).await;
       return endpoint_error_payload(request_id, "ambiguous_mutation", true);
     }
     Err(err) => {
-      mgr
-        .record_native_muse_activity(&app, format!("{account_name}: 操作失败 ({})", err.detail))
-        .await;
+      let phase = failed_page_phase(&err, blank);
+      mgr.finish_muse_tab_action(&app, &target.tab_id, activity, phase).await;
       let owned_targets = {
         let st = state_arc.lock().await;
         st.targets_for_binding(binding_id)
@@ -2715,6 +2749,11 @@ pub(crate) fn spawn_native_muse_bridge_for_account(
     let node_id = deterministic_node_id(&account_uuid);
     let mut generation: u64 = 0;
     let mut backoff_secs: u64 = 2;
+
+    tokio::select! {
+      _ = session_mgr.wait_for_muse_route_startup(&account_uuid) => {}
+      _ = cancel_rx.changed() => return,
+    }
 
     loop {
       if *cancel_rx.borrow() {
@@ -3006,6 +3045,20 @@ pub(crate) fn spawn_native_muse_bridge_for_account(
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn activity_needs_a_real_web_document() {
+    assert_eq!(receipt_phase(&json!({"url":"about:blank"})), MuseTabPhase::Blank);
+    assert_eq!(receipt_phase(&json!({})), MuseTabPhase::Unconfirmed);
+    assert_eq!(receipt_phase(&json!({"url":"https://example.test/"})), MuseTabPhase::Confirmed);
+    assert_eq!(activity_kind("readPage"), "read");
+    assert_eq!(activity_kind("anything else"), "interact");
+    let err = PageExecErr { code: "unavailable", detail: String::new(), ambiguous: true };
+    assert_eq!(failed_page_phase(&err, true), MuseTabPhase::Blank);
+    assert_eq!(failed_page_phase(&err, false), MuseTabPhase::Unconfirmed);
+    let blocked = PageExecErr { code: "navigationBlocked", detail: String::new(), ambiguous: false };
+    assert_eq!(failed_page_phase(&blocked, true), MuseTabPhase::Failed);
+  }
 
   #[test]
   fn parse_invoke_request_supports_direct_and_wrapped_json() {

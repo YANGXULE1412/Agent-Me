@@ -1605,6 +1605,7 @@ impl SessionManager {
     let rt = &mut locked.muse_plugin_state;
     rt.observations.retain(|_, (id, _)| id != tab_id);
     rt.tab_last_used_ms.remove(tab_id);
+    rt.tab_activities.remove(tab_id);
     for list in rt.caller_tabs.values_mut() {
       list.retain(|t| t != tab_id);
     }
@@ -2090,6 +2091,7 @@ impl SessionManager {
       rt.caller_active_tab
         .insert(caller_id.to_string(), new_id.clone());
       rt.tab_last_used_ms.insert(new_id.clone(), now_ms_val);
+      rt.track_tab(caller_id, &new_id, "create", crate::builtin_browser::MuseTabPhase::Created);
       Self::apply_desktop_layout_locked(app, &locked);
       let st = Self::builtin_browser_state_from_locked(&locked);
       let _ = app.emit_to("manager", "builtin-browser-state", &st);

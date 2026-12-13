@@ -215,6 +215,7 @@ fn parse_hark_billing_summary(node: &Value) -> Option<(Option<String>, Option<u8
         let plan_value = format!("已使用 {dp}%");
         let rem = 100u8.saturating_sub(dp);
         let detail = QuotaDetail {
+          observed_at_ms: Some(crate::storage::now_ms()),
           plan_label,
           plan_value: plan_value.clone(),
           plan_subtext: format_hark_reset_iso(m.get("dailyResetsAt").and_then(|v| v.as_str())),
@@ -236,6 +237,7 @@ fn parse_hark_billing_summary(node: &Value) -> Option<(Option<String>, Option<u8
         let plan_value = format!("已使用 {mp}%");
         let rem = 100u8.saturating_sub(mp);
         let detail = QuotaDetail {
+          observed_at_ms: Some(crate::storage::now_ms()),
           plan_label,
           plan_value: plan_value.clone(),
           plan_subtext: format_hark_reset_iso(m.get("poolResetsAt").and_then(|v| v.as_str())),
@@ -301,6 +303,7 @@ fn parse_hark_billing_summary(node: &Value) -> Option<(Option<String>, Option<u8
       plan_val = format!("剩余 {}", r.round() as i64);
     }
     let detail = QuotaDetail {
+      observed_at_ms: Some(crate::storage::now_ms()),
       plan_label: plan_name.to_string(),
       plan_value: if plan_val.is_empty() {
         plan_name.to_string()

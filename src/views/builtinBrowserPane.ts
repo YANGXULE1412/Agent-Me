@@ -13,6 +13,7 @@ import type {
   BuiltinBrowserTabInfo,
   ManagerSnapshot,
   MuseBrowserPluginStatus,
+  MuseTabActivity,
 } from "../types";
 
 const BB_FORCE_PREFIX_RE = /^(?:\/(?:web|browser|浏览器)\s+|@浏览器\s*|浏览器[:：]\s*)/i;
@@ -85,6 +86,43 @@ export interface BuiltinBrowserPaneRenderOpts {
   showAutoControlToggle?: boolean;
 }
 
+const activityLabels = {
+  create: ["新建标签页", "已建标签页，等待导航"],
+  navigate: ["正在加载网页", "已加载网页"],
+  read: ["正在读取网页", "已读取网页"],
+  click: ["正在点击", "已点击"],
+  input: ["正在填写", "已填写"],
+  scroll: ["正在滚动", "已滚动"],
+  wait: ["等待页面响应", "等待结束"],
+  interact: ["正在操作网页", "已执行操作"],
+};
+
+export function renderMuseTabActivities(
+  state: ManagerSnapshot, tabs: BuiltinBrowserTabInfo[], status?: MuseBrowserPluginStatus | null,
+  now = Date.now()
+): string {
+  if (!status?.enabled || !status.tabActivities?.length) return "";
+  const rows = status.tabActivities.flatMap((item) => {
+    const index = tabs.findIndex((tab) => tab.id === item.tabId);
+    const owner = state.accounts.find((a) => a.providerId === "muse" && a.uuid === item.accountUuid);
+    if (index < 0 || owner?.authState !== "authenticated") return [];
+    const phase: MuseTabActivity["phase"] =
+      item.phase === "running" && now - item.updatedAtMs >= 30_000 ? "unconfirmed" : item.phase;
+    const action = activityLabels[item.action] ?? activityLabels.interact;
+    const label = phase === "running" ? action[0] : phase === "created" ? activityLabels.create[1]
+      : phase === "blank" ? "页面仍为空白" : phase === "failed" ? "操作失败"
+      : phase === "unconfirmed" ? "结果未确认" : action[1];
+    const name = owner.alias || "Muse";
+    const actionLabel = t("标签 {0} · {1}", index + 1, t(label));
+    const text = `${name} · ${actionLabel}`;
+    const stamp = new Date(item.updatedAtMs).toLocaleTimeString([], { hour12: false });
+    return [{ item, phase, html: `<button type="button" class="bb-task ${phase}" data-task-tab="${escapeHtml(item.tabId)}"
+      title="${escapeHtml(t("查看标签页 · {0}", text))}"><span class="bb-task-owner">${escapeHtml(name)}</span><span> · ${escapeHtml(actionLabel)}</span><time>${escapeHtml(stamp)}</time></button>` }];
+  });
+  return rows.sort((a, b) => Number(b.phase === "running") - Number(a.phase === "running")
+    || b.item.sequence - a.item.sequence).map((row) => row.html).join("");
+}
+
 export function renderBuiltinBrowserSidePane(opts: BuiltinBrowserPaneRenderOpts): string {
   const {
     state,
@@ -148,7 +186,24 @@ export function renderBuiltinBrowserSidePane(opts: BuiltinBrowserPaneRenderOpts)
   const nativeConnectedSet = new Set<string>(pluginStatus?.nativeConnectedUuids ?? []);
   const pluginRunning = Boolean(pluginStatus?.running || opts.museSharing);
   const pluginConnected = Boolean(pluginStatus?.connected || opts.museSharing);
-  const pluginHasError = Boolean(pluginStatus?.lastError && pluginCfg.enabled && !pluginConnected);
+  const activeMuse = pluginCfg.enabled && state.activeAccount?.providerId === "muse"
+    ? authedMuseAccounts.find((a) => a.uuid === state.activeAccount?.uuid)
+    : undefined;
+  const errorFor = (uuid: string) => pluginCfg.enabled && !nativeConnectedSet.has(uuid)
+    ? pluginStatus?.nativeErrors?.[uuid] : undefined;
+  const currentError = activeMuse && errorFor(activeMuse.uuid);
+  const pluginHasError = Boolean(pluginCfg.enabled && pluginStatus?.lastError && !pluginConnected);
+  const toolbarOnline = activeMuse ? nativeConnectedSet.has(activeMuse.uuid) : pluginConnected;
+  const toolbarError = activeMuse ? currentError : pluginHasError && pluginStatus?.lastError;
+  const toolbarLabel = toolbarError ? t("Muse 插件 · 连接失败")
+    : activeMuse && !toolbarOnline && pluginRunning ? t("当前账号 · 连接中")
+    : toolbarOnline ? t("Muse 插件 · {0} 在线", nativeConnectedSet.size || 1)
+    : pluginRunning ? t("Muse 插件 · 连接中") : pluginCfg.enabled ? t("Muse 插件 · 待机") : t("Muse 插件 · 已关闭");
+  const panelError = currentError === "代理隧道不可用" || currentError === "代理连接异常"
+    ? t("当前账号无法通过代理连接 Muse。请检查账号节点或系统代理，恢复后会自动重试。")
+    : currentError ? t("当前账号连接失败，原因是{0}。", t(currentError))
+    : pluginCfg.enabled && pluginStatus?.lastError
+      ? t("部分账号连接失败，可在对应账号旁单独重连。") : "";
   const nativeReadyCount = nativeConnectedSet.size;
   const activeMuseTabs = pluginStatus?.activeMuseTabs ?? 0;
 
@@ -178,8 +233,8 @@ export function renderBuiltinBrowserSidePane(opts: BuiltinBrowserPaneRenderOpts)
               ? `<button id="bb-auto-control-btn" class="wx-hdr-btn bb-direct-toggle ${autoControlEnabled ? "active" : ""}" type="button" title="${autoControlEnabled ? tHtml("关闭后仅响应 /web 或 /browser 指令，普通聊天不再自动控页") : tHtml("已关闭自动控页（仍可使用 /web 或 /browser 指令）")}">${autoControlEnabled ? tHtml("自动控页 · 开") : tHtml("自动控页 · 关")}</button>`
               : ""
           }
-          ${hasAnyMuse || pluginCfg.enabled || opts.museSharing ? `<button id="bb-muse-share" class="wx-hdr-btn bb-direct-toggle ${pluginConnected ? "is-online active" : pluginRunning ? "active" : ""}${pluginHasError ? " has-error" : ""}" type="button"
-            aria-expanded="${pluginPanelOpen}" title="${escapeHtml(pluginStatus?.lastError || pluginStatus?.lastActivity || t("Muse 原生浏览器插件（打开即自动连接）"))}"><span class="bb-plugin-dot ${pluginConnected ? "ok" : pluginHasError ? "err" : pluginRunning ? "warn" : ""}"></span>${pluginConnected ? tHtml("Muse 插件 · {0} 在线", Math.max(nativeReadyCount, 1)) : pluginRunning ? tHtml("Muse 插件 · 连接中") : pluginCfg.enabled ? tHtml("Muse 插件 · 待机") : tHtml("Muse 插件 · 已关闭")}</button>` : ""}
+          ${hasAnyMuse || pluginCfg.enabled || opts.museSharing ? `<button id="bb-muse-share" class="wx-hdr-btn bb-direct-toggle ${toolbarOnline ? "is-online active" : toolbarError ? "has-error" : pluginRunning ? "active" : ""}" type="button"
+            aria-expanded="${pluginPanelOpen}" title="${escapeHtml(toolbarError ? panelError : toolbarLabel)}"><span class="bb-plugin-dot ${toolbarOnline ? "ok" : toolbarError ? "err" : pluginRunning ? "warn" : ""}"></span>${escapeHtml(toolbarLabel)}</button>` : ""}
           ${running ? `<button id="bb-pause-btn" class="mini-btn bb-pause-btn ${paused ? "is-paused" : ""}" type="button">${paused ? tHtml("继续") : tHtml("暂停")}</button>` : ""}
           ${running ? `<button id="bb-stop-btn" class="btn danger mini-test-btn" type="button">${tHtml("停止")}</button>` : ""}
           <button id="bb-close-btn" class="wx-hdr-btn icon-only" type="button" title="${tHtml("收起内置浏览器")}">×</button>
@@ -200,6 +255,7 @@ export function renderBuiltinBrowserSidePane(opts: BuiltinBrowserPaneRenderOpts)
           <button id="bb-proxy-btn" class="wx-hdr-btn bb-icon-btn bb-proxy-btn ${proxyCustomActive ? "active" : ""}" type="button" title="${tHtml("切换内置浏览器代理（当前：{0}）", escapeHtml(proxyMode === "active_account" ? t("跟随当前账号") : proxyMode === "system" ? t("跟随系统") : proxyMode))}">${ICON_PROXY_STATUS}</button>
         </div>
       </header>
+      <div class="bb-task-strip" role="status" aria-live="polite">${renderMuseTabActivities(state, rawTabs, pluginStatus)}</div>
       ${
         pluginPanelOpen
           ? `<div id="bb-muse-plugin-panel" class="bb-muse-plugin-panel">
@@ -208,7 +264,7 @@ export function renderBuiltinBrowserSidePane(opts: BuiltinBrowserPaneRenderOpts)
                    <span class="bb-plugin-dot ${pluginConnected ? "ok" : pluginHasError ? "err" : pluginRunning ? "warn" : ""}"></span>
                    <strong class="bb-plugin-title">${tHtml("Muse 原生浏览器插件")}</strong>
                    <span class="bb-plugin-badge ${pluginConnected ? "ok" : pluginHasError ? "err" : pluginRunning ? "warn" : ""}">
-                     ${pluginConnected ? tHtml("已直连 · {0}/{1}", nativeReadyCount, Math.max(authedMuseAccounts.length, nativeReadyCount)) : pluginRunning ? tHtml("正在连接") : pluginCfg.enabled ? tHtml("待机中") : tHtml("已关闭")}
+                     ${pluginConnected ? tHtml("已直连 · {0}/{1}", nativeReadyCount, Math.max(authedMuseAccounts.length, nativeReadyCount)) : pluginHasError ? tHtml("连接失败") : pluginRunning ? tHtml("正在连接") : pluginCfg.enabled ? tHtml("待机中") : tHtml("已关闭")}
                    </span>
                  </div>
                  <div class="bb-plugin-head-actions">
@@ -244,16 +300,19 @@ export function renderBuiltinBrowserSidePane(opts: BuiltinBrowserPaneRenderOpts)
                           ${authedMuseAccounts
                             .map((acc) => {
                               const online = nativeConnectedSet.has(acc.uuid);
-                              const stateCls = online ? "bound" : pluginRunning && pluginCfg.enabled ? "connecting" : "unbound";
-                              const stateLabel = online ? tHtml("原生直连在线") : pluginRunning && pluginCfg.enabled ? tHtml("正在连接…") : tHtml("未连接");
+                              const issue = errorFor(acc.uuid);
+                              const pending = pluginRunning && pluginCfg.enabled;
+                              const stateCls = online ? "bound" : issue ? "failed" : pending ? "connecting" : "unbound";
+                              const stateLabel = online ? tHtml("原生直连在线") : issue ? escapeHtml(t(issue)) : pending ? tHtml("正在连接…") : tHtml("未连接");
                               return `
                                 <div class="bb-plugin-account-row">
                                   <span class="bb-plugin-acc-avatar">${escapeHtml((acc.alias || "M").slice(0, 1).toUpperCase())}</span>
                                   <span class="bb-plugin-acc-name" title="${escapeHtml(acc.alias)}">${escapeHtml(acc.alias)}</span>
                                   <span class="bb-plugin-acc-status ${stateCls}">
-                                    <span class="bb-plugin-dot ${online ? "ok" : pluginRunning && pluginCfg.enabled ? "warn" : ""}"></span>
+                                    <span class="bb-plugin-dot ${online ? "ok" : issue ? "err" : pending ? "warn" : ""}"></span>
                                     ${stateLabel}
                                   </span>
+                                  ${issue ? `<button type="button" class="bb-plugin-reconn-btn" data-bb-reconnect-account="${escapeHtml(acc.uuid)}" aria-label="${escapeHtml(t("重连 {0}", acc.alias))}" ${pluginBusy ? "disabled" : ""}>${tHtml("重连")}</button>` : ""}
                                 </div>
                               `;
                             })
@@ -264,9 +323,9 @@ export function renderBuiltinBrowserSidePane(opts: BuiltinBrowserPaneRenderOpts)
                </div>
 
                ${
-                 pluginStatus?.lastError
-                   ? `<div class="bb-plugin-status-line err">${escapeHtml(pluginStatus.lastError)}</div>`
-                   : pluginStatus?.lastActivity
+                 panelError
+                   ? `<div class="bb-plugin-status-line err" role="status">${escapeHtml(panelError)}</div>`
+                   : !pluginStatus?.tabActivities?.length && pluginStatus?.lastActivity
                      ? `<div class="bb-plugin-status-line ok">${escapeHtml(pluginStatus.lastActivity)}</div>`
                      : ""
                }

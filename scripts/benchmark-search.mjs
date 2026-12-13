@@ -15,7 +15,8 @@ const [bundle] = await build({
 // i18n initializes the document language when the search module loads.
 globalThis.document = { documentElement: {} };
 const source = Buffer.from(bundle.output[0].code).toString("base64");
-const { searchAllMessages } = await import(`data:text/javascript;base64,${source}`);
+const { searchAllMessages, collectDashboardAlertItems, countDashboardAlerts } =
+  await import(`data:text/javascript;base64,${source}`);
 
 const message = (id, content, createdAtMs) => ({ id, role: "user", content, createdAtMs });
 const state = {
@@ -30,6 +31,10 @@ const state = {
 };
 
 const ids = (q, limit) => searchAllMessages(state, q, limit).map((hit) => hit.msgId);
+state.groupChats[0].messages[0].senderName = "Sara";
+assert.deepEqual(ids("sara"), ["g0"]);
+assert.deepEqual(ids("cue"), ["t0", "d1", "d0"]);
+assert.deepEqual(ids("alice cue beta"), ["t0", "d1", "d0"]);
 assert.deepEqual(ids("alpha beta"), ["t0", "g0", "d0", "d1"]);
 assert.deepEqual(ids("alice", 1), ["t0"]);
 assert.deepEqual(ids("  "), []);
@@ -53,7 +58,7 @@ state.cueDirectChats[0].archivedTopics = [];
 state.cueDirectChats[0].messages = Array.from({ length: count }, (_, i) =>
   message(String(i), `Alpha \n ${"默认内容 ".repeat(24)} ${i % 200 === 0 ? "rare" : "normal"} ${i}`, i)
 );
-for (const [query, stride] of [["alpha", 1], ["rare", 200], ["missing", 0]]) {
+for (const [query, stride] of [["alpha", 1], ["rare", 200], ["missing", 0], ["alice cue rare", 200]]) {
   const expected = stride ? Array.from({ length: 24 }, (_, n) => String(count - stride * (n + 1))) : [];
   const samples = [];
   for (let i = 0; i < 18; i++) {
@@ -66,3 +71,28 @@ for (const [query, stride] of [["alpha", 1], ["rare", 200], ["missing", 0]]) {
   samples.sort((a, b) => a - b);
   console.log(`${count} messages, ${query}: median ${samples[7].toFixed(2)} ms`);
 }
+
+const alerts = {
+  providers: [{ id: "muse", enabled: true, shortName: "Muse" }, { id: "cue", enabled: false }],
+  settings: { lowQuotaAlertThresholdPct: 10 },
+  accounts: Array.from({ length: 400 }, (_, i) => ({
+    providerId: "muse", uuid: String(i), quotaPercent: i % 10 + 1, authState: "authenticated",
+  })),
+  accountErrors: [{ providerId: "muse", uuid: "9", message: "offline" }],
+};
+alerts.accounts.push({ providerId: "cue", uuid: "ignored", authState: "logged_out" });
+const recommendations = collectDashboardAlertItems(alerts);
+assert.equal(recommendations.length, 400);
+assert.equal(recommendations[9].issueType, "error");
+assert.equal(recommendations[0].replacement.uuid, "19");
+assert.equal(recommendations[19].replacement.uuid, "29");
+const samples = [];
+for (let i = 0; i < 18; i++) {
+  const start = performance.now();
+  const size = countDashboardAlerts(alerts);
+  const duration = performance.now() - start;
+  assert.equal(size, recommendations.length);
+  if (i >= 3) samples.push(duration);
+}
+samples.sort((a, b) => a - b);
+console.log(`400 accounts with alerts: badge median ${samples[7].toFixed(2)} ms`);

@@ -42,7 +42,6 @@ impl SessionManager {
             .iter()
             .any(|p| p.provider_id == a.provider_id && p.uuid == a.uuid)
         })
-        .cloned()
         .collect::<Vec<_>>();
       let total_count = all_accounts.len();
       let selected_set = account_keys.map(|keys| {
@@ -65,6 +64,7 @@ impl SessionManager {
             true
           }
         })
+        .cloned()
         .map(|mut cloned| {
           if !include_proxy {
             cloned.proxy_url = None;
@@ -111,55 +111,47 @@ impl SessionManager {
       } else {
         locked.store.proxy_pools.clone()
       };
-      let group_chats = if accounts.len() < total_count {
+      let (group_chats, cue_direct_chats) = if accounts.len() < total_count {
         let kept_keys = accounts
           .iter()
           .map(|a| (a.provider_id.clone(), a.uuid.to_ascii_lowercase()))
           .collect::<HashSet<(ProviderId, String)>>();
-        locked
+        let groups = locked
           .store
           .group_chats
           .iter()
-          .cloned()
-          .filter_map(|mut grp| {
+          .filter_map(|group| {
             let member_kept = |m: &AccountKey| -> bool {
               let base = base_account_key(m);
               base.provider_id.is_external()
                 || kept_keys.contains(&(base.provider_id, base.uuid.to_ascii_lowercase()))
             };
+            if !group.members.iter().any(|m| !m.provider_id.is_external() && member_kept(m)) {
+              return None;
+            }
+            let mut grp = group.clone();
             grp.members.retain(&member_kept);
             grp.member_roles.retain(|r| member_kept(&r.member));
             grp.thread_bindings.retain(|tb| member_kept(&tb.member));
             if grp.commander.as_ref().is_some_and(|c| !grp.members.contains(c)) {
               grp.commander = grp.members.first().cloned();
             }
-            if grp.members.iter().any(|m| !m.provider_id.is_external()) {
-              Some(grp)
-            } else {
-              None
-            }
+            Some(grp)
           })
-          .collect::<Vec<_>>()
-      } else {
-        locked.store.group_chats.to_vec()
-      };
-      let cue_direct_chats = if accounts.len() < total_count {
-        let kept_keys = accounts
-          .iter()
-          .map(|a| (a.provider_id.clone(), a.uuid.to_ascii_lowercase()))
-          .collect::<HashSet<(ProviderId, String)>>();
-        locked
+          .collect::<Vec<_>>();
+        let direct = locked
           .store
           .cue_direct_chats
           .iter()
-          .cloned()
           .filter(|c| {
             let pid = c.provider_id.clone().unwrap_or_else(ProviderId::cue);
             pid.is_external() || kept_keys.contains(&(pid, c.account_uuid.to_ascii_lowercase()))
           })
-          .collect::<Vec<_>>()
+          .cloned()
+          .collect::<Vec<_>>();
+        (groups, direct)
       } else {
-        locked.store.cue_direct_chats.to_vec()
+        (locked.store.group_chats.to_vec(), locked.store.cue_direct_chats.to_vec())
       };
       (
         accounts,
@@ -3474,20 +3466,30 @@ impl SessionManager {
     Ok(snap)
   }
 
+  pub(super) fn manual_pull_status(outcome: CloudPullOutcome, applied: usize) -> Result<String, String> {
+    if let CloudPullOutcome::Failed(reason) = outcome {
+      return Err(format!("云端快照拉取失败，已同步 {applied} 条增量变更：{reason}"));
+    }
+    Ok(if applied > 0 {
+      format!("已同步 {applied} 条最新消息与变更")
+    } else {
+      "实时消息已是最新".to_string()
+    })
+  }
+
   pub async fn self_hosted_sync_pull_events_now(
     self: &Arc<Self>,
     app: &AppHandle,
   ) -> Result<ManagerSnapshot, String> {
-    self.run_cloud_auto_pull(app, false).await;
+    let outcome = self.run_cloud_auto_pull(app, false).await;
     let applied = self.self_hosted_sync_pull_events_internal(app).await?;
+    // Incremental updates can succeed independently. Keep the snapshot failure
+    // recorded by the pull, even if there are no new events.
+    let status = Self::manual_pull_status(outcome, applied)?;
     let (save_rev, snap) = {
       let mut locked = self.inner.lock().await;
       locked.store.settings.webdav.last_sync_at_ms = now_ms();
-      locked.store.settings.webdav.last_sync_status = if applied > 0 {
-        format!("已同步 {applied} 条最新消息与变更")
-      } else {
-        "实时消息已是最新".to_string()
-      };
+      locked.store.settings.webdav.last_sync_status = status;
       locked.self_hosted_sync_status = self.self_hosted_rt.status();
       (self.bump_store_disk_revision(), Self::snapshot_from_locked(&locked))
     };

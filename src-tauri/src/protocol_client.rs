@@ -69,6 +69,10 @@ pub fn build_fresh_protocol_http_client(
     .map_err(|e| format!("初始化协议 HTTP 客户端失败: {e}"))
 }
 
+fn cached_proxy_address(key: &str) -> &str {
+  key.strip_prefix("acct:").and_then(|k| k.rsplit_once('|')).map_or(key, |(_, address)| address)
+}
+
 pub fn evict_protocol_http_client(proxy_url: Option<&url::Url>) {
   let Some(upstream) = proxy_url else {
     return;
@@ -77,7 +81,8 @@ pub fn evict_protocol_http_client(proxy_url: Option<&url::Url>) {
   if let Some(cache) = PROTOCOL_CLIENT_CACHE.get() {
     if let Ok(mut guard) = cache.lock() {
       guard.retain(|(k, _), _| {
-        k != upstream.as_str() && effective.as_ref().is_none_or(|e| k != e.as_str())
+        let address = cached_proxy_address(k);
+        address != upstream.as_str() && effective.as_ref().is_none_or(|e| address != e.as_str())
       });
     }
   }
@@ -85,10 +90,10 @@ pub fn evict_protocol_http_client(proxy_url: Option<&url::Url>) {
 
 pub fn classify_transport_hint(chain: &str, is_timeout: bool, is_connect: bool) -> Option<&'static str> {
   let lower = chain.to_ascii_lowercase();
-  if lower.contains("503") || lower.contains("tunnel") {
-    Some("代理隧道不可用，请检查账号代理或系统代理节点")
-  } else if lower.contains("407") {
+  if lower.contains("407") || lower.contains("proxy authentication required") {
     Some("代理认证失败 (HTTP 407)")
+  } else if lower.contains("503") || lower.contains("tunnel") {
+    Some("代理隧道不可用，请检查账号代理或系统代理节点")
   } else if is_timeout || lower.contains("timed out") || lower.contains("timeout") {
     Some("连接超时")
   } else if is_connect {
@@ -530,13 +535,22 @@ mod tests {
   }
 
   #[test]
+  fn route_eviction_matches_shared_and_account_scoped_clients() {
+    let route = "http://127.0.0.1:19004/";
+    assert_eq!(cached_proxy_address(route), route);
+    assert_eq!(cached_proxy_address(&format!("acct:one|{route}")), route);
+    assert_ne!(cached_proxy_address("acct:two|http://127.0.0.1:19005/"), route);
+    assert_ne!(cached_proxy_address("acct:one|direct"), route);
+  }
+
+  #[test]
   fn classify_transport_hint_identifies_proxy_tunnel_and_timeout() {
     assert_eq!(
       classify_transport_hint("hyper::Error(Connect, TunnelUnsuccessful): 503", false, true),
       Some("代理隧道不可用，请检查账号代理或系统代理节点")
     );
     assert_eq!(
-      classify_transport_hint("proxy authentication required: 407", false, true),
+      classify_transport_hint("tunnel error: proxy authentication required: 407", false, true),
       Some("代理认证失败 (HTTP 407)")
     );
     assert_eq!(

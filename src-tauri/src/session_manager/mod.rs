@@ -157,7 +157,7 @@ pub struct ManagerSnapshot {
 }
 
 impl ManagerSnapshot {
-  // Only the switch command accepts cached versions. Other callers always receive full lists.
+  // Switch replies and state events can reuse the two histories independently.
   pub(crate) fn for_account_switch(mut self, groups: Option<&str>, direct: Option<&str>) -> Self {
     if groups == Some(self.group_chats_version.as_str()) {
       self.group_chats = None;
@@ -350,6 +350,7 @@ struct AppliedDesktopLayout {
 #[cfg(desktop)]
 struct WarmDesktopEntry {
   account_key: AccountKey,
+  timezone_at_load: Option<String>,
   view_instance_id: u64,
   webview_label: String,
   popup_label: Option<String>,
@@ -365,6 +366,8 @@ struct WarmDesktopEntry {
   watcher_running: bool,
   probe_notify: Arc<tokio::sync::Notify>,
   last_used_ms: u64,
+  warmed_at_ms: u64,
+  reply_pending_until_ms: u64,
   alive_flag: Arc<AtomicBool>,
   suspended: AtomicBool,
   last_bounds: std::sync::Mutex<Option<(i32, i32, u32, u32)>>,
@@ -541,6 +544,53 @@ fn evaluate_account_quota(acc: &AccountRecord) -> AccountQuotaEval {
   }
 }
 
+#[cfg(desktop)]
+#[derive(Default)]
+struct WarmHistory(VecDeque<AccountKey>);
+
+#[cfg(desktop)]
+impl WarmHistory {
+  fn from_usage(store: &AccountsStoreFile, now: u64) -> Self {
+    let mut recent = Self::default();
+    for sample in store.usage_metrics.iter().rev().filter(|s| {
+      s.ok && s.timestamp_ms <= now && now - s.timestamp_ms <= 7 * 86_400_000
+    }).take(32) {
+      recent.0.push_front(AccountKey {
+        provider_id: sample.provider_id.clone(),
+        uuid: sample.account_uuid.clone(),
+      });
+    }
+    recent
+  }
+
+  fn record(&mut self, key: &AccountKey) {
+    if self.0.back() == Some(key) { return; }
+    if self.0.len() >= 32 { self.0.pop_front(); }
+    self.0.push_back(key.clone());
+  }
+
+  fn score(&self, account: &AccountRecord) -> usize {
+    self.0.iter().rev().enumerate()
+      .filter(|(_, key)| key.provider_id == account.provider_id && key.uuid == account.uuid)
+      .map(|(i, _)| 32 / (1 + i / 3))
+      .sum()
+  }
+
+  fn target(&self, cap: usize) -> usize {
+    // Leave space for deliberate hover/click warmups instead of filling every
+    // slot with guesses when the user normally only switches between two tabs.
+    let distinct = self.0.iter().rev().take(12).collect::<HashSet<_>>().len();
+    cap.min((distinct + 1).max(3))
+  }
+
+  fn idle_expired(last_used: u64, warmed_at: u64, now: u64, idle_ms: u64, recent: bool) -> bool {
+    // A speculative page may never be selected. Give used, recent pages one
+    // extra idle interval, without making a small pool permanently resident.
+    let limit = if last_used != 0 && recent { idle_ms.saturating_mul(2) } else { idle_ms };
+    idle_ms > 0 && now.saturating_sub(last_used.max(warmed_at)) >= limit
+  }
+}
+
 struct InnerState {
   store_path: PathBuf,
   app_data_dir: PathBuf,
@@ -551,6 +601,8 @@ struct InnerState {
   last_active_per_provider: HashMap<ProviderId, AccountKey>,
   #[cfg(desktop)]
   warm_pool: HashMap<AccountKey, WarmDesktopEntry>,
+  #[cfg(desktop)]
+  warm_history: WarmHistory,
   #[cfg(desktop)]
   prewarm_failed: HashSet<AccountKey>,
   #[cfg(desktop)]
@@ -1129,6 +1181,8 @@ pub(crate) struct PlannedAccountProxyProbe {
   pub target: PlannedProxyTarget,
 }
 
+const INITIAL_SWITCH_SEQ: u64 = 1;
+
 pub struct SessionManager {
   current_seq: Arc<AtomicU64>,
   active_view_id: Arc<AtomicU64>,
@@ -1160,7 +1214,7 @@ pub struct SessionManager {
   settings_update_seq: AtomicU64,
   #[cfg(test)]
   force_disk_write_error: AtomicBool,
-  last_emitted_snapshot_hash: AtomicU64,
+  last_emitted_snapshot: std::sync::Mutex<Option<(u64, String, String)>>,
   #[cfg_attr(not(desktop), allow(dead_code))]
   last_tray_menu_hash: AtomicU64,
   auth_sync_push_seq: AtomicU64,
@@ -1254,6 +1308,8 @@ impl SessionManager {
     #[cfg(desktop)]
     let initial_bridge_cfg = loaded.store.settings.browser_bridge.clone();
     #[cfg(desktop)]
+    let warm_history = WarmHistory::from_usage(&loaded.store, now_ms());
+    #[cfg(desktop)]
     let browser_bridge =
       crate::browser_bridge::BrowserBridgeRuntime::new(app_data_dir.clone(), initial_bridge_cfg);
     #[cfg(desktop)]
@@ -1261,7 +1317,7 @@ impl SessionManager {
     let self_hosted_rt = crate::self_hosted_sync::SelfHostedRealtimeRuntime::new();
 
     Self {
-      current_seq: Arc::new(AtomicU64::new(1)),
+      current_seq: Arc::new(AtomicU64::new(INITIAL_SWITCH_SEQ)),
       active_view_id: Arc::new(AtomicU64::new(0)),
       view_counter: AtomicU64::new(1),
       last_sync_timestamp: AtomicU64::new(0),
@@ -1290,7 +1346,7 @@ impl SessionManager {
       settings_update_seq: AtomicU64::new(0),
       #[cfg(test)]
       force_disk_write_error: AtomicBool::new(false),
-      last_emitted_snapshot_hash: AtomicU64::new(0),
+      last_emitted_snapshot: std::sync::Mutex::new(None),
       last_tray_menu_hash: AtomicU64::new(0),
       auth_sync_push_seq: AtomicU64::new(0),
       last_resume_pull_ms: AtomicU64::new(0),
@@ -1339,6 +1395,8 @@ impl SessionManager {
         last_active_per_provider: HashMap::new(),
         #[cfg(desktop)]
         warm_pool: HashMap::new(),
+        #[cfg(desktop)]
+        warm_history,
         #[cfg(desktop)]
         prewarm_failed: HashSet::new(),
         #[cfg(desktop)]
@@ -2174,7 +2232,7 @@ impl SessionManager {
       .lock()
       .unwrap_or_else(|e| e.into_inner()) = None;
     for entry in locked.warm_pool.values() {
-      if locked.in_flight_group_members.contains_key(&entry.account_key)
+      if Self::has_active_work(&locked, &entry.account_key)
         || Self::is_account_keep_ready_locked(&locked, &entry.account_key)
       {
         continue;
@@ -2243,12 +2301,7 @@ impl SessionManager {
     };
 
     #[cfg(desktop)]
-    let warm_accounts = locked
-      .warm_pool
-      .values()
-      .filter(|e| e.paint_ready && e.input_ready && e.input_ready_flag.load(Ordering::Acquire))
-      .map(|e| e.account_key.clone())
-      .collect::<Vec<_>>();
+    let mut warm_accounts = Vec::with_capacity(locked.warm_pool.len());
 
     #[cfg(not(desktop))]
     let warm_accounts = Vec::new();
@@ -2282,6 +2335,17 @@ impl SessionManager {
           provider_id: acc.provider_id.clone(),
           uuid: acc.uuid.clone(),
         };
+        #[cfg(desktop)]
+        let webview_ready = locked.warm_pool.get(&key).is_some_and(|entry| {
+          entry.timezone_at_load == acc.timezone && entry.paint_ready && entry.input_ready
+            && entry.input_ready_flag.load(Ordering::Acquire)
+        });
+        #[cfg(desktop)]
+        if webview_ready {
+          warm_accounts.push(key.clone());
+        }
+        #[cfg(not(desktop))]
+        let webview_ready = false;
         if !acc.keep_ready {
           return AccountKeepReadyStatus {
             provider_id: acc.provider_id.clone(),
@@ -2331,17 +2395,7 @@ impl SessionManager {
             true
           }
         } else {
-          #[cfg(desktop)]
-          {
-            locked
-              .warm_pool
-              .get(&key)
-              .is_some_and(|e| e.paint_ready && e.input_ready && e.input_ready_flag.load(Ordering::Acquire))
-          }
-          #[cfg(not(desktop))]
-          {
-            false
-          }
+          webview_ready
         };
         if !is_ready {
           #[cfg(desktop)]
@@ -3225,11 +3279,29 @@ impl SessionManager {
     if h == 0 { 1 } else { h }
   }
 
-  fn emit_snapshot(&self, app: &AppHandle, snap: &ManagerSnapshot) {
-    let hash = Self::compute_snapshot_hash(snap);
-    if hash != 0 && self.last_emitted_snapshot_hash.swap(hash, Ordering::AcqRel) == hash {
-      return;
+  fn prepare_snapshot_event(&self, snap: &ManagerSnapshot) -> Option<ManagerSnapshot> {
+    // Every write to ChatHistory advances its version. Hash the versions instead of
+    // walking all messages, then attach only the lists that changed.
+    let mut event = snap.clone();
+    let groups = event.group_chats.take();
+    let direct = event.cue_direct_chats.take();
+    let hash = Self::compute_snapshot_hash(&event);
+    let mut last = self.last_emitted_snapshot.lock().unwrap_or_else(|e| e.into_inner());
+    if hash != 0 && last.as_ref().is_some_and(|s| s.0 == hash) {
+      return None;
     }
+    if last.as_ref().is_none_or(|s| s.1 != event.group_chats_version) {
+      event.group_chats = groups;
+    }
+    if last.as_ref().is_none_or(|s| s.2 != event.cue_direct_chats_version) {
+      event.cue_direct_chats = direct;
+    }
+    *last = Some((hash, event.group_chats_version.clone(), event.cue_direct_chats_version.clone()));
+    Some(event)
+  }
+
+  fn emit_snapshot(&self, app: &AppHandle, snap: &ManagerSnapshot) {
+    let Some(event) = self.prepare_snapshot_event(snap) else { return };
     #[cfg(desktop)]
     {
       let tray_hash = Self::compute_tray_menu_hash(snap);
@@ -3237,7 +3309,7 @@ impl SessionManager {
         crate::refresh_tray_menu(app, snap);
       }
     }
-    Self::emit_to_shell(app, "manager-state-changed", snap);
+    Self::emit_to_shell(app, "manager-state-changed", &event);
   }
 
   fn emit_stream_delta(&self, app: &AppHandle, delta: &ChatStreamDeltaEvent) {
@@ -3282,7 +3354,7 @@ impl SessionManager {
   }
 
   pub(crate) async fn emit_current_snapshot(&self, app: &AppHandle) {
-    self.last_emitted_snapshot_hash.store(0, Ordering::Release);
+    *self.last_emitted_snapshot.lock().unwrap_or_else(|e| e.into_inner()) = None;
     let snap = self.get_snapshot().await;
     self.emit_snapshot(app, &snap);
   }
@@ -3334,12 +3406,18 @@ impl SessionManager {
     None
   }
 
+  fn reserve_startup_switch(&self) -> Option<u64> {
+    let next = INITIAL_SWITCH_SEQ + 1;
+    self.current_seq.compare_exchange(INITIAL_SWITCH_SEQ, next, Ordering::SeqCst, Ordering::SeqCst)
+      .ok().map(|_| next)
+  }
+
   pub async fn run_startup_tasks(self: &Arc<Self>, app: &AppHandle) {
     self.retry_pending_cleanups(app).await;
     #[cfg_attr(not(mobile), allow(unused_mut))]
     let mut candidate = {
       let mut locked = self.inner.lock().await;
-      if !locked.conflicts.is_empty() {
+      if !locked.conflicts.is_empty() || self.current_seq.load(Ordering::SeqCst) != INITIAL_SWITCH_SEQ {
         None
       } else if let Some(key) = locked.store.last_committed.clone() {
         let in_cleanup = locked.store.profile_cleanup_pending(&key);
@@ -3493,7 +3571,9 @@ impl SessionManager {
       self
         .self_hosted_rt
         .sync_with_config(Arc::clone(self), app.clone(), webdav_cfg);
-      self.emit_current_snapshot(app).await;
+      if candidate.is_none() {
+        self.emit_current_snapshot(app).await;
+      }
     }
 
     let mgr_sh_dirty = Arc::clone(self);
@@ -3715,11 +3795,13 @@ impl SessionManager {
 
     let had_startup_candidate = candidate.is_some();
     if let Some(key) = candidate {
-      let _ = self.switch_account_internal(app, key, true).await;
-    } else {
-      let snap = self.get_snapshot().await;
-      self.emit_snapshot(app, &snap);
+      // A click during initialization takes precedence over restoring the last page.
+      if let Some(seq) = self.reserve_startup_switch() {
+        let _ = self.switch_account_at_seq(app, key, true, seq).await;
+      }
     }
+    let snap = self.get_snapshot().await;
+    self.emit_snapshot(app, &snap);
 
     let mgr_prewarm = Arc::clone(self);
     let app_prewarm = app.clone();
@@ -4247,6 +4329,15 @@ impl SessionManager {
   }
 
   #[cfg(desktop)]
+  fn has_active_work(locked: &InnerState, key: &AccountKey) -> bool {
+    let now = now_ms();
+    locked.in_flight_group_members.get(key).copied().unwrap_or(0) > 0
+      || locked.in_flight_protocol_muse.get(key).copied().unwrap_or(0) > 0
+      || locked.warm_pool.get(key).is_some_and(|entry| entry.reply_pending_until_ms > now)
+      || (key.provider_id.is_muse() && locked.muse_plugin_state.account_running(&key.uuid, now))
+  }
+
+  #[cfg(desktop)]
   fn evict_same_proxy_group_warm_entries(
     app: &AppHandle,
     locked: &mut InnerState,
@@ -4261,7 +4352,7 @@ impl SessionManager {
         *k != keep_key
           && Self::proxy_group_for_key(locked, k) == target_group
           && locked.active_slot.as_ref().map(|s| &s.account_key) != Some(*k)
-          && locked.in_flight_group_members.get(*k).copied().unwrap_or(0) == 0
+          && !Self::has_active_work(locked, k)
           && !needs_auth_members.contains(*k)
           && !Self::is_account_keep_ready_locked(locked, k)
       })
@@ -4290,7 +4381,7 @@ impl SessionManager {
         .filter(|(k, _)| {
           Some(*k) != protect
             && locked.active_slot.as_ref().map(|s| &s.account_key) != Some(*k)
-            && locked.in_flight_group_members.get(*k).copied().unwrap_or(0) == 0
+            && !Self::has_active_work(locked, k)
             && !needs_auth_members.contains(*k)
             && !Self::is_account_keep_ready_locked(locked, k)
         })
@@ -4357,11 +4448,18 @@ impl SessionManager {
       let mut locked = self.inner.lock().await;
       let idle_reclaim_mins = locked.store.settings.idle_reclaim_mins;
       let isolate_same_proxy = locked.store.settings.isolate_same_proxy_keep_alive;
-      if locked.warm_pool.len() <= 1 && !isolate_same_proxy {
+      if locked.warm_pool.is_empty() || (idle_reclaim_mins == 0 && !isolate_same_proxy
+        && locked.warm_pool.len() <= Self::runtime_warm_pool_cap(&locked.store.settings)) {
         return;
       }
+      // Busy accounts can temporarily exceed the cap. Revisit them when their work ends.
+      let before = locked.warm_pool.len();
+      let cap = Self::runtime_warm_pool_cap(&locked.store.settings);
+      if before > cap {
+        Self::evict_warm_pool_if_needed(app, &mut locked, None, cap);
+      }
       let needs_auth_members = Self::group_needs_auth_members(&locked);
-      let mut closed_any = false;
+      let mut closed_any = locked.warm_pool.len() < before;
 
       if isolate_same_proxy {
         let mut all_entries: Vec<(AccountKey, u64)> = locked
@@ -4370,7 +4468,7 @@ impl SessionManager {
           .filter(|(k, entry)| {
             entry.paint_ready
               && locked.active_slot.as_ref().map(|s| &s.account_key) != Some(*k)
-              && locked.in_flight_group_members.get(*k).copied().unwrap_or(0) == 0
+              && !Self::has_active_work(&locked, k)
               && !needs_auth_members.contains(*k)
               && !Self::is_account_keep_ready_locked(&locked, k)
           })
@@ -4408,29 +4506,30 @@ impl SessionManager {
         }
       }
 
-      if idle_reclaim_mins > 0 && !self.persistent_keep_alive_enabled() {
+      if idle_reclaim_mins > 0 {
         let idle_ms = (idle_reclaim_mins as u64) * 60_000;
-        let mut candidates: Vec<(AccountKey, u64)> = locked
+        let mut candidates: Vec<(AccountKey, u64, u64)> = locked
           .warm_pool
           .iter()
           .filter(|(k, entry)| {
             entry.paint_ready
-              && entry.last_used_ms > 0
-              && now.saturating_sub(entry.last_used_ms) >= idle_ms
+              && WarmHistory::idle_expired(entry.last_used_ms, entry.warmed_at_ms, now, idle_ms, false)
               && locked.active_slot.as_ref().map(|s| &s.account_key) != Some(*k)
-              && locked.in_flight_group_members.get(*k).copied().unwrap_or(0) == 0
+              && !Self::has_active_work(&locked, k)
               && !needs_auth_members.contains(*k)
               && !Self::is_account_keep_ready_locked(&locked, k)
           })
-          .map(|(k, entry)| (k.clone(), entry.last_used_ms))
+          .map(|(k, entry)| (k.clone(), entry.last_used_ms, entry.warmed_at_ms))
           .collect();
-        candidates.sort_by_key(|(_, last_used)| *last_used);
-        let keep_recent = 4usize
-          .min(Self::effective_max_warm_views(&locked.store.settings))
+        candidates.sort_by_key(|(_, last_used, _)| *last_used);
+        let keep_recent = locked.warm_history.target(4)
+          .min(cap)
           .min(locked.warm_pool.len());
-        for (victim, _) in candidates {
-          if locked.warm_pool.len() <= keep_recent {
-            break;
+        for (victim, last_used, warmed_at) in candidates {
+          if locked.warm_pool.len() <= keep_recent
+            && !WarmHistory::idle_expired(last_used, warmed_at, now, idle_ms, true)
+          {
+            continue;
           }
           if let Some(entry) = locked.warm_pool.remove(&victim) {
             Self::close_warm_entry(app, entry);
@@ -4833,10 +4932,10 @@ impl SessionManager {
     };
     let hide_all_for_modal = locked.modal_active || right_phys <= 1 || wv_height_phys <= 1;
     let all_suspended_match = || locked.warm_pool.values().all(|entry| {
-      let keep_ready_bg = !hide_all_for_modal
-        && Self::is_account_keep_ready_locked(locked, &entry.account_key);
+      let busy = Self::has_active_work(locked, &entry.account_key);
+      let keep_ready_bg = busy || Self::is_account_keep_ready_locked(locked, &entry.account_key);
       if hide_all_for_modal {
-        entry.suspended.load(Ordering::Acquire)
+        entry.suspended.load(Ordering::Acquire) != busy
       } else {
         let keep_vis = if bb_phys.is_some() {
           bb_shows_left_active && Some(&entry.webview_label) == active_committed_label.as_ref()
@@ -4844,10 +4943,7 @@ impl SessionManager {
           Some(&entry.webview_label) == active_committed_label.as_ref()
             || (stage_loading_behind && Some(&entry.webview_label) == active_loading_label.as_ref())
         };
-        let keep_grp = bb_phys.is_none()
-          && group_work_behind
-          && locked.in_flight_group_members.contains_key(&entry.account_key);
-        if keep_grp || keep_vis || keep_ready_bg {
+        if keep_vis || keep_ready_bg {
           !entry.suspended.load(Ordering::Acquire)
         } else {
           entry.suspended.load(Ordering::Acquire)
@@ -4892,9 +4988,10 @@ impl SessionManager {
           if is_active {
             Self::set_entry_input_frozen_if_needed(&wv, entry, locked.modal_active);
           }
-          Self::set_entry_low_memory_if_needed(&wv, entry, true);
-          if !entry.suspended.swap(true, Ordering::AcqRel) {
-            let _ = wv.eval("window.__maamSetSuspended && window.__maamSetSuspended(true)");
+          let suspend = !Self::has_active_work(locked, &entry.account_key);
+          Self::set_entry_low_memory_if_needed(&wv, entry, suspend);
+          if entry.suspended.swap(suspend, Ordering::AcqRel) != suspend {
+            let _ = wv.eval(format!("window.__maamSetSuspended && window.__maamSetSuspended({suspend})"));
           }
         }
       }
@@ -4922,7 +5019,8 @@ impl SessionManager {
         if shown_left_label == Some(entry.webview_label.as_str()) {
           continue;
         }
-        let keep_ready_bg = Self::is_account_keep_ready_locked(locked, &entry.account_key);
+        let keep_ready_bg = Self::is_account_keep_ready_locked(locked, &entry.account_key)
+          || Self::has_active_work(locked, &entry.account_key);
         if let Some(wv) = app.get_webview(&entry.webview_label) {
           Self::hide_warm_entry_if_needed(&wv, entry);
           #[cfg(target_os = "macos")]
@@ -5012,7 +5110,7 @@ impl SessionManager {
       let is_loading_fg =
         stage_loading_behind && Some(&entry.webview_label) == active_loading_label.as_ref();
       let keep_ready_bg = Self::is_account_keep_ready_locked(locked, &entry.account_key);
-      let keep_awake = (group_work_behind && locked.in_flight_group_members.contains_key(&entry.account_key))
+      let keep_awake = Self::has_active_work(locked, &entry.account_key)
         || is_loading_fg
         || keep_ready_bg;
       if let Some(wv) = app.get_webview(&entry.webview_label) {
@@ -5921,21 +6019,26 @@ impl SessionManager {
       .await?;
     }
 
-    if proxy_changed {
-      if let Err(err) = Self::resolve_account_effective_proxy_strict(&candidate_store, &updated) {
-        #[cfg(desktop)]
-        if needs_singbox_sync {
-          let _ = crate::singbox_sidecar::sync_runtime(
-            app,
-            &prev_pools,
-            &prev_relay,
-            &prev_accounts,
-          )
-          .await;
+    let updated_proxy = if proxy_changed {
+      match Self::resolve_account_effective_proxy_strict(&candidate_store, &updated) {
+        Ok(proxy) => proxy,
+        Err(err) => {
+          #[cfg(desktop)]
+          if needs_singbox_sync {
+            let _ = crate::singbox_sidecar::sync_runtime(
+              app,
+              &prev_pools,
+              &prev_relay,
+              &prev_accounts,
+            )
+            .await;
+          }
+          return Err(redact_proxy_credentials_in_text(&err));
         }
-        return Err(redact_proxy_credentials_in_text(&err));
       }
-    }
+    } else {
+      None
+    };
 
     let (next_keep_ready_gen, my_edit_rev, save_rev) = {
       let mut locked = self.inner.lock().await;
@@ -6024,6 +6127,11 @@ impl SessionManager {
     if proxy_changed {
       #[cfg(desktop)]
       Self::collect_and_sync_all_pool_routes_awaited(&candidate_store.proxy_pools, &candidate_store.accounts).await;
+      // A pool keeps its local address across node changes. Do not reuse a
+      // keep-alive connection established through the previous node.
+      if updated.proxy_pool_id.is_some() {
+        crate::protocol_client::evict_protocol_http_client(updated_proxy.as_ref());
+      }
     }
 
     let mut locked = self.inner.lock().await;
@@ -6038,6 +6146,13 @@ impl SessionManager {
     let final_acc = locked.store.accounts[index].clone();
     let is_authed = final_acc.auth_state == AuthState::Authenticated;
     let was_active = locked.active_slot.as_ref().is_some_and(|slot| slot.account_key == key);
+
+    #[cfg(desktop)]
+    if proxy_changed && final_acc.provider_id.is_muse() {
+      // Switching the pool only affects new connections. Reopen the existing
+      // channel after the new account binding has been saved and applied.
+      self.restart_muse_bridges_locked(app, &mut locked, [uuid.as_str()], true);
+    }
 
     #[cfg(desktop)]
     if lightweight_changed && final_acc.lightweight_chat {
@@ -6166,6 +6281,21 @@ impl SessionManager {
     source: &str,
   ) -> Result<Vec<SubscriptionNode>, String> {
     crate::singbox_sidecar::fetch_subscription_nodes(source).await
+  }
+
+  #[cfg(desktop)]
+  fn pool_route_changed(old: &ProxyPool, new: &ProxyPool, pinned: Option<&str>) -> bool {
+    if old.bypass_tun != new.bypass_tun || old.dynamic_rotating != new.dynamic_rotating {
+      return true;
+    }
+    let Some(id) = pinned.filter(|s| !s.is_empty()) else {
+      return old.proxies != new.proxies || old.subscription_nodes != new.subscription_nodes;
+    };
+    if let Some(address) = id.strip_prefix("manual:") {
+      return old.proxies.iter().any(|p| p == address) != new.proxies.iter().any(|p| p == address);
+    }
+    old.subscription_nodes.iter().find(|n| n.id == id)
+      != new.subscription_nodes.iter().find(|n| n.id == id)
   }
 
   #[allow(clippy::too_many_arguments)]
@@ -6325,6 +6455,8 @@ impl SessionManager {
     let bypass_warning = crate::singbox_sidecar::take_last_bypass_warning();
 
     let mut affected_keys = Vec::new();
+    #[cfg(desktop)]
+    let mut changed_muse_ids = Vec::new();
     let mut final_invalid_pinned_aliases = invalid_pinned_aliases;
     let (prev_pool, prev_bindings) = {
       let mut locked = self.inner.lock().await;
@@ -6353,6 +6485,10 @@ impl SessionManager {
       };
       let relay_uses_pool = locked.store.settings.relay_proxy.enabled
         && locked.store.settings.relay_proxy.pool_id.as_deref() == Some(resolved_id.as_str());
+      #[cfg(desktop)]
+      let relay_node = locked.store.settings.relay_proxy.node_id.clone();
+      #[cfg(desktop)]
+      let pool_changed = prev_pool.as_ref().is_none_or(|old| Self::pool_route_changed(old, &pool_template, None));
       let mut prev_bindings = Vec::new();
       final_invalid_pinned_aliases.clear();
       for acc in &mut locked.store.accounts {
@@ -6368,6 +6504,15 @@ impl SessionManager {
         let should_bind = target_set.contains(&key_tuple);
         let was_bound = acc.proxy_pool_id.as_deref() == Some(resolved_id.as_str());
         let relay_uses_this_pool = acc.proxy_via_relay && relay_uses_pool;
+        #[cfg(desktop)]
+        if acc.provider_id.is_muse() && (was_bound || should_bind || relay_uses_this_pool) {
+          let pin = if relay_uses_this_pool { relay_node.as_deref() } else { acc.proxy_pool_node_id.as_deref() };
+          if was_bound != should_bind || (pool_changed && prev_pool.as_ref().is_none_or(|old| {
+            pin.is_none() || Self::pool_route_changed(old, &pool_template, pin)
+          })) {
+            changed_muse_ids.push(acc.uuid.clone());
+          }
+        }
         if should_bind {
           let mut changed = false;
           if !was_bound {
@@ -6523,6 +6668,8 @@ impl SessionManager {
       for u in &evict_urls {
         crate::protocol_client::evict_protocol_http_client(u.as_ref());
       }
+      #[cfg(desktop)]
+      self.restart_muse_bridges_locked(app, &mut locked, changed_muse_ids.iter().map(String::as_str), true);
 
       #[cfg(desktop)]
       let rebuild = {
@@ -6716,6 +6863,9 @@ impl SessionManager {
 
     #[cfg(desktop)]
     {
+      if final_acc.provider_id.is_muse() {
+        self.restart_muse_bridges_locked(app, &mut locked, [uuid.as_str()], true);
+      }
       let native_stage = Self::uses_native_direct_stage(&final_acc);
       let was_active = locked
         .active_slot
@@ -6808,6 +6958,7 @@ impl SessionManager {
       let prev_relay = locked.store.settings.relay_proxy.clone();
       let prev_accounts = locked.store.accounts.clone();
       locked.store.proxy_pools.retain(|p| p.id != pool_id);
+      let relay_removed = prev_relay.enabled && prev_relay.pool_id.as_deref() == Some(pool_id);
       if locked.store.settings.relay_proxy.pool_id.as_deref() == Some(pool_id) {
         locked.store.settings.relay_proxy.pool_id = None;
         locked.store.settings.relay_proxy.node_id = None;
@@ -6827,6 +6978,11 @@ impl SessionManager {
         if acc.proxy_pool_id.as_deref() == Some(pool_id) {
           acc.proxy_pool_id = None;
           acc.proxy_pool_node_id = None;
+          affected_keys.push(AccountKey {
+            provider_id: acc.provider_id.clone(),
+            uuid: acc.uuid.clone(),
+          });
+        } else if relay_removed && acc.proxy_via_relay {
           affected_keys.push(AccountKey {
             provider_id: acc.provider_id.clone(),
             uuid: acc.uuid.clone(),
@@ -6872,6 +7028,8 @@ impl SessionManager {
       self.mark_store_dirty();
       #[cfg(desktop)]
       let rebuild = {
+        let ids = affected_keys.iter().filter(|key| key.provider_id.is_muse()).map(|key| key.uuid.as_str());
+        self.restart_muse_bridges_locked(app, &mut locked, ids, true);
         let mut target: Option<(AccountRecord, PathBuf, u64, u64)> = None;
         let active_key_opt = locked.active_slot.as_ref().map(|s| s.account_key.clone());
         for key in &affected_keys {
@@ -7065,6 +7223,10 @@ impl SessionManager {
       }
       #[cfg(desktop)]
       let rebuild = {
+        if prev_cfg != locked.store.settings.relay_proxy {
+          let ids = affected_keys.iter().filter(|key| key.provider_id.is_muse()).map(|key| key.uuid.as_str());
+          self.restart_muse_bridges_locked(app, &mut locked, ids, true);
+        }
         let mut target: Option<(AccountRecord, PathBuf, u64, u64)> = None;
         let active_key_opt = locked.active_slot.as_ref().map(|s| s.account_key.clone());
         for key in &affected_keys {
@@ -7424,6 +7586,8 @@ impl SessionManager {
   pub async fn check_accounts_proxy_health(
     &self,
     raw_provider: &str,
+    account_uuid: Option<&str>,
+    verify_direct: bool,
   ) -> Result<Vec<AccountProxyHealthResult>, String> {
     use futures_util::stream::{self, StreamExt};
 
@@ -7439,10 +7603,12 @@ impl SessionManager {
         .store
         .accounts
         .iter()
-        .filter(|a| a.provider_id == provider_id)
+        .filter(|a| a.provider_id == provider_id && account_uuid.is_none_or(|id| id == a.uuid))
         .cloned()
         .collect::<Vec<_>>();
-      let pools = locked.store.proxy_pools.clone();
+      let pools = locked.store.proxy_pools.iter()
+        .filter(|p| account_uuid.is_none() || accs.iter().any(|a| a.proxy_pool_id.as_ref() == Some(&p.id)))
+        .cloned().collect::<Vec<_>>();
       let relay_on = locked.store.settings.relay_proxy.enabled;
       let needs_sb = accs.iter().any(|acc| {
         (acc.proxy_via_relay && relay_on)
@@ -7486,7 +7652,7 @@ impl SessionManager {
       }
     }
 
-    let (planned, unique_proxies) = Self::plan_account_proxy_health_probes(
+    let (mut planned, unique_proxies) = Self::plan_account_proxy_health_probes(
       &accounts,
       &pools,
       &sb_nodes_by_pool,
@@ -7494,6 +7660,14 @@ impl SessionManager {
       &chained_by_uuid,
       &active_urls_by_uuid,
     );
+    // A post-switch check must not report a different pool member's success.
+    if account_uuid.is_some() {
+      for item in &mut planned {
+        if let PlannedProxyTarget::Pool { probe_urls, .. } = &mut item.target {
+          probe_urls.truncate(1);
+        }
+      }
+    }
 
     let probe_results: Vec<(String, (bool, Option<u64>, String))> = stream::iter(unique_proxies)
       .map(|proxy| {
@@ -7658,6 +7832,24 @@ impl SessionManager {
           });
         }
         PlannedProxyTarget::None => {
+          if verify_direct && account_uuid.is_some() && accounts.iter().any(|a| {
+            a.uuid == item.uuid && a.proxy_pool_id.is_none() && a.proxy_url.is_none() && !a.proxy_via_relay
+          }) {
+            let (ok, latency_ms, message) = match platform::test_account_proxy(&entry_url, "").await {
+              Ok(r) => (r.ok, Some(r.latency_ms), r.message),
+              Err(e) => (false, None, e),
+            };
+            out.push(AccountProxyHealthResult {
+              provider_id: item.provider_id,
+              uuid: item.uuid,
+              configured: false,
+              ok,
+              latency_ms,
+              message: redact_proxy_credentials_in_text(&message),
+              route_label: None,
+            });
+            continue;
+          }
           out.push(AccountProxyHealthResult {
             provider_id: item.provider_id,
             uuid: item.uuid,
@@ -8609,10 +8801,7 @@ impl SessionManager {
         crate::protocol_muse::sync_muse_priority_account_pool_key_gen(&uuid, next_gen, None, None);
         #[cfg(desktop)]
         {
-          if let Some(tx) = locked.muse_plugin_state.native_bridges.remove(&uuid) {
-            let _ = tx.send(true);
-          }
-          locked.muse_plugin_state.native_connected_uuids.remove(&uuid);
+          locked.muse_plugin_state.stop_bridge(&uuid);
         }
       }
       crate::cookie_vault::remove_account_cookies(&locked.app_data_dir, &key);
@@ -9798,10 +9987,7 @@ impl SessionManager {
         crate::protocol_muse::sync_muse_priority_account_pool_key_gen(&uuid, logout_gen, None, None);
         #[cfg(desktop)]
         {
-          if let Some(tx) = locked.muse_plugin_state.native_bridges.remove(&uuid) {
-            let _ = tx.send(true);
-          }
-          locked.muse_plugin_state.native_connected_uuids.remove(&uuid);
+          locked.muse_plugin_state.stop_bridge(&uuid);
         }
       }
       crate::cookie_vault::remove_account_cookies(&locked.app_data_dir, &key);
@@ -10090,7 +10276,7 @@ impl SessionManager {
           for (k, _) in entries {
             let group = Self::proxy_group_for_key(&locked, &k);
             if !seen_groups.insert(group)
-              && locked.in_flight_group_members.get(&k).copied().unwrap_or(0) == 0
+              && !Self::has_active_work(&locked, &k)
               && !needs_auth_members.contains(&k)
             {
               if let Some(entry) = locked.warm_pool.remove(&k) {

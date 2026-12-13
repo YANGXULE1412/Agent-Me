@@ -459,6 +459,7 @@ fn build_cue_quota(
           format!("余 {left_i} 积分")
         };
         let detail = QuotaDetail {
+          observed_at_ms: Some(crate::storage::now_ms()),
           plan_label: "免费额度".to_string(),
           plan_value: plan_value.clone(),
           plan_subtext: Some(format!("剩余 {left_i}")),
@@ -547,6 +548,7 @@ fn build_cue_quota(
       (None, None, None)
     };
     let detail = QuotaDetail {
+      observed_at_ms: Some(crate::storage::now_ms()),
       plan_label,
       plan_value: plan_value.clone(),
       plan_subtext: Some(format!("余 {rem_i}/{cap_i} 积分")),
@@ -577,6 +579,7 @@ fn build_cue_quota(
     (format!("余 {rem_i} 积分"), None, None)
   };
   let detail = QuotaDetail {
+    observed_at_ms: Some(crate::storage::now_ms()),
     plan_label,
     plan_value: plan_value.clone(),
     plan_subtext: Some(format!("剩余 {rem_i} 积分")),

@@ -401,6 +401,10 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
   private var consecutiveLoggedOutCount = 0
   private var capturedTypedIdentity: String = ""
   private var probeTimer: Timer?
+  private var probeGeneration: UInt64 = 0
+  private var probeBusyUntil: TimeInterval = 0
+  private var nextRoutineProbe: TimeInterval = 0
+  private var memoryWarningUntil: TimeInterval = 0
   private var staleResetDone = false
   private var hasConfirmedAuth = false
 
@@ -441,15 +445,21 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
     bindSessionSpec(currentSpec)
   }
 
+  override func didReceiveMemoryWarning() {
+    super.didReceiveMemoryWarning()
+    memoryWarningUntil = ProcessInfo.processInfo.systemUptime + 60
+  }
+
   deinit {
     probeTimer?.invalidate()
     AccountSessionCoordinator.shared.detachController(self)
   }
 
   private func setupUI() {
-    view.backgroundColor = .systemBackground
+    let chrome = AccountSessionPlugin.shellBackgroundColor()
+    view.backgroundColor = chrome
 
-    headerView.backgroundColor = .secondarySystemBackground
+    headerView.backgroundColor = chrome
     headerView.translatesAutoresizingMaskIntoConstraints = false
     view.addSubview(headerView)
 
@@ -487,7 +497,7 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
     popupContainer.translatesAutoresizingMaskIntoConstraints = false
     view.addSubview(popupContainer)
 
-    popupHeader.backgroundColor = .tertiarySystemBackground
+    popupHeader.backgroundColor = chrome
     popupHeader.translatesAutoresizingMaskIntoConstraints = false
     popupContainer.addSubview(popupHeader)
 
@@ -505,6 +515,11 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
     popupWebSlot.translatesAutoresizingMaskIntoConstraints = false
     popupContainer.addSubview(popupWebSlot)
 
+    for button in [backButton, reloadButton, popupCloseButton] {
+      button.heightAnchor.constraint(greaterThanOrEqualToConstant: 44).isActive = true
+      button.widthAnchor.constraint(greaterThanOrEqualToConstant: 44).isActive = true
+    }
+
     NSLayoutConstraint.activate([
       headerView.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
       headerView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
@@ -516,10 +531,10 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
       separator.bottomAnchor.constraint(equalTo: headerView.bottomAnchor),
       separator.heightAnchor.constraint(equalToConstant: 0.5),
 
-      backButton.leadingAnchor.constraint(equalTo: headerView.leadingAnchor, constant: 12),
+      backButton.leadingAnchor.constraint(equalTo: headerView.safeAreaLayoutGuide.leadingAnchor, constant: 12),
       backButton.centerYAnchor.constraint(equalTo: headerView.centerYAnchor),
 
-      reloadButton.trailingAnchor.constraint(equalTo: headerView.trailingAnchor, constant: -12),
+      reloadButton.trailingAnchor.constraint(equalTo: headerView.safeAreaLayoutGuide.trailingAnchor, constant: -12),
       reloadButton.centerYAnchor.constraint(equalTo: headerView.centerYAnchor),
 
       spinner.trailingAnchor.constraint(equalTo: reloadButton.leadingAnchor, constant: -8),
@@ -543,13 +558,13 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
       popupHeader.topAnchor.constraint(equalTo: popupContainer.topAnchor),
       popupHeader.leadingAnchor.constraint(equalTo: popupContainer.leadingAnchor),
       popupHeader.trailingAnchor.constraint(equalTo: popupContainer.trailingAnchor),
-      popupHeader.heightAnchor.constraint(equalToConstant: 40),
+      popupHeader.heightAnchor.constraint(equalToConstant: 44),
 
-      popupDomainLabel.leadingAnchor.constraint(equalTo: popupHeader.leadingAnchor, constant: 12),
+      popupDomainLabel.leadingAnchor.constraint(equalTo: popupHeader.safeAreaLayoutGuide.leadingAnchor, constant: 12),
       popupDomainLabel.centerYAnchor.constraint(equalTo: popupHeader.centerYAnchor),
       popupDomainLabel.trailingAnchor.constraint(lessThanOrEqualTo: popupCloseButton.leadingAnchor, constant: -8),
 
-      popupCloseButton.trailingAnchor.constraint(equalTo: popupHeader.trailingAnchor, constant: -12),
+      popupCloseButton.trailingAnchor.constraint(equalTo: popupHeader.safeAreaLayoutGuide.trailingAnchor, constant: -12),
       popupCloseButton.centerYAnchor.constraint(equalTo: popupHeader.centerYAnchor),
 
       popupWebSlot.topAnchor.constraint(equalTo: popupHeader.bottomAnchor),
@@ -564,6 +579,9 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
       persistLegacyCookiesIfNeeded()
     }
     currentSpec = spec
+    probeGeneration &+= 1
+    probeBusyUntil = 0
+    nextRoutineProbe = 0
     committedSent = false
     consecutiveLoggedOutCount = 0
     capturedTypedIdentity = ""
@@ -677,7 +695,7 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
     }
 
     probeTimer = Timer.scheduledTimer(withTimeInterval: 1.1, repeats: true) { [weak self] _ in
-      self?.runProbeTick()
+      self?.runProbeTick(routine: true)
     }
   }
 
@@ -799,6 +817,10 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
 
   func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
     guard webView === mainWebView else { return }
+    // A callback from the previous document cannot confirm this navigation.
+    probeGeneration &+= 1
+    probeBusyUntil = 0
+    nextRoutineProbe = 0
     guard let url = webView.url, url.absoluteString != "about:blank" else { return }
     if !committedSent && AccountSessionCoordinator.shared.hostMatchesAllowed(url, allowedHosts: currentSpec.allowedHosts) {
       committedSent = true
@@ -932,14 +954,21 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
     }
   }
 
-  private func runProbeTick() {
+  private func runProbeTick(routine: Bool = false) {
     let spec = currentSpec
-    guard AccountSessionCoordinator.shared.isCurrent(spec.switchSeq, spec.viewInstanceId) else {
-      return
-    }
+    let now = ProcessInfo.processInfo.systemUptime
+    guard let main = mainWebView, UIApplication.shared.applicationState == .active,
+          AccountSessionCoordinator.shared.isCurrent(spec.switchSeq, spec.viewInstanceId),
+          now >= probeBusyUntil else { return }
+    if routine && popupWebView == nil && now < nextRoutineProbe { return }
+    probeGeneration &+= 1
+    let generation = probeGeneration
+    probeBusyUntil = now + 5
+    nextRoutineProbe = 0
     if let popup = popupWebView, !popupContainer.isHidden {
-      popup.evaluateJavaScript(Self.identityProbeJs) { [weak self] result, _ in
-        guard let self = self,
+      popup.evaluateJavaScript(Self.identityProbeJs) { [weak self, weak popup] result, _ in
+        guard let self = self, let popup = popup, self.popupWebView === popup,
+              self.probeGeneration == generation,
               let jsonStr = result as? String,
               let data = jsonStr.data(using: .utf8),
               let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
@@ -955,8 +984,9 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
       }
     }
 
-    mainWebView?.evaluateJavaScript(Self.identityProbeJs) { [weak self] result, _ in
-      guard let self = self else { return }
+    main.evaluateJavaScript(Self.identityProbeJs) { [weak self] result, _ in
+      guard let self = self, self.probeGeneration == generation else { return }
+      self.probeBusyUntil = 0
       guard AccountSessionCoordinator.shared.isCurrent(spec.switchSeq, spec.viewInstanceId),
             let jsonStr = result as? String,
             let data = jsonStr.data(using: .utf8),
@@ -972,6 +1002,10 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
       let stale = (dict["staleSession"] as? Bool) ?? false
 
       if isAuth {
+        if self.hasConfirmedAuth && self.consecutiveLoggedOutCount == 0 && self.popupWebView == nil {
+          let current = ProcessInfo.processInfo.systemUptime
+          self.nextRoutineProbe = current + (current < self.memoryWarningUntil ? 8 : 4)
+        }
         self.hasConfirmedAuth = true
         self.consecutiveLoggedOutCount = 0
         self.staleResetDone = false
@@ -1066,6 +1100,7 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
     };
     const saveDetail = (detail) => {
       if (!detail || !detail.planLabel) return;
+      detail.observedAtMs = Date.now();
       window.__maamQuotaDetail = detail;
       try { localStorage.setItem('__maam_cached_quota_detail_v2__', JSON.stringify(detail)); } catch (_) {}
       const rem = typeof detail.planUsedPercent === 'number' ? Math.max(0, Math.min(100, 100 - detail.planUsedPercent)) : null;

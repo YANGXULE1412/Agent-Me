@@ -22,6 +22,7 @@ export function resolveQuotaState(acc: AccountRecord): {
   status: QuotaStatus;
   label: string;
   extraDepleted: boolean;
+  usingExtra?: boolean;
 } {
   if (acc.quotaDetail) {
     const d = acc.quotaDetail;
@@ -36,9 +37,7 @@ export function resolveQuotaState(acc: AccountRecord): {
       ((planUsed !== null && planUsed >= 85) ||
         planVal.includes("偏低") ||
         planVal.includes("LOW"));
-    const hasExtra = Boolean(
-      d.extraLabel || d.extraValue || d.extraUsedPercent !== null
-    );
+    const hasExtra = Boolean(d.extraLabel || d.extraValue || typeof d.extraUsedPercent === "number");
     const extraUsed = d.extraUsedPercent;
     const extraVal = d.extraValue || "";
     const extraDepleted =
@@ -82,9 +81,9 @@ export function resolveQuotaState(acc: AccountRecord): {
         return { status: "critical", label: t("用尽"), extraDepleted };
       }
       if (extraLow) {
-        return { status: "low", label: t("偏低"), extraDepleted };
+        return { status: "low", label: t("偏低"), extraDepleted, usingExtra: true };
       }
-      return { status: "extra", label: t("用额外"), extraDepleted };
+      return { status: "extra", label: t("用额外"), extraDepleted, usingExtra: true };
     }
     if (planLow) {
       if (!hasExtra || extraDepleted) {
@@ -128,7 +127,7 @@ export function scoreAccountAvailability(
       return { tier: 6, score: 100, available: true };
     }
     const extraIsCap = Boolean(d.extraLabel && /月|周|monthly|weekly/i.test(d.extraLabel));
-    if (q.status === "extra") {
+    if (q.usingExtra) {
       const extraRem =
         typeof d.extraUsedPercent === "number" ? Math.max(0, 100 - d.extraUsedPercent) : 50;
       return { tier: 2, score: 200 + extraRem, available: true };
@@ -183,7 +182,7 @@ export function formatShortExtraText(
   if (
     !detail.extraLabel &&
     !detail.extraValue &&
-    detail.extraUsedPercent === null
+    typeof detail.extraUsedPercent !== "number"
   ) {
     return null;
   }
@@ -199,7 +198,7 @@ export function formatShortExtraText(
   const parsed = splitQuotaValue(detail.extraValue ?? "");
   const pctPart =
     typeof detail.extraUsedPercent === "number"
-      ? `${detail.extraUsedPercent}%`
+      ? t("已用 {0}%", detail.extraUsedPercent)
       : tBackend(parsed.main.replace(/^已使用\s*/, "").trim());
   const rawNote = parsed.note
     ? parsed.note
@@ -291,19 +290,30 @@ export function formatCookieExpiry(acc: AccountRecord): CookieExpiryDisplay | nu
   return null;
 }
 
+export function quotaDetailDisplay(
+  detail: QuotaDetail,
+  state: ReturnType<typeof resolveQuotaState>
+) {
+  const used = state.usingExtra ? detail.extraUsedPercent : detail.planUsedPercent;
+  return {
+    label: tBackend(state.usingExtra ? detail.extraLabel || t("额外额度") : detail.planLabel),
+    remainingPct: typeof used === "number" ? Math.max(0, Math.min(100, Math.round(100 - used))) : null,
+    secondary: state.usingExtra
+      ? t("{0} 100% · 已耗尽", tBackend(detail.planLabel))
+      : formatShortExtraText(detail, state.extraDepleted),
+  };
+}
+
 export function renderQuotaDetailPanel(
   detail: QuotaDetail,
-  status: QuotaStatus,
-  extraDepleted: boolean
+  state: ReturnType<typeof resolveQuotaState>
 ): string {
-  const remPct =
-    typeof detail.planUsedPercent === "number"
-      ? Math.max(0, Math.min(100, Math.round(100 - detail.planUsedPercent)))
-      : null;
+  const { status } = state;
+  const { label, remainingPct: remPct, secondary: shortExtra } = quotaDetailDisplay(detail, state);
   const shortVal =
     remPct !== null
       ? t("余 {0}%", remPct)
-      : tBackend(splitQuotaValue(detail.planValue).main);
+      : tBackend(splitQuotaValue(state.usingExtra ? detail.extraValue || "—" : detail.planValue).main);
   const barTone: QuotaStatus =
     remPct !== null
       ? remPct <= 0
@@ -319,8 +329,7 @@ export function renderQuotaDetailPanel(
 
   const rawReset = tBackend(detail.planSubtext ?? "");
   const shortReset = formatShortResetText(detail.planSubtext ?? null);
-  const shortExtra = formatShortExtraText(detail, extraDepleted);
-  const fullExtraTitle = [
+  const fullExtraTitle = state.usingExtra ? shortExtra || "" : [
     detail.extraLabel ? tBackend(detail.extraLabel) : "",
     detail.extraValue ? tBackend(detail.extraValue) : "",
     detail.extraSubtext ? tBackend(detail.extraSubtext) : "",
@@ -340,7 +349,7 @@ export function renderQuotaDetailPanel(
 
   return `
     <div class="quota-compact-main">
-      <span class="quota-plan-label ${barTone}">${escapeHtml(tBackend(detail.planLabel))}</span>
+      <span class="quota-plan-label ${barTone}">${escapeHtml(label)}</span>
       ${barHtml}
       <span class="quota-val ${barTone}">${escapeHtml(shortVal)}</span>
     </div>
@@ -425,7 +434,7 @@ export function formatCompactSidebarReset(raw: string | null): string {
 export function buildSidebarQuotaSummary(
   acc: AccountRecord,
   presence: { state: AccountPresenceState; label: string; resetText: string },
-  quotaState: { status: QuotaStatus; label: string; extraDepleted: boolean }
+  quotaState: ReturnType<typeof resolveQuotaState>
 ): SidebarQuotaSummary | null {
   if (presence.state === "offline") return null;
   const d = acc.quotaDetail;
@@ -501,7 +510,7 @@ export function buildSidebarQuotaSummary(
       };
     }
 
-    if (quotaState.status === "extra") {
+    if (quotaState.usingExtra) {
       const shortExtra = formatShortExtraText(d, quotaState.extraDepleted) || t("用额外");
       const extraUsed =
         typeof d.extraUsedPercent === "number"
@@ -510,9 +519,9 @@ export function buildSidebarQuotaSummary(
       const extraRem =
         extraUsed !== null ? Math.max(0, Math.min(100, Math.round(100 - extraUsed))) : null;
       return {
-        tone: "extra",
-        barPct: extraRem ?? 50,
-        remainingPct: extraRem ?? 50,
+        tone,
+        barPct: extraRem,
+        remainingPct: extraRem,
         wideText: extraRem !== null ? t("额外余 {0}%", extraRem) : shortExtra,
         narrowText: extraRem !== null ? `${extraRem}%` : t("额外"),
         resetText: formatCompactSidebarReset(d.extraSubtext ?? d.planSubtext ?? null),
@@ -582,6 +591,34 @@ export function buildSidebarQuotaSummary(
   };
 }
 
+export function quotaFreshness(stamp: number | null | undefined, now = Date.now()) {
+  if (!stamp || !Number.isFinite(stamp) || stamp <= 0 || stamp > now + 5_000) {
+    return { stale: true, text: t("缓存额度 · 更新时间未知") };
+  }
+  const stale = now - stamp >= 15 * 60_000;
+  const date = formatLocalDateTime(stamp);
+  return { stale, text: stale ? t("缓存额度 · {0} 更新", date) : t("额度更新于 {0}", date) };
+}
+
+export function renderQuotaTime(acc: AccountRecord): string {
+  if (!acc.quotaDetail && acc.quotaPercent == null) return "";
+  const stamp = Number(acc.quotaDetail?.observedAtMs) || 0;
+  const { stale, text } = quotaFreshness(stamp);
+  return `<div class="wx-quota-time${stale ? " stale" : ""}" data-quota-stamp="${stamp}">${escapeHtml(text)}</div>`;
+}
+
+export function refreshQuotaTimes(now = Date.now()): void {
+  if (document.hidden) return;
+  document.querySelectorAll<HTMLElement>("[data-quota-stamp]:not(.stale)").forEach((el) => {
+    const stamp = Number(el.dataset.quotaStamp);
+    if (now - stamp < 15 * 60_000 && stamp <= now + 5_000) return;
+    const { text } = quotaFreshness(stamp, now);
+    el.classList.add("stale");
+    if (el.classList.contains("wx-quota-time")) el.textContent = text;
+    else el.title = [el.dataset.quotaTitle, text].filter(Boolean).join(" · ");
+  });
+}
+
 export function renderQuotaOrb(
   acc: AccountRecord,
   summary: SidebarQuotaSummary | null,
@@ -626,8 +663,12 @@ export function renderQuotaOrb(
   const dashArray = isSyncing ? "28 94.25" : String(C);
   const dashOffset = isSyncing ? "0" : (C * (1 - fillPct / 100)).toFixed(2);
 
+  const stamp = Number(acc.quotaDetail?.observedAtMs) || 0;
+  const freshness = !isSyncing && (acc.quotaDetail || acc.quotaPercent != null) ? quotaFreshness(stamp) : null;
+  const timeAttrs = freshness ? `data-quota-stamp="${stamp}" data-quota-title="${escapeHtml(tooltip)}"` : "";
+  const title = [tooltip, freshness?.text].filter(Boolean).join(" · ");
   return `
-    <span class="wx-quota-orb ${size} ${summary.tone}${isSyncing ? " syncing" : ""}" data-quota-hover-provider="${escapeHtml(acc.providerId)}" data-quota-hover-uuid="${escapeHtml(acc.uuid)}" title="${escapeHtml(tooltip)}">
+    <span class="wx-quota-orb ${size} ${summary.tone}${isSyncing ? " syncing" : ""}${freshness?.stale ? " stale" : ""}" data-quota-hover-provider="${escapeHtml(acc.providerId)}" data-quota-hover-uuid="${escapeHtml(acc.uuid)}" ${timeAttrs} title="${escapeHtml(title)}">
       <svg class="wx-quota-ring-svg" viewBox="0 0 36 36" aria-hidden="true">
         <circle class="wx-ring-track" cx="18" cy="18" r="15" />
         <circle class="wx-ring-arc" cx="18" cy="18" r="15" stroke-dasharray="${dashArray}" stroke-dashoffset="${dashOffset}" />
@@ -637,19 +678,21 @@ export function renderQuotaOrb(
   `;
 }
 
-export function renderSidebarQuotaStrip(acc: AccountRecord, summary: SidebarQuotaSummary | null): string {
-  if (!summary) return "";
-  const resetHtml = summary.resetText
-    ? `<span class="wx-quota-reset">${escapeHtml(summary.resetText)}</span>`
-    : "";
-  return `
-    <div class="wx-quota-strip ${summary.tone}" data-quota-hover-provider="${escapeHtml(acc.providerId)}" data-quota-hover-uuid="${escapeHtml(acc.uuid)}">
-      ${renderQuotaOrb(acc, summary, "mini")}
-      <span class="wx-quota-text wx-quota-text-wide">${escapeHtml(summary.wideText)}</span>
-      <span class="wx-quota-text wx-quota-text-narrow">${escapeHtml(summary.narrowText)}</span>
-      ${resetHtml}
-    </div>
-  `;
+export function renderMobileQuotaCaption(
+  summary: SidebarQuotaSummary | null,
+  hasPreview: boolean,
+  lightweight: boolean
+): string {
+  if (!summary) return hasPreview ? "" : lightweight ? tHtml("点击开始对话") : tHtml("网页隔离会话");
+  const { remainingPct, wideText, resetText, tone } = summary;
+  // 单一百分比已经在右侧圆环展示。保留双限额、额外用量和重置时间。
+  const simple = remainingPct !== null && wideText === t("剩余 {0}%", remainingPct);
+  const label = simple && (hasPreview || resetText) ? "" : wideText;
+  if (!label && !resetText) return "";
+  return `<span class="wx-quota-strip ${tone}">
+    ${label ? `<span class="wx-quota-text">${escapeHtml(label)}</span>` : ""}
+    ${resetText ? `<span class="wx-quota-reset">${escapeHtml(resetText)}</span>` : ""}
+  </span>`;
 }
 
 export function findBestAvailableAccount(
@@ -657,20 +700,16 @@ export function findBestAvailableAccount(
   providerId: string,
   excludeUuid?: string
 ): AccountRecord | null {
-  const candidates = state.accounts.filter((a) => {
-    if (a.providerId !== providerId) return false;
-    if (excludeUuid && a.uuid === excludeUuid) return false;
-    if (a.authState !== "authenticated") return false;
-    if (findAccountPageError(state, a)) return false;
-    const presence = resolveAccountPresence(state, a);
-    if (presence.state === "limited" || presence.state === "offline") return false;
-    return true;
-  });
-  if (candidates.length === 0) return null;
-  candidates.sort((a, b) => {
-    const ra = typeof a.quotaPercent === "number" ? Math.max(0, 100 - a.quotaPercent) : 50;
-    const rb = typeof b.quotaPercent === "number" ? Math.max(0, 100 - b.quotaPercent) : 50;
-    return rb - ra;
-  });
-  return candidates[0];
+  let best: AccountRecord | null = null;
+  let bestRank: ReturnType<typeof scoreAccountAvailability> | undefined;
+  for (const acc of state.accounts) {
+    if (acc.providerId !== providerId || acc.uuid === excludeUuid || acc.authState !== "authenticated") continue;
+    const rank = scoreAccountAvailability(acc, findAccountPageError(state, acc));
+    if (!rank.available) continue;
+    if (!bestRank || rank.tier > bestRank.tier || (rank.tier === bestRank.tier && rank.score > bestRank.score)) {
+      best = acc;
+      bestRank = rank;
+    }
+  }
+  return best;
 }

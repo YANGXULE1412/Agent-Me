@@ -8,9 +8,12 @@ import {
 } from "../utils/accountHelpers";
 import { renderMonitorDiffHtml } from "../utils/monitorDiff";
 import {
+  buildSidebarQuotaSummary,
   formatCookieExpiry,
   formatLocalDateTime,
+  renderQuotaTime,
   resolveAccountPresence,
+  resolveQuotaState,
 } from "../utils/quota";
 import { collectDashboardAlertItems } from "../utils/search";
 
@@ -152,7 +155,7 @@ export function renderDashboardModalHtml(
         ${
           filteredAccs.length === 0
             ? `<div class="modal-hint">${tHtml("当前筛选条件下暂无账号。")}</div>`
-            : `<table class="dash-table">
+            : `<table class="dash-table dash-accounts">
                 <thead>
                   <tr>
                     <th>${tHtml("平台 / 账号")}</th>
@@ -167,8 +170,13 @@ export function renderDashboardModalHtml(
                     .map((acc) => {
                       const prov = provMap.get(acc.providerId);
                       const pres = resolveAccountPresence(state, acc);
+                      const quota = buildSidebarQuotaSummary(acc, pres, resolveQuotaState(acc));
                       const err = findAccountPageError(state, acc);
                       const ck = formatCookieExpiry(acc);
+                      const resetText = quota?.resetText || pres.resetText;
+                      const resetLabel = !resetText || /重置|\bresets?\b/i.test(resetText)
+                        ? resetText
+                        : t("重置: {0}", resetText);
                       const statusTxt =
                         acc.authState === "logged_out"
                           ? t("已失效")
@@ -193,10 +201,11 @@ export function renderDashboardModalHtml(
                           </td>
                           <td><span class="dash-status-pill ${statusCls}">${escapeHtml(statusTxt)}</span></td>
                           <td>
-                            <div>${escapeHtml(acc.quotaText ? tBackend(acc.quotaText) : pres.state === "limited" ? t("已耗尽") : "—")}</div>
-                            ${pres.resetText ? `<div class="dash-sub-note">${tHtml("重置: {0}", escapeHtml(pres.resetText))}</div>` : ""}
+                            <div>${escapeHtml(quota?.wideText || (acc.quotaText ? tBackend(acc.quotaText) : "—"))}</div>
+                            ${resetLabel ? `<div class="dash-sub-note">${escapeHtml(resetLabel)}</div>` : ""}
+                            ${quota ? renderQuotaTime(acc) : ""}
                           </td>
-                          <td><span class="dash-cookie-pill ${ck?.tone ?? "normal"}">${escapeHtml(ck?.shortText ?? (acc.authState === "logged_out" ? t("未登录") : t("有效/未知")))}</span></td>
+                          <td data-label="${tHtml("Cookie 有效期")}"><span class="dash-cookie-pill ${ck?.tone ?? "normal"}">${escapeHtml(ck?.shortText ?? (acc.authState === "logged_out" ? t("未登录") : t("有效/未知")))}</span></td>
                           <td>
                             <div class="dash-ops-cell">
                               <button class="mini-btn" data-dash-switch-provider="${escapeHtml(acc.providerId)}" data-dash-switch-uuid="${escapeHtml(acc.uuid)}" type="button">${tHtml("切换")}</button>

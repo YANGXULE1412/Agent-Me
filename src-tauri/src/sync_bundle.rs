@@ -195,16 +195,7 @@ pub fn encrypt_sync_bundle(payload: &SyncBundlePayload, passphrase: &str) -> Res
   OsRng.fill_bytes(&mut salt);
   OsRng.fill_bytes(&mut nonce_bytes);
 
-  let mut key = [0u8; 32];
-  pbkdf2_hmac::<Sha256>(pass.as_bytes(), &salt, PBKDF2_ITERATIONS, &mut key);
-
-  let cipher = Aes256Gcm::new_from_slice(&key).map_err(|_| "初始化加密器失败".to_string())?;
-  let nonce = Nonce::from_slice(&nonce_bytes);
-  let ciphertext = cipher
-    .encrypt(nonce, plaintext.as_ref())
-    .map_err(|_| "加密同步数据失败".to_string())?;
-
-  let env = EncryptedSyncEnvelope {
+  let mut env = EncryptedSyncEnvelope {
     magic: SYNC_BUNDLE_MAGIC.to_string(),
     version: SYNC_BUNDLE_VERSION,
     kdf: "pbkdf2-sha256".to_string(),
@@ -212,12 +203,29 @@ pub fn encrypt_sync_bundle(payload: &SyncBundlePayload, passphrase: &str) -> Res
     cipher: "aes-256-gcm".to_string(),
     salt_b64: B64.encode(salt),
     nonce_b64: B64.encode(nonce_bytes),
-    ciphertext_b64: B64.encode(ciphertext),
+    ciphertext_b64: String::new(),
     created_at_ms: payload.exported_at_ms,
     source_platform: payload.source_platform.clone(),
     account_count: payload.accounts.len(),
   };
 
+  // The importer limits the entire JSON envelope. AES-GCM appends a 16-byte
+  // tag and standard Base64 needs no JSON escaping.
+  let overhead = serde_json::to_vec(&env).map_err(|e| format!("生成加密包失败: {e}"))?.len();
+  let encoded_len = base64::encoded_len(plaintext.len() + 16, true);
+  if encoded_len.is_none_or(|len| len > MAX_SYNC_BODY_BYTES.saturating_sub(overhead)) {
+    return Err("加密备份超过 16 MiB，请减少导出内容后重试".to_string());
+  }
+
+  let mut key = [0u8; 32];
+  pbkdf2_hmac::<Sha256>(pass.as_bytes(), &salt, PBKDF2_ITERATIONS, &mut key);
+  let cipher = Aes256Gcm::new_from_slice(&key).map_err(|_| "初始化加密器失败".to_string())?;
+  let nonce = Nonce::from_slice(&nonce_bytes);
+  let ciphertext = cipher
+    .encrypt(nonce, plaintext.as_ref())
+    .map_err(|_| "加密同步数据失败".to_string())?;
+  drop(plaintext);
+  env.ciphertext_b64 = B64.encode(ciphertext);
   serde_json::to_string(&env).map_err(|e| format!("生成加密包失败: {e}"))
 }
 
@@ -2487,6 +2495,19 @@ mod tests {
   use super::*;
   use crate::providers::ProviderId;
   use crate::storage::{AccountRecord, AuthState};
+
+  #[test]
+  fn export_rejects_a_backup_that_would_exceed_the_import_limit() {
+    let mut payload: SyncBundlePayload = serde_json::from_value(serde_json::json!({
+      "schemaVersion": 1, "exportedAtMs": 1, "sourcePlatform": "macos", "accounts": [],
+      "notes": [{"id": "test", "title": "Test note"}]
+    })).unwrap();
+    // The ciphertext alone would just fit, but the envelope also takes space.
+    let bytes = MAX_SYNC_BODY_BYTES / 4 * 3 - 16 - serde_json::to_vec(&payload).unwrap().len();
+    payload.notes[0].content = "x".repeat(bytes);
+    let err = encrypt_sync_bundle(&payload, "test-only").err().expect("oversized export succeeded");
+    assert!(err.contains("16 MiB"));
+  }
 
   #[test]
   fn encrypt_decrypt_roundtrip_and_wrong_passphrase() {

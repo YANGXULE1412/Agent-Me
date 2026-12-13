@@ -135,15 +135,7 @@ export function formatNodeBadgeHtml(
   return formatLatencyBadgeHtml(lat, testing);
 }
 
-export function isDesktopOnlyRoute(
-  pool: ProxyPool | null | undefined,
-  nodeId?: string | null,
-  viaRelay = false
-): boolean {
-  if (!pool) return viaRelay;
-  if (nodeId?.trim()) return !nodeId.startsWith("manual:");
-  return !pool.proxies.length && Boolean(pool.subscriptionNodes?.some((node) => node.enabled));
-}
+export { isDesktopOnlyRoute } from "../utils/routeChecks";
 
 export interface RouteDisplayInfo {
   label: string;

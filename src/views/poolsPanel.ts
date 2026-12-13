@@ -5,6 +5,7 @@ import type {
   AccountRecord,
   LocalClashDiscoveryResult,
   ManagerSnapshot,
+  MuseBrowserPluginStatus,
   ProviderInfo,
   ProxyPool,
   ProxyTestResult,
@@ -19,6 +20,25 @@ import {
   supportsAccountProxy,
 } from "../utils/accountHelpers";
 import { isDesktopOnlyRoute, renderRoutePickerTrigger } from "./routePicker";
+
+export function routeStatusText(
+  state: ManagerSnapshot, acc: AccountRecord, result: { ok: boolean; latencyMs?: number | null } | undefined,
+  plugin?: MuseBrowserPluginStatus | null
+): string {
+  const parts = [!result ? t("已保存，正在验证线路…") : !result.ok ? t("线路验证失败")
+    : typeof result.latencyMs === "number" ? t("线路可用 · {0}ms", result.latencyMs) : t("线路可用")];
+  const pageError = state.accountErrors?.some((e) => e.providerId === acc.providerId && e.uuid === acc.uuid);
+  parts.push(pageError ? t("账号页面异常") : acc.authState === "authenticated" ? t("已登录")
+    : acc.authState === "logged_out" ? t("未登录") : t("登录待确认"));
+  if (acc.providerId === "muse" && !isMobilePlatform(state.platform)) {
+    parts.push(state.settings?.museBrowserPlugin?.enabled === false || plugin?.enabled === false ? t("插件已关闭")
+      : !plugin ? t("插件待确认")
+      : plugin?.nativeErrors?.[acc.uuid] ? t("插件连接失败")
+      : plugin?.nativeConnectedUuids?.includes(acc.uuid) ? t("插件已连接")
+      : t("插件未连接"));
+  }
+  return parts.join(" · ");
+}
 
 export interface PoolsPanelParams {
   state: ManagerSnapshot;
@@ -36,6 +56,7 @@ export interface PoolsPanelParams {
   clashSwitchingGroup: string | null;
   assigningAccountKey: string | null;
   assignFeedback: { key: string; ok: boolean; text: string } | null;
+  renderVerification: (account: AccountRecord) => string;
   testingAccountKey: string | null;
   accountIpResultMap: Map<string, ProxyTestResult>;
   testingPoolId: string | null;
@@ -310,6 +331,7 @@ export function renderPoolsPanel(params: PoolsPanelParams): string {
                               ? `<div class="wx-pools-status ${fb.ok ? "ok" : "err"}">${escapeHtml(redactProxyCredentialsInText(tBackend(fb.text)))}</div>`
                               : ""
                         }
+                        ${params.renderVerification(acc)}
                       </div>
                     `;
                   })

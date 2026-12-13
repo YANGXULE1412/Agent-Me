@@ -104,7 +104,7 @@ export function renderGroupsPanel(params: GroupsPanelParams): string {
   return `
     <div class="wx-groups-toolbar">
       <button class="wx-tool-chip primary" data-desktop-quick-action="create-group" title="${tHtml("发起新的多 AI 协同群聊")}" type="button">${ICON_PLUS}<span>${tHtml("新建")}</span></button>
-      <button id="open-dashboard-btn" class="wx-tool-chip ${alertCount > 0 ? "has-alert" : ""}" title="${tHtml("额度与登录态总览看板")}" type="button">${ICON_DASHBOARD}${alertCount > 0 ? `<span class="wx-tool-alert-dot">${alertCount > 99 ? "99+" : alertCount}</span>` : ""}</button>
+      <button id="open-dashboard-btn" data-alert-count="${alertCount}" class="wx-tool-chip ${alertCount > 0 ? "has-alert" : ""}" title="${tHtml("额度与登录态总览看板")}" type="button">${ICON_DASHBOARD}${alertCount > 0 ? `<span class="wx-tool-alert-dot">${alertCount > 99 ? "99+" : alertCount}</span>` : ""}</button>
       <button class="wx-tool-chip" data-desktop-quick-action="external" title="${tHtml("管理 API / CLI 智能体")}" type="button"><span>API/CLI</span></button>
     </div>
     <div class="wx-contacts-scroll-body">

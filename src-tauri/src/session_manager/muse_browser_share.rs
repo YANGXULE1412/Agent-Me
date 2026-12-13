@@ -1,14 +1,14 @@
 use super::{AppHandle, Arc, AuthState, InnerState, Manager, SessionManager, Url, Uuid};
 use crate::builtin_browser::{
   eval_webview_json, wait_for_webview_ready, BuiltinBrowserState, MuseBrowserPluginStatus,
-  MuseShareRequest,
+  MuseShareRequest, MuseTabActivity, MuseTabPhase,
 };
 use crate::storage::{
   is_valid_muse_plugin_secret, normalize_muse_plugin_relay_mode, MuseBrowserPluginConfig,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Duration;
 use tokio::sync::watch;
 use tokio::time::Instant;
@@ -19,18 +19,139 @@ const ENDED: &str = "当前标签页的共享已结束";
 #[derive(Default)]
 pub(super) struct MusePluginRuntimeStatusState {
   pub last_activity: Option<String>,
-  pub last_error: Option<String>,
+  native_errors: BTreeMap<String, String>,
   pub caller_tabs: HashMap<String, Vec<String>>,
   pub caller_active_tab: HashMap<String, String>,
   pub tab_last_used_ms: HashMap<String, u64>,
+  pub tab_activities: BTreeMap<String, MuseTabActivity>,
+  activity_seq: u64,
   pub observations: HashMap<String, (String, String)>,
   pub native_bridges: HashMap<String, watch::Sender<bool>>,
   pub native_connected_uuids: HashSet<String>,
 }
 
 impl MusePluginRuntimeStatusState {
+  pub(super) fn track_tab(&mut self, caller: &str, tab: &str, action: &str, phase: MuseTabPhase) -> Option<u64> {
+    let account = caller.strip_prefix("muse:")?;
+    if !self.native_bridges.contains_key(account)
+      || !self.caller_tabs.get(caller).is_some_and(|tabs| tabs.iter().any(|id| id == tab))
+    {
+      return None;
+    }
+    self.activity_seq = self.activity_seq.wrapping_add(1);
+    let now = super::now_ms();
+    self.tab_last_used_ms.insert(tab.to_owned(), now);
+    self.tab_activities.insert(tab.to_owned(), MuseTabActivity {
+      account_uuid: account.to_owned(),
+      tab_id: tab.to_owned(),
+      action: action.to_owned(),
+      phase,
+      sequence: self.activity_seq,
+      updated_at_ms: now,
+    });
+    Some(self.activity_seq)
+  }
+
+  fn finish_tab(&mut self, tab: &str, seq: u64, phase: MuseTabPhase) -> bool {
+    let Some(activity) = self.tab_activities.get_mut(tab) else { return false };
+    if activity.sequence != seq || activity.phase != MuseTabPhase::Running {
+      return false;
+    }
+    activity.phase = phase;
+    activity.updated_at_ms = super::now_ms();
+    true
+  }
+
+  pub(super) fn account_running(&self, uuid: &str, now: u64) -> bool {
+    self.tab_activities.values().any(|a| a.account_uuid == uuid && a.phase == MuseTabPhase::Running
+      && now.saturating_sub(a.updated_at_ms) < 30_000)
+  }
+
   fn is_current_bridge(&self, account: &str, receiver: &watch::Receiver<bool>) -> bool {
     self.native_bridges.get(account).is_some_and(|tx| receiver.same_channel(&tx.subscribe()))
+  }
+
+  fn update_connection(
+    &mut self,
+    account: &str,
+    receiver: &watch::Receiver<bool>,
+    connected: bool,
+    error: Option<&str>,
+  ) -> bool {
+    if !self.is_current_bridge(account, receiver) {
+      return false;
+    }
+    let issue = error.filter(|s| !connected && !s.trim().is_empty()).map(native_connection_issue);
+    if connected == self.native_connected_uuids.contains(account)
+      && issue == self.native_errors.get(account).map(String::as_str)
+    {
+      return false;
+    }
+    if connected {
+      self.native_connected_uuids.insert(account.to_owned());
+    } else {
+      self.native_connected_uuids.remove(account);
+      for activity in self.tab_activities.values_mut() {
+        if activity.account_uuid == account && activity.phase == MuseTabPhase::Running {
+          activity.phase = MuseTabPhase::Unconfirmed;
+          activity.updated_at_ms = super::now_ms();
+        }
+      }
+    }
+    if let Some(reason) = issue {
+      self.native_errors.insert(account.to_owned(), reason.to_owned());
+    } else {
+      self.native_errors.remove(account);
+    }
+    true
+  }
+
+  pub(super) fn stop_bridge(&mut self, account: &str) {
+    self.tab_activities.retain(|_, a| a.account_uuid != account);
+    if let Some(tx) = self.native_bridges.remove(account) {
+      let _ = tx.send(true);
+    }
+    self.native_connected_uuids.remove(account);
+    self.native_errors.remove(account);
+  }
+
+  fn stop_all(&mut self) {
+    self.tab_activities.clear();
+    for (_, tx) in self.native_bridges.drain() {
+      let _ = tx.send(true);
+    }
+    self.native_connected_uuids.clear();
+    self.native_errors.clear();
+  }
+
+  fn restart_existing(&mut self, account: &str, route_changed: bool) -> Option<watch::Receiver<bool>> {
+    if !self.native_bridges.contains_key(account) || (!route_changed && !self.native_errors.contains_key(account)) {
+      return None;
+    }
+    self.stop_bridge(account);
+    let (tx, rx) = watch::channel(false);
+    self.native_bridges.insert(account.to_owned(), tx);
+    Some(rx)
+  }
+}
+
+// Only send a fixed reason to the UI. Transport errors may include full request URLs.
+fn native_connection_issue(error: &str) -> &'static str {
+  let lower = error.to_ascii_lowercase();
+  if lower.contains("代理认证") || lower.contains("proxy authentication") || lower.contains("http 407") {
+    "代理认证失败"
+  } else if lower.contains("tunnel") || lower.contains("代理隧道") {
+    "代理隧道不可用"
+  } else if lower.contains("超时") || lower.contains("timeout") || lower.contains("timed out") {
+    "连接超时"
+  } else if lower.contains("页面确认") {
+    "需要页面确认"
+  } else if lower.contains("登录") {
+    "请检查登录状态"
+  } else if lower.contains("代理") || lower.contains("节点") {
+    "代理连接异常"
+  } else {
+    "连接失败"
   }
 }
 
@@ -434,9 +555,11 @@ impl SessionManager {
       relay_mode: "native_muse".to_string(),
       enrolled_muse_count: count_authenticated_muse(locked),
       active_muse_tabs,
+      tab_activities: rt.tab_activities.values().cloned().collect(),
       native_connected_uuids,
+      native_errors: rt.native_errors.clone(),
       last_activity: rt.last_activity.clone(),
-      last_error: rt.last_error.clone(),
+      last_error: rt.native_errors.values().next().cloned(),
     }
   }
 
@@ -457,6 +580,10 @@ impl SessionManager {
     state.muse_plugin_state.observations.retain(|_, (id, _)| {
       !migrations.iter().any(|(migrated_id, _)| migrated_id == id)
     });
+    // A replacement webview keeps its tab ID but has a different document.
+    for (tab_id, _) in migrations {
+      state.muse_plugin_state.tab_activities.remove(tab_id);
+    }
     if let Some(share) = state.muse_browser_share.as_mut() {
       for (tab_id, new_label) in migrations {
         if share.tabs.contains_key(tab_id) {
@@ -576,7 +703,10 @@ impl SessionManager {
 
     let mut oldest: Option<(u64, &str)> = None;
     for tab in &locked.builtin_browser_tabs {
-      if Some(tab.id.as_str()) == active_tab_id || req_tabs.contains(tab.id.as_str()) {
+      if Some(tab.id.as_str()) == active_tab_id || req_tabs.contains(tab.id.as_str()) ||
+        rt.tab_activities.get(&tab.id).is_some_and(|a| a.phase == MuseTabPhase::Running
+          && super::now_ms().saturating_sub(a.updated_at_ms) < 30_000)
+      {
         continue;
       }
       let owned_by_other = rt
@@ -690,10 +820,7 @@ impl SessionManager {
 
   pub fn shutdown_muse_browser_plugin_sync(&self) {
     if let Ok(mut locked) = self.inner.try_lock() {
-      for (_, tx) in locked.muse_plugin_state.native_bridges.drain() {
-        let _ = tx.send(true);
-      }
-      locked.muse_plugin_state.native_connected_uuids.clear();
+      locked.muse_plugin_state.stop_all();
     }
   }
 
@@ -707,26 +834,38 @@ impl SessionManager {
   ) {
     let bb = {
       let mut locked = self.inner.lock().await;
-      if !locked.muse_plugin_state.is_current_bridge(account_uuid, receiver) {
+      if !locked.muse_plugin_state.update_connection(account_uuid, receiver, connected, err.as_deref()) {
         return;
-      }
-      if connected {
-        locked
-          .muse_plugin_state
-          .native_connected_uuids
-          .insert(account_uuid.to_string());
-        locked.muse_plugin_state.last_error = None;
-      } else {
-        locked
-          .muse_plugin_state
-          .native_connected_uuids
-          .remove(account_uuid);
-        if let Some(e) = err.filter(|s| !s.trim().is_empty()) {
-          locked.muse_plugin_state.last_error = Some(e);
-        }
       }
       Self::builtin_browser_state_from_locked(&locked)
     };
+    Self::emit_to_shell(app, "builtin-browser-state", &bb);
+  }
+
+  pub(crate) async fn begin_muse_tab_action(
+    &self, app: &AppHandle, caller: &str, tab: &str, label: &str, action: &str,
+  ) -> Option<u64> {
+    let mut locked = self.inner.lock().await;
+    if !locked.builtin_browser_tabs.iter().any(|t| t.id == tab && t.label == label) {
+      return None;
+    }
+    let seq = locked.muse_plugin_state.track_tab(caller, tab, action, MuseTabPhase::Running)?;
+    let bb = Self::builtin_browser_state_from_locked(&locked);
+    drop(locked);
+    Self::emit_to_shell(app, "builtin-browser-state", &bb);
+    Some(seq)
+  }
+
+  pub(crate) async fn finish_muse_tab_action(
+    &self, app: &AppHandle, tab: &str, seq: Option<u64>, phase: MuseTabPhase,
+  ) {
+    let Some(seq) = seq else { return };
+    let mut locked = self.inner.lock().await;
+    if !locked.muse_plugin_state.finish_tab(tab, seq, phase) {
+      return;
+    }
+    let bb = Self::builtin_browser_state_from_locked(&locked);
+    drop(locked);
     Self::emit_to_shell(app, "builtin-browser-state", &bb);
   }
 
@@ -763,11 +902,28 @@ impl SessionManager {
       if !locked.muse_plugin_state.is_current_bridge(account_uuid, receiver) {
         return;
       }
-      locked.muse_plugin_state.native_bridges.remove(account_uuid);
-      locked.muse_plugin_state.native_connected_uuids.remove(account_uuid);
+      locked.muse_plugin_state.stop_bridge(account_uuid);
       Self::builtin_browser_state_from_locked(&locked)
     };
     Self::emit_to_shell(app, "builtin-browser-state", &bb);
+  }
+
+  pub(crate) async fn wait_for_muse_route_startup(&self, account_uuid: &str) {
+    use std::sync::atomic::Ordering;
+    // The startup subset may contain only the foreground account's route.
+    let ready = self.singbox_ready_notify.notified();
+    if self.singbox_ready.load(Ordering::Acquire) {
+      return;
+    }
+    let needs_route = {
+      let locked = self.inner.lock().await;
+      locked.store.accounts.iter().any(|a| {
+        a.uuid == account_uuid && a.provider_id.is_muse() && Self::account_uses_singbox_routing(&locked.store, a)
+      })
+    };
+    if needs_route {
+      let _ = tokio::time::timeout(Duration::from_millis(4500), ready).await;
+    }
   }
 
   pub(crate) async fn native_muse_account_creds(
@@ -826,17 +982,60 @@ impl SessionManager {
     Ok(Some((cookie_header, proxy_url, alias)))
   }
 
+  fn prepare_muse_restarts<'a>(
+    locked: &mut InnerState,
+    ids: impl IntoIterator<Item = &'a str>,
+    route_changed: bool,
+  ) -> Vec<(String, watch::Receiver<bool>)> {
+    let mut pending = Vec::new();
+    if !locked.store.settings.muse_browser_plugin.enabled || locked.muse_plugin_state.native_bridges.is_empty() {
+      return pending;
+    }
+    let ids: HashSet<_> = ids.into_iter().collect();
+    for account in &locked.store.accounts {
+      if account.provider_id.is_muse() && account.auth_state == AuthState::Authenticated
+        && ids.contains(account.uuid.as_str())
+      {
+        if let Some(rx) = locked.muse_plugin_state.restart_existing(&account.uuid, route_changed) {
+          pending.push((account.uuid.clone(), rx));
+        }
+      }
+    }
+    pending
+  }
+
+  pub(super) fn restart_muse_bridges_locked<'a>(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    locked: &mut InnerState,
+    ids: impl IntoIterator<Item = &'a str>,
+    route_changed: bool,
+  ) {
+    let pending = Self::prepare_muse_restarts(locked, ids, route_changed);
+    if pending.is_empty() {
+      return;
+    }
+    Self::emit_to_shell(app, "builtin-browser-state", &Self::builtin_browser_state_from_locked(locked));
+    for (id, rx) in pending {
+      crate::muse_native_bridge::spawn_native_muse_bridge_for_account(
+        Arc::clone(self), app.clone(), id, rx,
+      );
+    }
+  }
+
   pub async fn reconnect_muse_browser_plugin(
     self: &Arc<Self>,
     app: &AppHandle,
+    account_uuid: Option<&str>,
   ) -> MuseBrowserPluginStatus {
+    if let Some(id) = account_uuid {
+      let mut locked = self.inner.lock().await;
+      self.restart_muse_bridges_locked(app, &mut locked, [id], false);
+      return Self::muse_plugin_status_from_locked(&locked);
+    }
     {
       let mut locked = self.inner.lock().await;
-      for (_, tx) in locked.muse_plugin_state.native_bridges.drain() {
-        let _ = tx.send(true);
-      }
-      locked.muse_plugin_state.native_connected_uuids.clear();
-      locked.muse_plugin_state.last_error = None;
+      locked.muse_plugin_state.stop_all();
       locked.muse_plugin_state.last_activity = Some("正在重连全部 Muse 原生浏览器通道…".to_string());
     }
     self.sync_muse_browser_plugin_runtime(app).await;
@@ -872,7 +1071,6 @@ impl SessionManager {
         self.bump_store_disk_revision();
         self.schedule_debounced_store_save();
       }
-      locked.muse_plugin_state.last_error = None;
       locked.store.settings.muse_browser_plugin.enabled
     };
 
@@ -903,10 +1101,7 @@ impl SessionManager {
           .get(&u)
           .is_some_and(|tx| tx.is_closed());
         if !desired.contains(&u) || is_closed {
-          if let Some(tx) = locked.muse_plugin_state.native_bridges.remove(&u) {
-            let _ = tx.send(true);
-          }
-          locked.muse_plugin_state.native_connected_uuids.remove(&u);
+          locked.muse_plugin_state.stop_bridge(&u);
         }
       }
 
@@ -1611,6 +1806,15 @@ mod tests {
       SessionManager::select_lru_evictable_muse_tab_locked(&state, "muse_c").as_deref(),
       Some("tab_3")
     );
+    let rt = &mut state.muse_plugin_state;
+    rt.tab_activities.insert("tab_4".into(), MuseTabActivity {
+      account_uuid: "c".into(), tab_id: "tab_4".into(), action: "read".into(),
+      phase: MuseTabPhase::Running, sequence: 1, updated_at_ms: super::super::now_ms(),
+    });
+    assert_eq!(
+      SessionManager::select_lru_evictable_muse_tab_locked(&state, "muse_a").as_deref(),
+      Some("tab_3")
+    );
   }
 
   #[tokio::test]
@@ -1619,7 +1823,13 @@ mod tests {
     let mut state = manager.inner.lock().await;
     let tab = "tab_1".to_owned();
     state.muse_plugin_state.observations.insert("caller".into(), (tab.clone(), "old".into()));
+    state.muse_plugin_state.tab_activities.insert(tab.clone(), MuseTabActivity {
+      account_uuid: "a".into(), tab_id: tab.clone(), action: "read".into(),
+      phase: MuseTabPhase::Running, sequence: 42, updated_at_ms: super::super::now_ms(),
+    });
     SessionManager::migrate_muse_tab_labels_locked(&mut state, &[(tab.clone(), "new".into())]);
+    assert!(!state.muse_plugin_state.finish_tab(&tab, 42, MuseTabPhase::Confirmed));
+    assert!(state.muse_plugin_state.tab_activities.is_empty());
     assert!(state.muse_plugin_state.observations.is_empty());
     assert_eq!(state.muse_browser_share.as_ref().unwrap().tabs[&tab], "new");
     state.builtin_browser_tab_last_active_ms.insert(tab.clone(), 1);
@@ -1653,6 +1863,108 @@ mod tests {
     assert!(SessionManager::validate_muse_tab_change(&state, &id, "builtin_muse", Some("private_tab")).is_err());
     SessionManager::set_muse_active_tab(&mut state, &id, "private_tab");
     assert!(!state.muse_browser_share.as_ref().unwrap().tabs.contains_key("private_tab"));
+  }
+
+  #[test]
+  fn tab_activity_ignores_late_receipts_and_clears_after_reconnect() {
+    let mut state = MusePluginRuntimeStatusState::default();
+    let (tx, rx) = watch::channel(false);
+    state.native_bridges.insert("a".into(), tx);
+    state.update_connection("a", &rx, true, None);
+    state.caller_tabs.insert("muse:a".into(), vec!["one".into(), "two".into()]);
+    assert!(state.track_tab("muse:a", "private", "read", MuseTabPhase::Running).is_none());
+    let first = state.track_tab("muse:a", "one", "read", MuseTabPhase::Running).unwrap();
+    let next = state.track_tab("muse:a", "one", "navigate", MuseTabPhase::Running).unwrap();
+    let other = state.track_tab("muse:a", "two", "click", MuseTabPhase::Running).unwrap();
+    assert!(!state.finish_tab("one", first, MuseTabPhase::Confirmed));
+    assert!(state.finish_tab("one", next, MuseTabPhase::Blank));
+    assert!(state.account_running("a", super::super::now_ms()));
+    assert!(!state.account_running("b", super::super::now_ms()));
+    state.update_connection("a", &rx, false, None);
+    assert!(!state.finish_tab("two", other, MuseTabPhase::Confirmed));
+    assert_eq!(state.tab_activities["two"].phase, MuseTabPhase::Unconfirmed);
+    assert_eq!(state.tab_activities["one"].phase, MuseTabPhase::Blank);
+    state.stop_bridge("a");
+    assert!(state.tab_activities.is_empty());
+  }
+
+  #[test]
+  fn account_errors_survive_peer_success_and_retry_only_the_failed_bridge() {
+    let mut state = MusePluginRuntimeStatusState::default();
+    let (tx_a, rx_a) = watch::channel(false);
+    let (tx_b, rx_b) = watch::channel(false);
+    state.native_bridges.insert("a".into(), tx_a);
+    state.native_bridges.insert("b".into(), tx_b);
+    let error = "lease-vm: https://example.test/ request failed (tunnel error: unsuccessful)";
+    assert!(state.update_connection("a", &rx_a, false, Some(error)));
+    assert!(!state.update_connection("a", &rx_a, false, Some(error)));
+    assert!(state.update_connection("b", &rx_b, true, None));
+    assert_eq!(state.native_errors["a"], "代理隧道不可用");
+    assert!(state.restart_existing("b", false).is_none());
+    assert!(state.restart_existing("absent", false).is_none());
+    let new_rx = state.restart_existing("a", false).unwrap();
+    assert!(*rx_a.borrow() && !*rx_b.borrow());
+    assert!(state.native_errors.is_empty());
+    assert!(!state.update_connection("a", &rx_a, false, Some(error)));
+    assert!(state.update_connection("a", &new_rx, false, Some("unexpected detail")));
+    assert_eq!(state.native_errors["a"], "连接失败");
+    assert!(state.update_connection("a", &new_rx, true, None));
+    assert!(state.native_errors.is_empty());
+    assert_eq!(state.native_connected_uuids.len(), 2);
+    state.update_connection("a", &new_rx, false, Some("HTTP 407 tunnel"));
+    assert_eq!(state.native_errors["a"], "代理认证失败");
+    state.stop_bridge("a");
+    assert!(state.native_errors.is_empty());
+    assert!(state.native_connected_uuids.contains("b"));
+    state.stop_all();
+    assert!(*rx_b.borrow());
+    assert!(state.native_connected_uuids.is_empty());
+  }
+
+  #[tokio::test]
+  async fn batch_route_changes_only_replace_affected_active_muse_bridges() {
+    let (manager, _, _stop) = fixture(true).await;
+    let mut locked = manager.inner.lock().await;
+    let account = locked.store.accounts[0].clone();
+    let first = account.uuid.as_str();
+    let mut receivers = Vec::new();
+    for id in [first, "peer", "offline", "third"] {
+      if id != first {
+        let mut other = account.clone();
+        other.uuid = id.to_string();
+        if id == "offline" {
+          other.auth_state = AuthState::Unknown;
+        }
+        locked.store.accounts.push(other);
+      }
+      let (tx, rx) = watch::channel(false);
+      locked.muse_plugin_state.native_bridges.insert(id.to_owned(), tx);
+      receivers.push(rx);
+    }
+    let changed = [first, "offline", "third", first];
+    locked.store.settings.muse_browser_plugin.enabled = false;
+    assert!(SessionManager::prepare_muse_restarts(&mut locked, changed, true).is_empty());
+    assert!(receivers.iter().all(|rx| !*rx.borrow()));
+    locked.store.settings.muse_browser_plugin.enabled = true;
+    let pending = SessionManager::prepare_muse_restarts(&mut locked, changed, true);
+    assert_eq!(pending.len(), 2);
+    assert!(*receivers[0].borrow() && *receivers[3].borrow());
+    assert!(!*receivers[1].borrow() && !*receivers[2].borrow());
+  }
+
+  #[test]
+  fn route_change_replaces_only_an_existing_bridge_and_ignores_its_old_result() {
+    let mut state = MusePluginRuntimeStatusState::default();
+    assert!(state.restart_existing("a", true).is_none());
+    let (tx, old) = watch::channel(false);
+    state.native_bridges.insert("a".into(), tx);
+    assert!(state.update_connection("a", &old, true, None));
+    let new = state.restart_existing("a", true).unwrap();
+    assert!(*old.borrow());
+    assert!(state.native_connected_uuids.is_empty());
+    assert!(!state.update_connection("a", &old, false, Some("tunnel error")));
+    assert!(state.update_connection("a", &new, true, None));
+    assert!(state.native_errors.is_empty());
   }
 
   #[test]

@@ -239,6 +239,94 @@
   }
 
   #[tokio::test]
+  async fn observed_quota_ignores_stale_samples_but_refreshes_unchanged_values() {
+    let mgr = SessionManager::new(std::env::temp_dir().join(format!("agentme-stamp-{}", Uuid::new_v4())));
+    let mut locked = mgr.inner.lock().await;
+    seed_account_history(&mut locked, 1, 0);
+    let key = AccountKey { provider_id: ProviderId::muse(), uuid: "account-0".into() };
+    let mut update = |used: u8, when| {
+      let text = format!("已使用 {used}%");
+      SessionManager::apply_detected_metadata_locked(
+        &mut locked, &key, 0, None, None, None, Some(text.clone()), Some(100 - used),
+        Some(QuotaDetail { observed_at_ms: when, plan_used_percent: Some(used), plan_value: text, ..Default::default() }),
+      ).0
+    };
+    let start = now_ms() - 120_000;
+    assert!(update(3, Some(start)).is_some());
+    assert!(update(3, Some(start + 999)).is_none());
+    assert!(update(1, None).is_none());
+    assert!(update(1, Some(start - 1)).is_none());
+    let changed = update(4, Some(start + 1_000)).unwrap();
+    assert_eq!(changed.quota_percent, Some(96));
+    let fresh = update(4, Some(start + 70_000)).unwrap();
+    assert_eq!(fresh.quota_detail.unwrap().observed_at_ms, Some(start + 70_000));
+    assert!(update(1, Some(start + 65_000)).is_none());
+    let fallback = SessionManager::apply_detected_metadata_locked(
+      &mut locked, &key, 0, None, None, None, Some("已使用 1%".into()), Some(99), None,
+    );
+    assert!(fallback.0.is_none());
+    assert_eq!(locked.store.accounts[0].quota_percent, Some(96));
+  }
+
+  #[cfg(desktop)]
+  #[tokio::test]
+  async fn active_work_protection_is_scoped_and_expires() {
+    let mgr = SessionManager::new(std::env::temp_dir().join(format!("agentme-work-{}", Uuid::new_v4())));
+    let mut state = mgr.inner.lock().await;
+    let key = AccountKey { provider_id: ProviderId::muse(), uuid: "one".into() };
+    let peer = AccountKey { provider_id: ProviderId::hark(), uuid: key.uuid.clone() };
+    assert!(!SessionManager::has_active_work(&state, &key));
+    state.in_flight_group_members.insert(key.clone(), 1);
+    assert!(SessionManager::has_active_work(&state, &key));
+    state.in_flight_group_members.remove(&key);
+    state.in_flight_protocol_muse.insert(key.clone(), 1);
+    assert!(SessionManager::has_active_work(&state, &key));
+    state.in_flight_protocol_muse.remove(&key);
+    state.muse_plugin_state.tab_activities.insert("tab".into(), crate::builtin_browser::MuseTabActivity {
+      account_uuid: key.uuid.clone(), tab_id: "tab".into(), action: "read".into(),
+      phase: crate::builtin_browser::MuseTabPhase::Running, sequence: 1, updated_at_ms: now_ms(),
+    });
+    assert!(SessionManager::has_active_work(&state, &key));
+    assert!(!SessionManager::has_active_work(&state, &peer));
+    state.muse_plugin_state.tab_activities.get_mut("tab").unwrap().updated_at_ms -= 30_000;
+    assert!(!SessionManager::has_active_work(&state, &key));
+  }
+
+  #[cfg(desktop)]
+  #[test]
+  fn idle_limits_distinguish_unused_and_recent_pages() {
+    assert!(!WarmHistory::idle_expired(0, 100, 199, 100, false));
+    assert!(WarmHistory::idle_expired(0, 100, 200, 100, true));
+    assert!(WarmHistory::idle_expired(120, 100, 220, 100, false));
+    assert!(!WarmHistory::idle_expired(120, 100, 220, 100, true));
+    assert!(WarmHistory::idle_expired(120, 100, 320, 100, true));
+    assert!(!WarmHistory::idle_expired(120, 100, 900, 0, false));
+  }
+
+  #[cfg(desktop)]
+  #[test]
+  fn warm_history_prefers_recent_frequent_accounts_and_respects_caps() {
+    let mut history = WarmHistory::default();
+    let frequent = make_test_account(ProviderId::muse(), "a", "A");
+    let rare = make_test_account(ProviderId::muse(), "b", "B");
+    let peer = make_test_account(ProviderId::hark(), "a", "A");
+    assert_eq!(history.target(10), 3);
+    for id in ["a", "b", "a", "c", "a", "d", "d"] {
+      history.record(&AccountKey { provider_id: ProviderId::muse(), uuid: id.into() });
+    }
+    assert_eq!(history.0.len(), 6);
+    assert!(history.score(&frequent) > history.score(&rare));
+    assert_eq!(history.score(&peer), 0);
+    assert_eq!(history.target(10), 5);
+    assert_eq!(history.target(1), 1);
+    for n in 0..40 {
+      history.record(&AccountKey { provider_id: ProviderId::muse(), uuid: n.to_string() });
+    }
+    assert_eq!(history.0.len(), 32);
+    assert_eq!(history.score(&frequent), 0);
+  }
+
+  #[tokio::test]
   async fn quota_patch_is_scoped_and_repeated_values_are_silent() {
     let mgr = SessionManager::new(std::env::temp_dir().join(format!("agentme-patch-{}", Uuid::new_v4())));
     let mut locked = mgr.inner.lock().await;
@@ -956,8 +1044,10 @@
       assert.equal(result.auth, true);
       assert.equal(result.quotaPct, 97);
       assert.equal(result.quotaDetail.planUsedPercent, 3);
+      assert.ok(result.quotaDetail.observedAtMs > 0);
       assert.equal(result.quotaDetail.extraUsedPercent, 0);
       panel.isConnected = false;
+      assert.equal(read().quotaDetail.observedAtMs, result.quotaDetail.observedAtMs);
       assert.equal(read().quotaPct, 97);
       panel.isConnected = true;
       panel.innerText = '使用情况\n周限额重置时间：12月13日\n额外的使用额度\n已使用 55%';
@@ -1024,6 +1114,7 @@
       "Muse-Healthy",
     );
     muse_healthy.quota_detail = Some(QuotaDetail {
+      observed_at_ms: None,
       plan_label: "5小时".to_string(),
       plan_value: "剩余 80%".to_string(),
       plan_subtext: None,
@@ -1045,6 +1136,7 @@
       "Muse-Extra",
     );
     muse_using_extra.quota_detail = Some(QuotaDetail {
+      observed_at_ms: None,
       plan_label: "5小时".to_string(),
       plan_value: "用尽".to_string(),
       plan_subtext: None,
@@ -1065,6 +1157,7 @@
       "Hark-MonthFull",
     );
     hark_monthly_full.quota_detail = Some(QuotaDetail {
+      observed_at_ms: None,
       plan_label: "每日".to_string(),
       plan_value: "剩余 90%".to_string(),
       plan_subtext: None,
@@ -1411,6 +1504,7 @@
       k1.clone(),
       WarmDesktopEntry {
         account_key: k1.clone(),
+        timezone_at_load: None,
         view_instance_id: vid,
         webview_label: "wv-err-test".to_string(),
         popup_label: None,
@@ -1426,6 +1520,8 @@
         watcher_running: false,
         probe_notify: Arc::new(tokio::sync::Notify::new()),
         last_used_ms: 1,
+        warmed_at_ms: 1,
+        reply_pending_until_ms: 0,
         alive_flag: Arc::new(AtomicBool::new(true)),
         suspended: AtomicBool::new(false),
         last_bounds: std::sync::Mutex::new(None),
@@ -1447,6 +1543,14 @@
       });
     }
 
+    #[cfg(desktop)]
+    {
+      assert!(SessionManager::snapshot_from_locked(&locked).warm_accounts.contains(&k1));
+      let account = locked.store.accounts.iter_mut().find(|a| a.uuid == k1.uuid).unwrap();
+      account.timezone = Some("Asia/Tokyo".to_owned());
+      assert!(!SessionManager::snapshot_from_locked(&locked).warm_accounts.contains(&k1));
+      locked.store.accounts.iter_mut().find(|a| a.uuid == k1.uuid).unwrap().timezone = None;
+    }
     let snap_err = SessionManager::apply_page_error_state_locked(
       &mut locked,
       k1.clone(),
@@ -1567,6 +1671,7 @@
       key.clone(),
       WarmDesktopEntry {
         account_key: key.clone(),
+        timezone_at_load: None,
         view_instance_id: vid,
         webview_label: "wv-soft-test".to_string(),
         popup_label: None,
@@ -1582,6 +1687,8 @@
         watcher_running: false,
         probe_notify: Arc::new(tokio::sync::Notify::new()),
         last_used_ms: 1,
+        warmed_at_ms: 1,
+        reply_pending_until_ms: 0,
         alive_flag: Arc::new(AtomicBool::new(true)),
         suspended: AtomicBool::new(false),
         last_bounds: std::sync::Mutex::new(None),
@@ -1790,6 +1897,7 @@
       key.clone(),
       WarmDesktopEntry {
         account_key: key.clone(),
+        timezone_at_load: None,
         view_instance_id: vid,
         webview_label: "wv-pingpong".to_string(),
         popup_label: None,
@@ -1805,6 +1913,8 @@
         watcher_running: false,
         probe_notify: Arc::new(tokio::sync::Notify::new()),
         last_used_ms: 1,
+        warmed_at_ms: 1,
+        reply_pending_until_ms: 0,
         alive_flag: Arc::new(AtomicBool::new(true)),
         suspended: AtomicBool::new(false),
         last_bounds: std::sync::Mutex::new(None),
@@ -2388,6 +2498,48 @@
   }
 
   #[tokio::test]
+  #[ignore = "manual timing of state updates with unchanged history"]
+  async fn benchmark_account_events() {
+    let mgr = SessionManager::new(std::env::temp_dir().join(format!("agentme-event-{}", Uuid::new_v4())));
+    let mut locked = mgr.inner.lock().await;
+    seed_account_history(&mut locked, 32, 20_000);
+    let mut snap = SessionManager::snapshot_from_locked(&locked);
+    let mut sizes = Vec::new();
+    let mut samples = Vec::new();
+    for i in 0..11 {
+      snap.accounts[0].quota_percent = Some(95 + i % 2);
+      let start = std::time::Instant::now();
+      let event = mgr.prepare_snapshot_event(&snap).unwrap();
+      let len = serde_json::to_vec(&event).unwrap().len();
+      if i >= 2 { samples.push(start.elapsed().as_nanos()); }
+      sizes.push(len);
+    }
+    samples.sort_unstable();
+    println!("account events: initial={} next={} median={}ns", sizes[0], sizes[1], samples[4]);
+  }
+
+  #[tokio::test]
+  async fn state_events_send_only_changed_history_and_keep_explicit_clears() {
+    let mgr = SessionManager::new(std::env::temp_dir().join(format!("agentme-deltas-{}", Uuid::new_v4())));
+    let mut locked = mgr.inner.lock().await;
+    seed_account_history(&mut locked, 2, 4);
+    let snap = SessionManager::snapshot_from_locked(&locked);
+    let first = mgr.prepare_snapshot_event(&snap).unwrap();
+    assert!(first.group_chats.is_some() && first.cue_direct_chats.is_some());
+    assert!(mgr.prepare_snapshot_event(&snap).is_none());
+    locked.store.accounts[0].quota_percent = Some(97);
+    let metadata = mgr.prepare_snapshot_event(&SessionManager::snapshot_from_locked(&locked)).unwrap();
+    assert!(metadata.group_chats.is_none() && metadata.cue_direct_chats.is_none());
+    locked.store.cue_direct_chats[0].messages[0].content = "edited".into();
+    let changed = mgr.prepare_snapshot_event(&SessionManager::snapshot_from_locked(&locked)).unwrap();
+    assert!(changed.group_chats.is_none());
+    assert_eq!(changed.cue_direct_chats.unwrap()[0].messages[0].content, "edited");
+    locked.store.cue_direct_chats.clear();
+    let cleared = mgr.prepare_snapshot_event(&SessionManager::snapshot_from_locked(&locked)).unwrap();
+    assert!(cleared.cue_direct_chats.unwrap().is_empty());
+  }
+
+  #[tokio::test]
   async fn snapshot_hash_deduplicates_identical_and_detects_changes() {
     let temp_dir = std::env::temp_dir().join(format!("maam-snap-hash-{}", Uuid::new_v4().simple()));
     let _ = std::fs::remove_dir_all(&temp_dir);
@@ -2736,6 +2888,45 @@
     let _ = std::fs::remove_dir_all(&temp_dir);
   }
 
+  #[tokio::test]
+  async fn targeted_proxy_check_does_not_include_other_accounts() {
+    let mgr = SessionManager::new(std::env::temp_dir().join(format!("agentme-routes-{}", Uuid::new_v4())));
+    mgr.inner.lock().await.store.accounts = vec![
+      make_test_account(ProviderId::muse(), "first", "A"),
+      make_test_account(ProviderId::muse(), "second", "B"),
+    ];
+    let one = mgr.check_accounts_proxy_health("muse", Some("second"), false).await.unwrap();
+    assert_eq!(one.len(), 1);
+    assert_eq!(one[0].uuid, "second");
+    assert!(!one[0].configured);
+    assert!(mgr.check_accounts_proxy_health("muse", Some("missing"), true).await.unwrap().is_empty());
+    assert_eq!(mgr.check_accounts_proxy_health("muse", None, true).await.unwrap().len(), 2);
+  }
+
+  #[test]
+  fn startup_restore_only_reserves_the_first_switch() {
+    let first = SessionManager::new(std::env::temp_dir().join(format!("agentme-startup-{}", Uuid::new_v4())));
+    assert_eq!(first.reserve_startup_switch(), Some(INITIAL_SWITCH_SEQ + 1));
+    assert_eq!(first.reserve_startup_switch(), None);
+    let manual = SessionManager::new(std::env::temp_dir().join(format!("agentme-click-{}", Uuid::new_v4())));
+    let selected = manual.current_seq.fetch_add(1, Ordering::SeqCst) + 1;
+    assert_eq!(manual.reserve_startup_switch(), None);
+    assert_eq!(manual.current_seq.load(Ordering::SeqCst), selected);
+  }
+
+  #[cfg(desktop)]
+  #[test]
+  fn early_visibility_requires_input_and_the_same_page() {
+    let start = Url::parse("https://example.test/chat").unwrap();
+    let other = Url::parse("https://example.test/other").unwrap();
+    let painted = SessionManager::parse_readiness_state_raw(r#"{"paintReady":true}"#);
+    let ready = SessionManager::parse_readiness_state_raw(r#"{"inputReady":true}"#);
+    assert!(!painted.ready_before_finish(&start, Some(&start)));
+    assert!(!ready.ready_before_finish(&start, None));
+    assert!(!ready.ready_before_finish(&start, Some(&other)));
+    assert!(ready.ready_before_finish(&start, Some(&start)));
+  }
+
   #[test]
   fn webview_readiness_separates_paint_from_input_ready() {
     assert_eq!(
@@ -2927,6 +3118,18 @@
     assert_eq!(disk_uuids, vec![u3, u1, u2]);
 
     let _ = std::fs::remove_dir_all(&temp_dir);
+  }
+
+  #[test]
+  fn manual_pull_keeps_snapshot_failures_after_incremental_updates() {
+    use super::sync_ops::CloudPullOutcome;
+    for count in [0, 4] {
+      let failure = CloudPullOutcome::Failed("解密失败".to_owned());
+      let err = SessionManager::manual_pull_status(failure, count).unwrap_err();
+      assert!(err.contains("解密失败") && err.contains(&format!("{count} 条")));
+    }
+    assert_eq!(SessionManager::manual_pull_status(CloudPullOutcome::UpToDate, 0).unwrap(), "实时消息已是最新");
+    assert!(SessionManager::manual_pull_status(CloudPullOutcome::Applied, 3).unwrap().contains("3 条"));
   }
 
   #[test]
@@ -3153,6 +3356,31 @@
     other.updated_at_ms = 43;
     assert!(SessionManager::merge_synced_pool(&mut current, other.clone()));
     assert_eq!(current, other);
+  }
+
+  #[test]
+  #[cfg(desktop)]
+  fn pool_edits_preserve_unaffected_fixed_routes() {
+    let pool: ProxyPool = serde_json::from_value(serde_json::json!({
+      "id": "test", "name": "old", "updatedAtMs": 1,
+      "proxies": ["http://127.0.0.1:19001"],
+      "subscriptionNodes": [
+        {"id":"one", "name":"A", "protocol":"test", "server":"localhost", "port":19002, "outbound":{}},
+        {"id":"two", "name":"B", "protocol":"test", "server":"localhost", "port":19003, "outbound":{}}
+      ]
+    })).unwrap();
+    let mut edited = pool.clone();
+    edited.name = "new".into();
+    edited.updated_at_ms += 1;
+    assert!(!SessionManager::pool_route_changed(&pool, &edited, None));
+    edited.subscription_nodes[0].enabled = false;
+    assert!(SessionManager::pool_route_changed(&pool, &edited, None));
+    assert!(SessionManager::pool_route_changed(&pool, &edited, Some("one")));
+    assert!(!SessionManager::pool_route_changed(&pool, &edited, Some("two")));
+    let manual = Some("manual:http://127.0.0.1:19001");
+    assert!(!SessionManager::pool_route_changed(&pool, &edited, manual));
+    edited.proxies.clear();
+    assert!(SessionManager::pool_route_changed(&pool, &edited, manual));
   }
 
   #[test]

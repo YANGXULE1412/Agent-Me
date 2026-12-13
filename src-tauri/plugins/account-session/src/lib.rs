@@ -177,11 +177,11 @@ pub async fn set_ui_language(app: &AppHandle, english: bool) -> Result<(), Strin
 }
 
 #[cfg(mobile)]
-pub async fn check_capabilities(app: &AppHandle) -> Result<MobileCapabilitiesResponse, String> {
+pub async fn check_capabilities(app: &AppHandle, include_profile_names: bool) -> Result<MobileCapabilitiesResponse, String> {
   let bridge = app.state::<MobileSessionBridge<tauri::Wry>>();
   bridge
     .0
-    .run_mobile_plugin_async("checkCapabilities", serde_json::json!({}))
+    .run_mobile_plugin_async("checkCapabilities", serde_json::json!({ "includeProfileNames": include_profile_names }))
     .await
     .map_err(|e| e.to_string())
 }

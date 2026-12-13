@@ -420,7 +420,7 @@ export function renderSyncModalHtml(
           </div>
           <label class="sync-relay-toggle">
             <input id="sync-include-proxy-toggle" type="checkbox" ${modal.includeProxy ? "checked" : ""} ${busyAny ? "disabled" : ""} />
-            <span>${tHtml("同步 / 导出时包含账号代理与代理池配置（默认关闭，跨设备建议关闭）")}</span>
+            <span>${tHtml("同步、导出和导入时包含账号代理与代理池配置（默认关闭，跨设备传输时需在两端勾选）")}</span>
           </label>
           ${syncAccountPickerHtml}
           ${tabBody}

@@ -140,6 +140,10 @@ private struct HttpRequestArgs: Decodable {
   let body: String?
 }
 
+private struct CapabilitiesArgs: Decodable {
+  let includeProfileNames: Bool?
+}
+
 private struct CapabilitiesResult: Encodable {
   let multiProfileSupported: Bool
   let profileNames: [String]
@@ -176,19 +180,13 @@ public class AccountSessionPlugin: Plugin {
     }
   }
 
-  private static func shellBackgroundColor(themeOverride: String? = nil) -> UIColor {
-    if themeOverride == "dark" {
-      return UIColor(red: 17.0 / 255.0, green: 17.0 / 255.0, blue: 17.0 / 255.0, alpha: 1.0)
-    }
-    if themeOverride == "light" {
-      return UIColor(red: 237.0 / 255.0, green: 237.0 / 255.0, blue: 237.0 / 255.0, alpha: 1.0)
-    }
-    return UIColor { traitCollection in
-      if traitCollection.userInterfaceStyle == .dark {
-        return UIColor(red: 17.0 / 255.0, green: 17.0 / 255.0, blue: 17.0 / 255.0, alpha: 1.0)
-      }
-      return UIColor(red: 237.0 / 255.0, green: 237.0 / 255.0, blue: 237.0 / 255.0, alpha: 1.0)
-    }
+  static func shellBackgroundColor(themeOverride: String? = nil) -> UIColor {
+    // 与管理页的 --wx-list-bg 一致，旋转或调整安全区时不会露出异色背景。
+    let light = UIColor(red: 246/255, green: 248/255, blue: 252/255, alpha: 1)
+    let dark = UIColor(red: 19/255, green: 27/255, blue: 46/255, alpha: 1)
+    if themeOverride == "dark" { return dark }
+    if themeOverride == "light" { return light }
+    return UIColor { $0.userInterfaceStyle == .dark ? dark : light }
   }
 
   private static func applyShellBackgroundColor(_ bgColor: UIColor, to wv: WKWebView) {
@@ -344,6 +342,11 @@ public class AccountSessionPlugin: Plugin {
   }
 
   @objc public func checkCapabilities(_ invoke: Invoke) {
+    let args = try? invoke.parseArgs(CapabilitiesArgs.self)
+    if args?.includeProfileNames == false {
+      invoke.resolve(CapabilitiesResult(multiProfileSupported: true, profileNames: []))
+      return
+    }
     DispatchQueue.main.async {
       if #available(iOS 17.0, *) {
         WKWebsiteDataStore.fetchAllDataStoreIdentifiers { uuids in

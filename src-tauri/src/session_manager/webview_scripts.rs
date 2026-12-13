@@ -645,6 +645,7 @@ pub(super) const LOGIN_CAPTURE_INIT_JS: &str = r#"(() => {
     };
     const saveDetail = (detail) => {
       if (!detail || !detail.planLabel) return;
+      detail.observedAtMs = Date.now();
       window.__maamQuotaDetail = detail;
       try { localStorage.setItem('__maam_cached_quota_detail_v2__', JSON.stringify(detail)); } catch (_) {}
       const rem = typeof detail.planUsedPercent === 'number'
@@ -2581,7 +2582,8 @@ pub(super) const IDENTITY_PROBE_JS: &str = r#"(() => {
       const visible = visibleMuseQuota(detail);
       if (visible) {
         const next = visible.detail;
-        if (Object.keys(next).some(key => next[key] !== detail?.[key])) {
+        if (!detail?.observedAtMs || Object.keys(next).some(key => next[key] !== detail?.[key])) {
+          next.observedAtMs = Date.now();
           if (typeof window.__maamSaveDetail === 'function') window.__maamSaveDetail(next);
           else window.__maamQuotaDetail = next;
         }
@@ -3011,6 +3013,7 @@ pub(super) const IDENTITY_PROBE_JS: &str = r#"(() => {
       quotaText: quota.text || '',
       quotaPct: quota.pct,
       quotaDetail: quota.detail || null,
+      replyPending: window.__maamWebReplyTracker?.pending === true,
       pendingHotkey
     });
   } catch (_) {

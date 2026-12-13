@@ -292,6 +292,7 @@ pub fn parse_quota_summary(
   };
 
   let detail = Some(QuotaDetail {
+    observed_at_ms: Some(crate::storage::now_ms()),
     plan_label: plan_name,
     plan_value,
     plan_subtext: end_date,

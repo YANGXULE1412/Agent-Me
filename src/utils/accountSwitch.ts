@@ -69,7 +69,7 @@ export function restoreSwitchHistory(
 ): ManagerSnapshot | null {
   let { groupChats, cueDirectChats } = reply;
   if (groupChats === undefined) {
-    if (!reply.groupChatsVersion || reply.groupChatsVersion !== current?.groupChatsVersion) return null;
+    if (!reply.groupChatsVersion || reply.groupChatsVersion !== current?.groupChatsVersion || !current.groupChats) return null;
     groupChats = current.groupChats;
   }
   if (cueDirectChats === undefined && reply.cueDirectChatsVersion) {

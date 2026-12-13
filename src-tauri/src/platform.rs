@@ -106,10 +106,6 @@ pub fn build_timezone_override_init_js(timezone: &str) -> String {
   }} catch (_) {{
     return;
   }}
-  window.__maamTimezoneOverride = TZ;
-
-  const nativeResolvedOptions = NativeDTF.prototype.resolvedOptions;
-  const nativeFormat = NativeDTF.prototype.format;
   const nativeFormatToParts = NativeDTF.prototype.formatToParts;
   const nativeValueOf = NativeDate.prototype.valueOf;
   const nativeGetUTCFullYear = NativeDate.prototype.getUTCFullYear;
@@ -141,8 +137,14 @@ pub fn build_timezone_override_init_js(timezone: &str) -> String {
     longNameFmt = new NativeDTF('en-US', {{ timeZone: TZ, timeZoneName: 'long' }});
   }} catch (_) {{}}
 
+  // Local date fields are usually read together. Cache one second only so
+  // offsets are recomputed across daylight saving transitions.
+  let lastSecond = NaN;
+  let lastOffset = 0;
   const getOffsetMinutes = (ms) => {{
     if (!Number.isFinite(ms)) return 0;
+    const realSec = Math.floor(ms / 1000) * 1000;
+    if (realSec === lastSecond) return lastOffset;
     const parts = nativeFormatToParts.call(partsFmt, new NativeDate(ms));
     let y = 1970, mo = 1, d = 1, h = 0, mi = 0, s = 0;
     for (let i = 0; i < parts.length; i++) {{
@@ -155,8 +157,9 @@ pub fn build_timezone_override_init_js(timezone: &str) -> String {
       else if (p.type === 'second') s = Number(p.value);
     }}
     const wallUtc = NativeDate.UTC(y, mo - 1, d, h, mi, s);
-    const realSec = Math.floor(ms / 1000) * 1000;
-    return Math.round((realSec - wallUtc) / 60000);
+    lastOffset = Math.round((realSec - wallUtc) / 60000);
+    lastSecond = realSec;
+    return lastOffset;
   }};
 
   const shiftedUtcDate = (dateObj) => {{
@@ -336,13 +339,7 @@ pub fn build_timezone_override_init_js(timezone: &str) -> String {
     return nativeToLocaleTimeString.call(this, locales, injectTzOpt(options));
   }};
 
-  const _origResolved = nativeResolvedOptions;
-  if (typeof _origResolved === 'function') {{
-    NativeDTF.prototype.resolvedOptions = function () {{
-      return _origResolved.call(this);
-    }};
-  }}
-  void nativeFormat;
+  window.__maamTimezoneOverride = TZ;
 }})();"#
   )
 }
@@ -4176,6 +4173,39 @@ pub use tauri_plugin_account_session as mobile;
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn webview_timezone_applies_on_first_load_and_repeat_injection() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let probe = r#"
+      const assert = require('node:assert/strict');
+      globalThis.window = globalThis;
+      const init = require('node:fs').readFileSync(0, 'utf8');
+      for (let i = 0; i < 2; i++) {
+        eval(init);
+        assert.equal(Intl.DateTimeFormat().resolvedOptions().timeZone, 'America/New_York');
+        assert.equal(Intl.DateTimeFormat('en', { timeZone: 'Asia/Tokyo' }).resolvedOptions().timeZone, 'Asia/Tokyo');
+        const winter = new Date('2026-01-01T01:00:00Z');
+        assert.equal(winter.getTimezoneOffset(), 300);
+        assert.equal(winter.getHours(), 20);
+        assert.equal(winter.getDate(), 31);
+        assert.equal(new Date('2026-07-01T12:00:00Z').getTimezoneOffset(), 240);
+        const boundary = new Date('2026-03-08T06:59:59.999Z');
+        assert.equal(boundary.getHours(), 1);
+        assert.equal(boundary.getMilliseconds(), 999);
+        boundary.setTime(boundary.valueOf() + 1);
+        assert.equal(boundary.getHours(), 3);
+        assert.equal(boundary.getTimezoneOffset(), 240);
+      }
+    "#;
+    let mut child = Command::new("node")
+      .args(["-e", probe]).env("TZ", "UTC")
+      .stdin(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    child.stdin.take().unwrap().write_all(build_timezone_override_init_js("America/New_York").as_bytes()).unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+  }
 
   #[test]
   fn parse_and_format_account_proxy_rules() {
