@@ -83,6 +83,8 @@ mod group_chat;
 mod integrations;
 #[cfg(desktop)]
 mod muse_browser_share;
+#[cfg(desktop)]
+mod page_translation;
 mod keep_alive;
 mod notes_ops;
 mod scheduler;
@@ -1265,11 +1267,12 @@ impl SessionManager {
     let mut loaded = load_or_migrate_store(&store_path);
     let mut healed_task_names = false;
     for acc in &mut loaded.store.accounts {
+      let follows_agent = acc.auto_alias || acc.agent_name.as_deref() == Some(acc.alias.as_str());
       if acc.agent_name.as_deref().is_some_and(Self::is_task_like_agent_name) {
         acc.agent_name = None;
         healed_task_names = true;
       }
-      if Self::is_task_like_agent_name(&acc.alias) {
+      if (!acc.provider_id.is_muse() || follows_agent) && Self::is_task_like_agent_name(&acc.alias) {
         acc.alias = if acc.auth_state == AuthState::Authenticated {
           "已登录账号".to_string()
         } else {

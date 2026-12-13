@@ -1286,6 +1286,19 @@ impl SessionManager {
   }
 
   #[cfg(desktop)]
+  pub(super) fn select_builtin_browser_tab_locked(state: &mut InnerState, tab: &str, muse_lease: Option<&str>) {
+    if let Some(lease) = muse_lease {
+      Self::set_muse_active_tab(state, lease, tab);
+      // Persistent shares have their own selection even when the right pane is visible.
+      if state.builtin_browser_active_tab_id.is_some() && (state.modal_active ||
+        !state.builtin_browser_visible || Self::muse_persistent_background_sharing(state)) {
+        return;
+      }
+    }
+    state.builtin_browser_active_tab_id = Some(tab.to_owned());
+  }
+
+  #[cfg(desktop)]
   pub(super) async fn builtin_browser_tabs_action_scoped(
     self: &Arc<Self>,
     app: &AppHandle,
@@ -1338,17 +1351,7 @@ impl SessionManager {
               Self::add_muse_tab(&mut locked, lease, &new_id, &new_label);
             }
             let previous = locked.builtin_browser_active_tab_id.clone();
-            let update_user_active = if muse.is_some()
-              && (locked.modal_active || !locked.builtin_browser_visible)
-            {
-              if locked.builtin_browser_active_tab_id.is_none() {
-                locked.builtin_browser_active_tab_id = Some(new_id.clone());
-              }
-              false
-            } else {
-              locked.builtin_browser_active_tab_id = Some(new_id.clone());
-              true
-            };
+            Self::select_builtin_browser_tab_locked(&mut locked, &new_id, muse.map(|(lease, _)| lease));
             locked.builtin_browser_applied_proxy = proxy.as_ref().map(|u| u.to_string());
             let r = locked.builtin_browser_rect;
             let (px, py, pw, ph) = r.unwrap_or((420.0, 52.0, 760.0, 680.0));
@@ -1371,7 +1374,7 @@ impl SessionManager {
               let mut locked = self.inner.lock().await;
               locked.builtin_browser_tabs.retain(|t| t.id != new_id);
               Self::forget_muse_tab(&mut locked, &new_id);
-              if update_user_active && locked.builtin_browser_active_tab_id.as_ref() == Some(&new_id) {
+              if locked.builtin_browser_active_tab_id.as_ref() == Some(&new_id) {
                 locked.builtin_browser_active_tab_id = previous.filter(|id| locked.builtin_browser_tabs.iter().any(|t| &t.id == id))
                   .or_else(|| locked.builtin_browser_tabs.last().map(|t| t.id.clone()));
               }
@@ -1417,14 +1420,7 @@ impl SessionManager {
           if let Some(status @ DiscardedTab::Failed) = locked.builtin_browser_discarded_tabs.get_mut(tid) {
             *status = DiscardedTab::Idle;
           }
-          if let Some((lease, _)) = muse {
-            Self::set_muse_active_tab(&mut locked, lease, tid);
-            if !locked.modal_active && locked.builtin_browser_visible {
-              locked.builtin_browser_active_tab_id = Some(tid.to_string());
-            }
-          } else {
-            locked.builtin_browser_active_tab_id = Some(tid.to_string());
-          }
+          Self::select_builtin_browser_tab_locked(&mut locked, tid, muse.map(|(lease, _)| lease));
           Self::apply_desktop_layout_locked(app, &locked);
           Self::builtin_browser_state_from_locked(&locked)
         };

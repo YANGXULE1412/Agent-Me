@@ -1847,6 +1847,24 @@ mod tests {
   }
 
   #[tokio::test]
+  async fn persistent_muse_tab_selection_does_not_follow_or_replace_the_user_selection() {
+    let (manager, id, _) = fixture_with_opts(true, true, true, true).await;
+    let mut state = manager.inner.lock().await;
+    state.builtin_browser_tabs.push(BuiltinBrowserTabEntry {
+      id: "tab_2".into(), label: "fixture2".into(),
+      url: "https://example.test/".into(), title: "Fixture 2".into(),
+    });
+    SessionManager::add_muse_tab(&mut state, &id, "tab_2", "fixture2");
+    SessionManager::select_builtin_browser_tab_locked(&mut state, "tab_2", Some(&id));
+    assert_eq!(state.builtin_browser_active_tab_id.as_deref(), Some("tab_1"));
+    assert_eq!(state.muse_browser_share.as_ref().unwrap().current_label(&state).unwrap(), "fixture2");
+    SessionManager::select_builtin_browser_tab_locked(&mut state, "tab_2", None);
+    SessionManager::select_builtin_browser_tab_locked(&mut state, "tab_1", Some(&id));
+    assert_eq!(state.builtin_browser_active_tab_id.as_deref(), Some("tab_2"));
+    assert_eq!(state.muse_browser_share.as_ref().unwrap().current_label(&state).unwrap(), "fixture");
+  }
+
+  #[tokio::test]
   async fn persistent_background_never_enrolls_private_user_tab_and_active_tab_sharing_is_scoped() {
     let (manager, id, _) = fixture_with_opts(true, true, true, true).await;
     let mut state = manager.inner.lock().await;

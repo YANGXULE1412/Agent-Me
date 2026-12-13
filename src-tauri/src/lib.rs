@@ -2054,17 +2054,26 @@ async fn builtin_browser_control(
   mgr: State<'_, Arc<SessionManager>>,
   webview: tauri::Webview,
   action: String,
-) -> Result<(), String> {
+  tab_id: Option<String>,
+  translation_id: Option<String>,
+  page_url: Option<String>,
+) -> Result<Option<&'static str>, String> {
   if webview.label() != "manager" {
     return Err("仅账号管理页可以操作内置浏览器导航".to_string());
   }
   #[cfg(desktop)]
   {
-    mgr.builtin_browser_control(&app, action).await
+    if matches!(action.as_str(), "translate_start" | "translate_next" | "translate_restore") {
+      let (Some(tab), Some(id)) = (tab_id, translation_id) else {
+        return Err("缺少翻译页面信息".into());
+      };
+      return mgr.translate_builtin_page(&app, &action, &tab, &id, page_url.as_deref()).await.map(Some);
+    }
+    mgr.builtin_browser_control(&app, action).await.map(|_| None)
   }
   #[cfg(not(desktop))]
   {
-    let _ = (app, mgr, action);
+    let _ = (app, mgr, action, tab_id, translation_id, page_url);
     Err("内置分屏浏览器仅支持桌面端".to_string())
   }
 }

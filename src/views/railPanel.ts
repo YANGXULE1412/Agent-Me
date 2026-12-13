@@ -23,7 +23,7 @@ import {
   findAccountPageError,
   groupHasNeedsAuth,
   isSameKey,
-  localizeAccountAlias,
+  sidebarAccountName,
   localizeProviderShortName,
   resolveAccountAvatarUrl,
 } from "../utils/accountHelpers";
@@ -223,7 +223,7 @@ export function renderRailPanel(params: RailRenderParams): string {
         <button id="check-update-btn" class="wx-rail-util-btn ${hasUpdate ? "has-update" : ""}" title="${hasUpdate ? t("发现新版本 v{0}（点击更新）", escapeHtml(latestVersion || "")) : t("检查更新")}" type="button">
           ${ICON_UPDATE}
           <span>${hasUpdate ? tHtml("新版") : tHtml("更新")}</span>
-          ${hasUpdate ? `<span class="update-dot" aria-hidden="true"></span>` : ""}
+          ${hasUpdate ? `<i class="update-dot" aria-hidden="true"></i>` : ""}
         </button>
         <button id="settings-btn" class="wx-rail-util-btn ${state.globalShortcutError ? "has-warn" : ""}" title="${state.globalShortcutError ? escapeHtml(state.globalShortcutError) : t("托盘常驻与全局快捷键设置")}" type="button">
           ${ICON_SETTINGS}
@@ -253,13 +253,13 @@ export function renderRailFlyoutHtml(
             const quotaState = resolveQuotaState(acc);
             const presence = resolveAccountPresence(state, acc);
             const summary = buildSidebarQuotaSummary(acc, presence, quotaState);
-            const displayAlias = localizeAccountAlias(acc.alias);
+            const displayAlias = sidebarAccountName(acc);
             return `
               <button class="wx-flyout-item ${active ? "active" : ""}" data-flyout-provider="${escapeHtml(acc.providerId)}" data-flyout-uuid="${escapeHtml(acc.uuid)}" type="button">
                 <span class="wx-flyout-avatar">
                   ${av ? `<img src="${escapeHtml(av)}" alt="" />` : `<span>${escapeHtml(computeAvatarText(acc))}</span>`}
                 </span>
-                <span class="wx-flyout-name">${escapeHtml(displayAlias)}</span>
+                <span class="wx-flyout-name" title="${escapeHtml(displayAlias)}">${escapeHtml(displayAlias)}</span>
                 ${renderQuotaOrb(acc, summary, "mini")}
               </button>
             `;

@@ -5389,9 +5389,15 @@ impl SessionManager {
             if target.alias != cleaned {
               target.alias = cleaned.to_string();
               alias_updated = Some(cleaned.to_string());
+              changed = true;
             }
-            target.auto_alias = false;
-            changed = true;
+            // Muse often reports the user's profile before the companion mounts.
+            // Keep that fallback replaceable, just like a placeholder.
+            let follow_name = key.provider_id.is_muse() && !cleaned.contains('@');
+            if target.auto_alias != follow_name {
+              target.auto_alias = follow_name;
+              changed = true;
+            }
           }
         } else if let Some(raw_soft) = soft_identity_opt {
           let cleaned = raw_soft.trim();
@@ -5911,11 +5917,16 @@ impl SessionManager {
       target.agent_name = Some(clean.to_string());
       changed = true;
     }
+    // A manual note can also contain '@'. Only replace an actual address on Muse.
+    let email_alias = target.alias.split_once('@').is_some_and(|(name, domain)| {
+      !key.provider_id.is_muse() || (!name.is_empty() && !target.alias.contains(char::is_whitespace)
+        && !domain.contains('@') && domain.split_once('.').is_some_and(|(a, b)| !a.is_empty() && !b.is_empty()))
+    });
     let should_sync_alias = target.auto_alias
       || target.alias == "待登录账号"
       || target.alias == "已登录账号"
-      || target.alias.contains('@')
-      || Self::is_task_like_agent_name(&target.alias)
+      || email_alias
+      || (!key.provider_id.is_muse() && Self::is_task_like_agent_name(&target.alias))
       || prev_agent.as_deref() == Some(target.alias.as_str());
     let mut alias_updated = None;
     if should_sync_alias && target.alias != clean {

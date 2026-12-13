@@ -32,6 +32,15 @@ export function localizeAccountAlias(alias: string | null | undefined): string {
   return clean === "已登录账号" ? t("已登录账号") : (alias ?? "");
 }
 
+export function sidebarAccountName(acc: AccountRecord): string {
+  const alias = localizeAccountAlias(acc.alias);
+  const name = acc.providerId === "muse" ? acc.agentName?.trim() : "";
+  if (!name || name === alias) return alias;
+  if (acc.autoAlias || !alias || /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(alias) || ["待登录账号", "已登录账号"].includes(acc.alias)) return name;
+  // Legacy profile names and manual notes share the same stored field.
+  return `${alias} · ${name}`;
+}
+
 export function isSameKey(a: AccountKey | null, b: AccountRecord): boolean {
   return Boolean(a && a.providerId === b.providerId && a.uuid === b.uuid);
 }
@@ -331,7 +340,7 @@ export function renderCategoryIcon(
 }
 
 export function computeAvatarText(acc: AccountRecord): string {
-  if (acc.autoAlias) {
+  if (acc.autoAlias && !acc.agentName) {
     return "@";
   }
   const clean = acc.alias.trim();

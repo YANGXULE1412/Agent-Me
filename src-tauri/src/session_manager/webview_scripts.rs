@@ -2843,161 +2843,93 @@ pub(super) const IDENTITY_PROBE_JS: &str = r#"(() => {
         return clean;
       };
       const apiCand = isValidAgent(window.__maamAgentName || '');
-      if (apiCand) return apiCand;
-      const pathLower = String(location.pathname || '').toLowerCase();
-      const isNonCompanionRoute = /\/(settings|account|profile|billing|usage|plan|plans|subscription|integrations?|connections?|extensions?|help|about|privacy|terms|details?)\b/i.test(pathLower);
-      const hasOpenDialog = Boolean(document.querySelector('[role="dialog"][aria-modal="true"], [data-state="open"][role="dialog"]'));
-      if (isNonCompanionRoute || hasOpenDialog) return '';
-      const isInsideTaskSection = (el) => {
-        let p = el && el.parentElement;
-        for (let d = 0; p && d < 4; d++, p = p.parentElement) {
-          const t = (p.innerText || '').trim();
-          if (!t) continue;
-          if ((t.includes('预定任务') || /\bScheduled\b|\bTasks\b/i.test(t)) && !t.includes('已连接') && !/\bConnected\b/i.test(t)) {
-            return true;
-          }
-        }
-        return false;
+      const isMuse = host === 'muse.ai' || host.endsWith('.muse.ai');
+      const anchors = '[data-hatch-avatar-host], [data-hatch-media-owner="avatar-layer"], [data-hatch-avatar-media-static], [class*="hatch-avatar" i]';
+      if (!isMuse && (apiCand || !document.querySelector(anchors))) return apiCand;
+      if (/\/(settings|account|profile|billing|usage|plans?|subscription|integrations?|connections?|extensions?|help|about|privacy|terms|details?)\b/i.test(location.pathname) ||
+          document.querySelector('dialog[open], [role="dialog"][aria-modal="true"], [data-state="open"][role="dialog"]')) return '';
+
+      const ignore = 'nav, article, [role="log"], [data-message-id], [data-message-author-role], [data-testid*="message" i], [data-testid*="task" i], [hidden], [data-hatch-avatar-host-hidden="true"]';
+      const visibleRect = el => {
+        if (el.closest?.(ignore) || el.checkVisibility?.({checkOpacity:true, checkVisibilityCSS:true}) === false) return null;
+        const r = el.getBoundingClientRect?.();
+        if (!r || !r.width || !r.height || r.bottom <= 0 || (window.innerHeight && r.top >= window.innerHeight)) return null;
+        if (window.innerWidth && (r.right <= 0 || r.left >= window.innerWidth)) return null;
+        return r;
       };
-      if (host.endsWith('muse.ai') || document.querySelector('[data-hatch-avatar-host], [data-hatch-media-owner="avatar-layer"]')) {
-        const directSelectors = [
-          '[data-testid*="hatch-name" i]',
-          '[data-testid*="companion-name" i]',
-          '[data-testid*="agent-name" i]',
-          '[class*="hatch-name" i]',
-          '[class*="companion-name" i]'
-        ];
-        for (const sel of directSelectors) {
-          const el = document.querySelector(sel);
-          if (el && !isInsideTaskSection(el)) {
-            const candidate = isValidAgent(el.innerText || el.textContent || '');
-            if (candidate) return candidate;
+      const readName = el => {
+        if (el.closest?.('a, [aria-hidden="true"], [role="dialog"]')) return '';
+        for (let p = el.parentElement, d = 0; p && p !== document.body && d < 4; p = p.parentElement, d++) {
+          if ((p.childElementCount || 0) > 16 || p.clientHeight > 280) break;
+          const text = (p.innerText || '').trim();
+          if (text.length > 300) break;
+          if (/预定任务|\bScheduled\b|\bTasks\b/i.test(text) && !/已连接|\bConnected\b/i.test(text)) return '';
+        }
+        return isValidAgent(el.innerText || el.textContent || '');
+      };
+      const remember = name => {
+        // A later probe may see the header temporarily unmounted during navigation.
+        window.__maamAgentName = name;
+        return name;
+      };
+      const names = '[data-testid*="hatch-name" i], [data-testid*="companion-name" i], [data-testid*="agent-name" i], [data-testid*="muse-name" i], [class*="hatch-name" i], [class*="companion-name" i]';
+      for (const el of document.querySelectorAll(names)) {
+        const name = visibleRect(el) && readName(el);
+        if (name) return remember(name);
+      }
+
+      // The Windows header can span the whole window. Bound the name relative
+      // to its avatar, not the header width or the conversation's document title.
+      const besideAvatar = (avatar, r, generic) => {
+        const button = avatar.closest?.('button');
+        let best = '', bestScore = -Infinity;
+        const seen = new Set();
+        let box = avatar.parentElement;
+        for (let depth = 0; box && box !== document.body && depth < 4; depth++, box = box.parentElement) {
+          const rect = box.getBoundingClientRect();
+          if (rect.height > (generic ? 160 : 240)) break;
+          for (const node of box.querySelectorAll('h1, h2, h3, h4, p, span, div, strong, b')) {
+            if (seen.has(node)) continue;
+            seen.add(node);
+            if (node === avatar || node.contains(avatar) || avatar.contains(node)) continue;
+            const heading = /^H[1-4]$/.test(node.tagName);
+            if (!heading && node.children?.length) continue;
+            const nodeButton = node.closest?.('button');
+            if (nodeButton && nodeButton !== button) continue;
+            const sr = visibleRect(node);
+            if (!sr || sr.height > 44 || sr.width > 360) continue;
+            const dx = Math.abs(sr.left + sr.width / 2 - r.left - r.width / 2);
+            const inline = button && nodeButton === button && Math.abs(sr.top + sr.height / 2 - r.top - r.height / 2) <= 24;
+            if (inline ? dx > 180 : (dx > Math.max(56, sr.width / 2) || sr.top < r.top + r.height * 0.4 || sr.top > r.bottom + 56)) continue;
+            const name = readName(node);
+            if (!name) continue;
+            const style = window.getComputedStyle?.(node);
+            const score = (heading ? 300 : 0) + (parseFloat(style?.fontSize) || 0) * 10
+              + (parseInt(style?.fontWeight, 10) >= 600 ? 60 : 0) - dx - Math.max(0, sr.top - r.bottom);
+            if (score > bestScore) { bestScore = score; best = name; }
           }
         }
-        const rawDocTitle = (document.title || '').trim();
-        if (rawDocTitle && host.endsWith('muse.ai')) {
-          const titleParts = rawDocTitle.split(/\s*[—–\-|·]\s*/);
-          for (const part of titleParts) {
-            const cand = isValidAgent(part);
-            if (cand) return cand;
-          }
-        }
-        const statusCandidates = document.querySelectorAll('span, div, p');
-        for (const el of statusCandidates) {
-          const txt = (el.textContent || '').trim();
-          if (txt !== '已连接' && txt !== 'Connected') continue;
-          const r = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
-          if (!r || r.width === 0 || r.height === 0) continue;
-          let card = el.parentElement;
-          for (let up = 0; card && up < 4; up++, card = card.parentElement) {
-            if (card.querySelector('[data-hatch-avatar-host], [data-hatch-media-owner="avatar-layer"]')) {
-              break;
-            }
-          }
-          if (!card || !card.querySelector('[data-hatch-avatar-host], [data-hatch-media-owner="avatar-layer"]')) continue;
-          for (const sib of card.querySelectorAll('h1, h2, h3, h4, div, span, p')) {
-            if (sib === el || sib.contains(el) || isInsideTaskSection(sib) || (sib.closest && sib.closest('a'))) continue;
-            const sr = sib.getBoundingClientRect ? sib.getBoundingClientRect() : null;
-            if (!sr || sr.height === 0 || sr.height > 44 || sr.bottom > r.top + 8 || (r.top - sr.bottom) > 64) continue;
-            const cand = isValidAgent(sib.innerText || sib.textContent || '');
-            if (cand && (!sib.children || sib.children.length === 0 || sib.tagName.startsWith('H'))) {
-              return cand;
-            }
-          }
-        }
-        const hatchAnchor = document.querySelector('[data-hatch-avatar-host], [data-hatch-media-owner="avatar-layer"]');
-        const ar = hatchAnchor && hatchAnchor.getBoundingClientRect ? hatchAnchor.getBoundingClientRect() : null;
-        if (hatchAnchor && ar && ar.width > 0 && ar.height > 0) {
-          const anchorBtn = hatchAnchor.closest ? hatchAnchor.closest('button') : null;
-          const scored = [];
-          const seenCands = new Set();
-          let cur = hatchAnchor.parentElement;
-          for (let depth = 0; cur && depth < 4; depth++, cur = cur.parentElement) {
-            const rect = cur.getBoundingClientRect ? cur.getBoundingClientRect() : null;
-            if (!rect || rect.height > 240 || rect.width > 420) break;
-            for (const node of cur.querySelectorAll('h1, h2, h3, h4, p, span, div')) {
-              if (seenCands.has(node)) continue;
-              seenCands.add(node);
-              if (node === hatchAnchor || node.contains(hatchAnchor) || hatchAnchor.contains(node)) continue;
-              if (isInsideTaskSection(node) || (node.closest && node.closest('a, nav, [data-testid*="message" i], [data-message-author-role], [role="log"]'))) continue;
-              const nodeBtn = node.closest ? node.closest('button') : null;
-              if (nodeBtn && !nodeBtn.contains(hatchAnchor)) continue;
-              if (node.children && node.children.length > 0 && !node.tagName.startsWith('H')) continue;
-              const sr = node.getBoundingClientRect ? node.getBoundingClientRect() : null;
-              if (!sr || sr.height === 0 || sr.height > 44) continue;
-              if (sr.top < ar.top + ar.height * 0.4 || sr.top > ar.bottom + 56) {
-                const nearInline = anchorBtn && anchorBtn.contains(node) && Math.abs((sr.top + sr.height / 2) - (ar.top + ar.height / 2)) <= 24;
-                if (!nearInline) continue;
-              }
-              const cand = isValidAgent(node.innerText || node.textContent || '');
-              if (cand) {
-                let score = 0;
-                if (node.tagName && /^H[1-4]$/.test(node.tagName)) score += 300;
-                try {
-                  const cs = window.getComputedStyle ? window.getComputedStyle(node) : null;
-                  if (cs) {
-                    const fs = parseFloat(cs.fontSize || '0');
-                    const fw = parseInt(cs.fontWeight || '400', 10);
-                    if (Number.isFinite(fs)) score += fs * 10;
-                    if (Number.isFinite(fw) && fw >= 600) score += 60;
-                  }
-                } catch (_) {}
-                const dy = Math.max(0, sr.top - ar.bottom);
-                score -= dy * 0.5;
-                scored.push({ cand, score });
-              }
-            }
-          }
-          if (scored.length > 0) {
-            scored.sort((a, b) => b.score - a.score);
-            return scored[0].cand;
-          }
-          const ariaCand = isValidAgent(
-            (hatchAnchor.getAttribute && hatchAnchor.getAttribute('aria-label')) ||
-            (anchorBtn && anchorBtn.getAttribute && anchorBtn.getAttribute('aria-label')) ||
-            ''
-          );
-          if (ariaCand) return ariaCand;
-        }
-        if (host.endsWith('muse.ai')) {
-          const vw = window.innerWidth || 0;
-          const topScored = [];
-          for (const mediaEl of document.querySelectorAll('img, video, canvas')) {
-            const mr = mediaEl.getBoundingClientRect ? mediaEl.getBoundingClientRect() : null;
-            if (!mr || mr.width < 28 || mr.width > 120 || mr.height < 28 || mr.height > 120 || mr.top > 120) continue;
-            if (vw > 0 && Math.abs((mr.left + mr.width / 2) - vw / 2) > vw * 0.35) continue;
-            let container = mediaEl.parentElement;
-            for (let up = 0; container && up < 4; up++, container = container.parentElement) {
-              const cr = container.getBoundingClientRect ? container.getBoundingClientRect() : null;
-              if (!cr || cr.height > 160 || cr.width > 360) break;
-              for (const node of container.querySelectorAll('h1, h2, h3, h4, p, span, div')) {
-                if (node === mediaEl || node.contains(mediaEl) || isInsideTaskSection(node)) continue;
-                if (node.closest && node.closest('nav, [data-testid*="message" i], [data-message-author-role], [role="log"]')) continue;
-                if (node.children && node.children.length > 0 && !node.tagName.startsWith('H')) continue;
-                const sr = node.getBoundingClientRect ? node.getBoundingClientRect() : null;
-                if (!sr || sr.height === 0 || sr.height > 40 || sr.top < mr.top + mr.height * 0.35 || sr.top > mr.bottom + 48) continue;
-                const cand = isValidAgent(node.innerText || node.textContent || '');
-                if (cand) {
-                  let score = node.tagName && /^H[1-4]$/.test(node.tagName) ? 200 : 0;
-                  try {
-                    const cs = window.getComputedStyle ? window.getComputedStyle(node) : null;
-                    if (cs) {
-                      const fs = parseFloat(cs.fontSize || '0');
-                      if (Number.isFinite(fs)) score += fs * 10;
-                    }
-                  } catch (_) {}
-                  topScored.push({ cand, score });
-                }
-              }
-            }
-          }
-          if (topScored.length > 0) {
-            topScored.sort((a, b) => b.score - a.score);
-            return topScored[0].cand;
-          }
+        return best;
+      };
+      let aria = '';
+      for (const anchor of document.querySelectorAll(anchors)) {
+        const r = visibleRect(anchor);
+        if (!r) continue;
+        const name = besideAvatar(anchor, r, false);
+        if (name) return remember(name);
+        aria ||= isValidAgent(anchor.getAttribute?.('aria-label') || anchor.closest?.('button')?.getAttribute('aria-label') || '');
+      }
+      if (isMuse) {
+        for (const media of document.querySelectorAll('img, video, canvas')) {
+          if ((apiCand || aria) && !media.closest?.('header, [role="banner"], [class*="avatar" i], [data-testid*="avatar" i]')) continue;
+          const r = visibleRect(media);
+          if (!r || r.top > 120 || r.width < 28 || r.width > 120 || r.height < 28 || r.height > 120) continue;
+          if (window.innerWidth && Math.abs(r.left + r.width / 2 - window.innerWidth / 2) > window.innerWidth * 0.2) continue;
+          const name = besideAvatar(media, r, true);
+          if (name) return remember(name);
         }
       }
-      return '';
+      return apiCand || aria;
     };
     const agentName = extractAgentName();
     return JSON.stringify({

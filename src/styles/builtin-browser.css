@@ -323,6 +323,24 @@
   background: var(--wx-card-bg);
   border-bottom: 1px solid var(--wx-border);
 }
+#bb-translate-btn[aria-pressed="true"] {
+  color: var(--wx-accent, #2563eb);
+  border-color: currentColor;
+  background: var(--primary-soft);
+}
+#bb-translate-btn[aria-busy="true"] {
+  position: relative;
+}
+#bb-translate-btn[aria-busy="true"]::after {
+  content: "";
+  position: absolute;
+  bottom: 1px;
+  left: 5px;
+  right: 5px;
+  height: 2px;
+  background: currentColor;
+  border-radius: 3px;
+}
 .bb-task-strip:empty { display: none; }
 .bb-task {
   flex: none;

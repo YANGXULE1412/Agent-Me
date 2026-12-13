@@ -56,6 +56,7 @@ import {
 } from "./utils/accountSwitch";
 import { GROUP_WORKFLOW_PRESETS, formatGroupRoundArchiveMarkdown } from "./views/groupWorkflowPresets";
 import { initMobileTouchGestures } from "./utils/mobileGestures";
+import { PageTranslation } from "./utils/pageTranslation";
 import {
   shouldTriggerBuiltinBrowserControl,
   renderBuiltinBrowserSidePane,
@@ -103,6 +104,7 @@ import {
   isMobilePlatform,
   isSameKey,
   localizeAccountAlias,
+  sidebarAccountName,
   localizeProviderName,
   localizeProviderShortName,
   parseCueRoleUuid,
@@ -918,6 +920,23 @@ let builtinBrowserTitle = "";
 let builtinBrowserTabs: BuiltinBrowserTabInfo[] = [];
 let builtinBrowserActiveTabId = "";
 let builtinBrowserActiveTabReady = false;
+const pageTranslation = new PageTranslation(
+  (action, tabId, translationId, pageUrl) => invoke("builtin_browser_control", { action, tabId, translationId, pageUrl }),
+  patchTranslationButton,
+  (message) => showInlineNotice(tBackend(message))
+);
+
+function patchTranslationButton(): void {
+  const button = document.querySelector<HTMLButtonElement>("#bb-translate-btn");
+  if (!button) return;
+  const state = pageTranslation.state;
+  button.setAttribute("aria-pressed", String(state !== "off"));
+  button.setAttribute("aria-busy", String(state === "translating"));
+  button.title = state === "off" ? t("翻译为简体中文（将本页正文及新增文字发送至 Google）")
+    : state === "translating" ? t("正在翻译，点击恢复原文") : t("已开启网页翻译，点击恢复原文");
+  button.setAttribute("aria-label", button.title);
+}
+
 let museBrowserSharing = false;
 let musePluginStatus: MuseBrowserPluginStatus | null = null;
 let museActivityTimeout: number | undefined;
@@ -1114,6 +1133,7 @@ function applyBuiltinBrowserState(
   const nextRecJson = JSON.stringify(nextRec);
   builtinBrowserTabs = nextTabs;
   builtinBrowserActiveTabId = nextActive;
+  pageTranslation.sync(nextTabs, builtinBrowserOpen ? nextActive : "");
   builtinBrowserTitle = nextTitle;
   builtinBrowserProxyBlockedError = nextBlocked;
   builtinBrowserRecoverableTabs = nextRec;
@@ -1382,6 +1402,7 @@ function syncBuiltinBrowserLayoutToBackend(immediate = false): void {
     if (!snapshot || isMobilePlatform(snapshot.platform)) return;
     if (modal.kind !== "none") return;
     if (!builtinBrowserOpen) {
+      pageTranslation.sync(builtinBrowserTabs, "");
       builtinBrowserResizeObserver?.disconnect();
       builtinBrowserMount = null;
       if (lastBuiltinBrowserLayoutKey !== "hidden") {
@@ -2424,6 +2445,7 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
     if (
       q &&
       !acc.alias.toLowerCase().includes(q) &&
+      !acc.agentName?.toLowerCase().includes(q) &&
       !prov.name.toLowerCase().includes(q) &&
       !prov.shortName.toLowerCase().includes(q) &&
       !(acc.proxyUrl ?? "").toLowerCase().includes(q)
@@ -2475,7 +2497,7 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
     const timeMs = lastDirect?.createdAtMs ?? acc.createdAtMs;
     const timeText = lastDirect ? formatShortTime(lastDirect.createdAtMs) : "";
     const unread = getUnreadCount(unreadKeyForAccount(acc.providerId, acc.uuid));
-    const displayName = localizeAccountAlias(acc.alias);
+    const displayName = sidebarAccountName(acc);
     const modeTooltip = lightweight
       ? `${localizeProviderShortName(prov)} · ${t("⚡ 协议模式")}`
       : `${localizeProviderShortName(prov)} · ${t("网页隔离")}`;
@@ -2500,7 +2522,7 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
           </div>
           <div class="wx-chat-body">
             <div class="wx-chat-top">
-              <span class="wx-chat-name">${escapeHtml(displayName)}</span>
+              <span class="wx-chat-name" title="${escapeHtml(displayName)}">${escapeHtml(displayName)}</span>
               ${(() => {
                 const kr = resolveAccountKeepReadyBadge(state, acc);
                 return kr ? `<span class="${kr.className}" title="${escapeHtml(kr.title)}">${escapeHtml(kr.label)}</span>` : "";
@@ -3299,7 +3321,8 @@ function renderDesktopDetailDrawer(
   const presence = resolveAccountPresence(state, acc);
   const drawerQuotaSummary = buildSidebarQuotaSummary(acc, presence, quotaState);
   const drawerAvatarUrl = resolveAccountAvatarUrl(acc);
-  const avatarInitial = Array.from((localizeAccountAlias(acc.alias) || "A").trim())[0]?.toUpperCase() || "A";
+  const drawerName = sidebarAccountName(acc);
+  const avatarInitial = Array.from((drawerName || "A").trim())[0]?.toUpperCase() || "A";
   const toneClass = ["muse", "hark", "cue", "xiaodou", "dot"].includes(acc.providerId) ? acc.providerId : "";
   const modeLabel =
     acc.providerId === "cue" || acc.providerId === "xiaodou" || acc.providerId === "dot" || lightweight
@@ -3332,7 +3355,7 @@ function renderDesktopDetailDrawer(
             </div>
             <div class="wx-drawer-profile-info">
               <div class="wx-drawer-title-row">
-                <span class="wx-drawer-name" title="${escapeHtml(localizeAccountAlias(acc.alias))}">${escapeHtml(localizeAccountAlias(acc.alias))}</span>
+                <span class="wx-drawer-name" title="${escapeHtml(drawerName)}">${escapeHtml(drawerName)}</span>
                 <span class="wx-brand-tag">${escapeHtml(prov ? localizeProviderShortName(prov) : acc.providerId)}</span>
               </div>
               <div class="wx-drawer-status-line ${presence.state === "offline" || presence.state === "limited" ? "text-warn" : ""}" title="${escapeHtml(`${presence.label}${presence.resetText ? ` (${presence.resetText})` : ""}`)}">
@@ -3688,7 +3711,7 @@ function renderDesktopStageArea(
         <header class="wx-stage-header" data-wx-drag="1">
           <div class="wx-stage-title-wrap" data-wx-drag="1">
             <span class="wx-hdr-presence ${presence.state}" title="${escapeHtml(presence.label)}"></span>
-            <span class="wx-stage-title">${escapeHtml(localizeAccountAlias(displayAcc.alias))}</span>
+            <span class="wx-stage-title">${escapeHtml(sidebarAccountName(displayAcc))}</span>
             <span class="wx-brand-tag">${escapeHtml(localizeProviderShortName(prov))}</span>
             ${modeHtml}
             ${
@@ -4021,6 +4044,7 @@ function rerenderPreservingScroll(): void {
 
 async function runCheckForUpdates(silent: boolean): Promise<void> {
   if (updateState.checking || updateState.installing) return;
+  const previous = updateState.result;
   updateState.checking = true;
   if (!silent) {
     updateState.error = null;
@@ -4043,7 +4067,9 @@ async function runCheckForUpdates(silent: boolean): Promise<void> {
     }
   } finally {
     updateState.checking = false;
-    if (!silent || updateState.result?.hasUpdate || modal.kind === "update") {
+    const next = updateState.result;
+    if (!silent || modal.kind === "update" || Boolean(previous?.hasUpdate) !== Boolean(next?.hasUpdate) ||
+        (next?.hasUpdate && previous?.latestVersion !== next.latestVersion)) {
       rerenderPreservingScroll();
     }
   }
@@ -14575,6 +14601,18 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     closeBuiltinBrowserWorkspace(true);
   });
   bindMuseBrowserShare(state);
+  if (builtinBrowserOpen) {
+    pageTranslation.sync(builtinBrowserTabs, builtinBrowserActiveTabId);
+    patchTranslationButton();
+  }
+  document.querySelector("#bb-translate-btn")?.addEventListener("click", () => {
+    const tab = builtinBrowserTabs.find(t => t.id === builtinBrowserActiveTabId);
+    if (!tab || !builtinBrowserActiveTabReady || !/^https?:\/\//i.test(tab.url)) {
+      showInlineNotice(t("请等待网页加载完成"));
+      return;
+    }
+    pageTranslation.toggle(tab);
+  });
   document.querySelector("#bb-status-dismiss-btn")?.addEventListener("click", dismissBuiltinBrowserStatusAction);
   document.querySelector("#bb-back-btn")?.addEventListener("click", () => {
     void invoke("builtin_browser_control", { action: "back" }).catch((err) => {
@@ -17142,7 +17180,7 @@ function flushPendingMetaPatches(): void {
     const presence = resolveAccountPresence(snapshot, acc);
     const quotaState = resolveQuotaState(acc);
     const sidebarQuota = buildSidebarQuotaSummary(acc, presence, quotaState);
-    const displayName = localizeAccountAlias(acc.alias);
+    const displayName = isMobilePlatform(snapshot.platform) ? localizeAccountAlias(acc.alias) : sidebarAccountName(acc);
     const isAlertSub = presence.state === "offline" || presence.state === "limited";
 
     const rows = document.querySelectorAll<HTMLElement>(
@@ -17153,6 +17191,7 @@ function flushPendingMetaPatches(): void {
       const nameEl = row.querySelector<HTMLElement>(".wx-chat-name");
       if (nameEl && nameEl.textContent !== displayName) {
         nameEl.textContent = displayName;
+        nameEl.title = displayName;
       }
 
       const avatarBox = row.querySelector<HTMLElement>(".wx-chat-avatar");
@@ -17266,6 +17305,10 @@ function flushPendingMetaPatches(): void {
     }
   }
 
+  if (builtinBrowserOpen && patches.some(p => p.providerId === "muse" &&
+    musePluginStatus?.tabActivities?.some(item => item.accountUuid === p.accountUuid))) {
+    patchMuseActivities();
+  }
   if (needsFullRender) {
     scheduleCoalescedRender();
   } else if (activeQuotaHoverKey && patches.some((p) => activeQuotaHoverKey === `${p.providerId}:${p.accountUuid}`)) {
@@ -17626,6 +17669,8 @@ async function bootstrap(): Promise<void> {
       (a) => a.providerId === patch.providerId && a.uuid === patch.accountUuid
     );
     if (!acc) return;
+    const renamedMuse = acc.providerId === "muse" &&
+      (acc.alias !== patch.alias || acc.agentName !== (patch.agentName ?? null));
     acc.alias = patch.alias;
     acc.agentName = patch.agentName ?? null;
     acc.avatarUrl = patch.avatarUrl ?? null;
@@ -17649,6 +17694,7 @@ async function bootstrap(): Promise<void> {
     snapshot.accountErrors = restErrors;
     patchRouteStates();
     scheduleMetaPatch(patch);
+    if (renamedMuse && (desktopSearchQuery.trim() || musePluginPanelOpen)) scheduleCoalescedRender();
   });
 
   let stateEventSeq = 0;
@@ -17932,6 +17978,7 @@ async function bootstrap(): Promise<void> {
         const nextTitle = nav.title || curTab.title;
         if (nextUrl !== curTab.url || nextTitle !== curTab.title) {
           builtinBrowserTabs[idx] = { ...curTab, url: nextUrl, title: nextTitle };
+          pageTranslation.sync(builtinBrowserTabs, builtinBrowserActiveTabId);
           patchBuiltinBrowserTabsDom(
             builtinBrowserTabs,
             builtinBrowserActiveTabId,
@@ -18448,7 +18495,7 @@ async function bootstrap(): Promise<void> {
     void refreshProxyHealth(snapshot?.selectedProviderId ?? initialProviderId);
   }, 2500);
   setTimeout(() => {
-    void runCheckForUpdates(true);
+    void maybeAutoCheckForUpdates();
   }, 3000);
   window.setInterval(() => {
     void maybeAutoCheckForUpdates();

@@ -373,8 +373,9 @@
   background: #9ca3af;
 }
 
-.wx-rail.is-wide .wx-rail-util-btn .sync-rail-dot {
-  position: static;
+.wx-rail.is-wide .wx-rail-util-btn :is(.sync-rail-dot, .update-dot) {
+  position: relative;
+  inset: auto;
   margin-left: auto;
   flex-shrink: 0;
   box-shadow: none;

@@ -8,6 +8,7 @@ import {
   ICON_REFRESH,
 } from "../constants/ui";
 import { escapeHtml, t, tHtml } from "../i18n";
+import { sidebarAccountName } from "../utils/accountHelpers";
 import type {
   BuiltinBrowserRecoverableTab,
   BuiltinBrowserTabInfo,
@@ -112,7 +113,7 @@ export function renderMuseTabActivities(
     const label = phase === "running" ? action[0] : phase === "created" ? activityLabels.create[1]
       : phase === "blank" ? "页面仍为空白" : phase === "failed" ? "操作失败"
       : phase === "unconfirmed" ? "结果未确认" : action[1];
-    const name = owner.alias || "Muse";
+    const name = owner.agentName?.trim() || owner.alias || "Muse";
     const actionLabel = t("标签 {0} · {1}", index + 1, t(label));
     const text = `${name} · ${actionLabel}`;
     const stamp = new Date(item.updatedAtMs).toLocaleTimeString([], { hour12: false });
@@ -243,6 +244,11 @@ export function renderBuiltinBrowserSidePane(opts: BuiltinBrowserPaneRenderOpts)
       <header class="bb-toolbar" data-wx-drag="1">
         <button id="bb-back-btn" class="wx-hdr-btn icon-only" type="button" title="${tHtml("后退")}">←</button>
         <button id="bb-forward-btn" class="wx-hdr-btn icon-only" type="button" title="${tHtml("前进")}">→</button>
+        <button id="bb-translate-btn" class="wx-hdr-btn icon-only" type="button" aria-pressed="false" aria-label="${tHtml("翻译为简体中文")}" title="${tHtml("翻译为简体中文（将本页正文及新增文字发送至 Google）")}">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M3 12 7.2 2.5 11.4 12M4.5 9h5.4M12 10h10m-5-3v3m3 0c-.6 4.9-4.1 8.9-9 11m2-8c1.6 3.7 4.6 6.5 9 8"/>
+          </svg>
+        </button>
         <button id="bb-reload-btn" class="wx-hdr-btn icon-only" type="button" title="${tHtml("刷新")}">${ICON_REFRESH}</button>
         <input id="bb-url-input" class="bb-url-input" type="text" placeholder="${tHtml("输入网址或搜索词，Enter 打开…")}" value="${escapeHtml(urlInput)}" autocomplete="off" spellcheck="false" />
         <div class="bb-page-actions">
@@ -300,19 +306,20 @@ export function renderBuiltinBrowserSidePane(opts: BuiltinBrowserPaneRenderOpts)
                           ${authedMuseAccounts
                             .map((acc) => {
                               const online = nativeConnectedSet.has(acc.uuid);
+                              const displayName = sidebarAccountName(acc);
                               const issue = errorFor(acc.uuid);
                               const pending = pluginRunning && pluginCfg.enabled;
                               const stateCls = online ? "bound" : issue ? "failed" : pending ? "connecting" : "unbound";
                               const stateLabel = online ? tHtml("原生直连在线") : issue ? escapeHtml(t(issue)) : pending ? tHtml("正在连接…") : tHtml("未连接");
                               return `
                                 <div class="bb-plugin-account-row">
-                                  <span class="bb-plugin-acc-avatar">${escapeHtml((acc.alias || "M").slice(0, 1).toUpperCase())}</span>
-                                  <span class="bb-plugin-acc-name" title="${escapeHtml(acc.alias)}">${escapeHtml(acc.alias)}</span>
+                                  <span class="bb-plugin-acc-avatar">${escapeHtml(Array.from(displayName)[0]?.toUpperCase() || "M")}</span>
+                                  <span class="bb-plugin-acc-name" title="${escapeHtml(displayName)}">${escapeHtml(displayName)}</span>
                                   <span class="bb-plugin-acc-status ${stateCls}">
                                     <span class="bb-plugin-dot ${online ? "ok" : issue ? "err" : pending ? "warn" : ""}"></span>
                                     ${stateLabel}
                                   </span>
-                                  ${issue ? `<button type="button" class="bb-plugin-reconn-btn" data-bb-reconnect-account="${escapeHtml(acc.uuid)}" aria-label="${escapeHtml(t("重连 {0}", acc.alias))}" ${pluginBusy ? "disabled" : ""}>${tHtml("重连")}</button>` : ""}
+                                  ${issue ? `<button type="button" class="bb-plugin-reconn-btn" data-bb-reconnect-account="${escapeHtml(acc.uuid)}" aria-label="${escapeHtml(t("重连 {0}", displayName))}" ${pluginBusy ? "disabled" : ""}>${tHtml("重连")}</button>` : ""}
                                 </div>
                               `;
                             })

@@ -81,6 +81,7 @@ npm run tauri -- build --config src-tauri/tauri.desktop.conf.json
 ```bash
 node scripts/benchmark-search.mjs
 node scripts/test-account-switch.mjs
+node scripts/test-page-translation.mjs
 npm run build
 cargo test --manifest-path src-tauri/Cargo.toml --locked --offline --lib --quiet
 cargo test --manifest-path src-tauri/Cargo.toml --locked --offline --lib --release --features tauri/custom-protocol benchmark_account -- --ignored --nocapture --test-threads=1
@@ -102,7 +103,13 @@ cargo test --manifest-path src-tauri/Cargo.toml --locked --offline --lib --relea
 
 Muse 插件在线数是所有账号的汇总。若当前账号报错，查看右栏对应行，代理隧道故障时先核对该账号的节点或系统代理。可单独重连失败账号。批量修改代理池后，`session_manager/mod.rs` 的 `pool_route_changed` 判断固定节点是否受影响，`session_manager/muse_browser_share.rs` 的 `prepare_muse_restarts` 只替换已登录账号的现有通道。运行 `node scripts/test-account-switch.mjs` 验证多账号提示和过期检测结果。
 
-桌面右栏的 `renderMuseTabActivities` 显示每个标签最近一次本机操作。新建标签与网页加载分开确认，30 秒未收到结果时显示“结果未确认”。复测两个账号交错操作、重建标签、断线和关闭标签，确认旧回执不会覆盖新页面。单步操作完成仅代表本机收到回执，整项任务以 Muse 对话为准。
+桌面侧栏昵称不更新时，检查 `webview_scripts.rs` 的 `extractAgentName`、`webview_lifecycle.rs` 的 `apply_detected_agent_name_locked` 和 `sidebarAccountName`。可见的 Muse 对话页昵称优先于缓存，保留用户备注。复测宽窗口、首次取名、改名和设置弹窗。
+
+桌面右栏的 `renderMuseTabActivities` 在任务栏按标签显示最近一次本机操作，点击对应状态可切换标签。后台任务不切换当前页。新建标签与网页加载分开确认，30 秒未收到结果时显示“结果未确认”。复测两个账号交错操作、重建标签、断线和关闭标签，确认旧回执不会覆盖新页面。单步操作完成仅代表本机收到回执，整项任务以 Muse 对话为准。
+
+在桌面内置浏览器点刷新旁的翻译图标，当前页的普通正文和滚动加载的新文字会分批发送给 Google 翻译为简体中文。跳过表单、密码框和编辑区，敏感信息也可能出现在普通正文中，请勿在敏感页面开启。再次点击恢复原文，切走暂停新批次，换网址后需重新开启。仅处理主文档文字，不处理图片和嵌入网页。遇到限流可稍后重试。排查入口为 `src/utils/pageTranslation.ts` 和 `src-tauri/src/session_manager/page_translation.{js,rs}`，默认测试只用模拟内容。
+
+下载入口没有更新红点时，先确认 `updater.rs` 返回的 `hasUpdate`，再检查 `runCheckForUpdates`、`railPanel.ts` 和 `desktop-wx.css`。收起侧栏会隐藏按钮的文字，红点独立显示。复测有新版、版本追平及检查暂时失败时上次有效结果的保留。
 
 单独执行 `benchmark_account_switch` 可测量切号快照生成和 JSON 编码。设置环境变量 `AGENTME_BENCH_FULL_REPLY=1` 可在同一版本下对照完整返回。该开关仅用于测试。
 

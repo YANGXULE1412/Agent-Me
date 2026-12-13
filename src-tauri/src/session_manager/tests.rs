@@ -1017,9 +1017,6 @@
   #[cfg(desktop)]
   #[test]
   fn visible_muse_weekly_usage_supersedes_cached_quota_without_reading_chat_or_topup() {
-    use std::io::Write;
-    use std::process::{Command, Stdio};
-
     let test = r#"
       const assert = require('node:assert/strict');
       const vm = require('node:vm');
@@ -1087,6 +1084,13 @@
       document.body.innerText = '已使用每日上限的 30%';
       assert.equal(read().quotaPct, 70);
     "#;
+    run_desktop_identity_probe(test);
+  }
+
+  #[cfg(desktop)]
+  fn run_desktop_identity_probe(test: &str) {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
     // Pass the full probe on stdin to stay within Windows command-line limits.
     let mut child = Command::new("node")
       .args(["-e", test])
@@ -1095,8 +1099,63 @@
       .spawn()
       .expect("Node.js is required to check the WebView script");
     child.stdin.take().unwrap().write_all(IDENTITY_PROBE_JS.as_bytes()).unwrap();
-    let output = child.wait_with_output().expect("run quota probe");
+    let output = child.wait_with_output().expect("run identity probe");
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+  }
+
+  #[cfg(desktop)]
+  #[test]
+  fn visible_muse_agent_name_beats_cache_and_ignores_chat_and_hidden_headers() {
+    run_desktop_identity_probe(r#"
+      const assert = require('node:assert/strict');
+      const vm = require('node:vm');
+      const probe = new vm.Script(require('node:fs').readFileSync(0, 'utf8'));
+      const location = {hostname:'muse.ai', pathname:'/chat'};
+      const storage = {length:0, getItem:()=>null};
+      const rect = (left,top,width,height) => ({left,top,width,height,bottom:top+height,right:left+width});
+      const card = {innerText:'', getBoundingClientRect:()=>rect(0,0,880,120)};
+      const el = (text,box) => ({innerText:text, textContent:text, tagName:'SPAN', children:[],
+        parentElement:card, getBoundingClientRect:()=>box, closest:()=>null, contains:()=>false});
+      const hidden = el('旧名字',rect(0,0,0,0));
+      const avatar = el('',rect(410,10,60,60));
+      const name = el('小橙',rect(414,72,52,20));
+      const message = el('聊天里的文字',rect(414,72,52,20));
+      message.closest = s=>s.includes('data-message-id') ? {} : null;
+      card.querySelectorAll = ()=>[avatar, message, name];
+      let direct = [hidden, message, name], anchors = [], media = [], dialog = false;
+      const document = {
+        title:'出行清单 - Muse', readyState:'complete', body:{innerText:''}, images:[],
+        querySelector: s=>s.includes('aria-modal') && dialog ? {} : document.querySelectorAll(s)[0] || null,
+        querySelectorAll: s=>s.includes('hatch-name') ? direct : s.startsWith('[data-hatch-avatar-host],') ? anchors :
+          s === 'img, video, canvas' ? media : [],
+      };
+      const window = {document, location, innerWidth:880, innerHeight:680, __maamAuthCheck:{status:'ok'},
+        __maamAgentName:'缓存旧名', __maamApiName:'账号姓名'};
+      const env = {window, document, location, localStorage:storage, sessionStorage:storage, getComputedStyle:()=>({}), URL};
+      const read = () => JSON.parse(probe.runInNewContext(env)).agentName;
+      assert.equal(read(), '小橙');
+      direct = [];
+      anchors = [hidden,avatar];
+      name.innerText = name.textContent = '小蓝';
+      assert.equal(read(), '小蓝');
+      dialog = true;
+      assert.equal(read(), '');
+      dialog = false;
+      location.pathname = '/settings';
+      assert.equal(read(), '');
+      location.pathname = '/chat';
+      anchors = [];
+      assert.equal(read(), '小蓝');
+      window.__maamAgentName = '';
+      assert.equal(read(), '');
+      direct = [hidden, message];
+      window.__maamAgentName = '接口昵称';
+      assert.equal(read(), '接口昵称');
+      media = [avatar];
+      assert.equal(read(), '接口昵称');
+      avatar.closest = s=>s.startsWith('header,') ? card : null;
+      assert.equal(read(), '小蓝');
+    "#);
   }
 
   #[tokio::test]
@@ -2424,6 +2483,10 @@
     assert!(snap3.is_some());
     assert_eq!(locked.store.accounts[1].alias, "工作主号");
     assert_eq!(locked.store.accounts[1].agent_name.as_deref(), Some("小火龙"));
+    locked.store.accounts[1].alias = "工作 @ 华东.主号".into();
+    SessionManager::apply_detected_agent_name_locked(&mut locked, &k2, 0, "月见");
+    assert_eq!(locked.store.accounts[1].alias, "工作 @ 华东.主号");
+    assert_eq!(locked.store.accounts[1].agent_name.as_deref(), Some("月见"));
 
     // Subsequent email detection on k1 must NOT overwrite detected agent_name ("杰尼龟").
     let (_snap4, _, _, _, _) = SessionManager::apply_detected_metadata_locked(
@@ -2438,6 +2501,23 @@
       None,
     );
     assert_eq!(locked.store.accounts[0].alias, "杰尼龟");
+
+    // A profile name can arrive before the first Muse nickname, even in the same probe.
+    let mut automatic = make_test_account(ProviderId::muse(), "auto", "待登录账号");
+    automatic.auto_alias = true;
+    locked.store.accounts.push(automatic);
+    let key = AccountKey { provider_id: ProviderId::muse(), uuid: "auto".into() };
+    let profile = |locked: &mut InnerState| {
+      SessionManager::apply_detected_metadata_locked(
+        locked, &key, 0, Some("账号姓名".into()), None, None, None, None, None,
+      ).0
+    };
+    assert_eq!(profile(&mut locked).unwrap().alias, "账号姓名");
+    assert!(profile(&mut locked).is_none());
+    let (patch, _) = SessionManager::apply_detected_agent_name_locked(&mut locked, &key, 0, "小橙");
+    assert_eq!(patch.unwrap().alias, "小橙");
+    assert!(profile(&mut locked).is_none());
+    assert_eq!(locked.store.accounts[2].alias, "小橙");
 
     drop(locked);
     let _ = std::fs::remove_dir_all(&temp_dir);

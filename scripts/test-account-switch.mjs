@@ -18,7 +18,14 @@ async function loadModule(entry) {
 
 globalThis.document = { documentElement: {} };
 const { restoreSwitchHistory, applyChatStreamDelta, isCurrentStreamDelta } = await loadModule("src/utils/accountSwitch.ts");
-const { getChatActivity } = await loadModule("src/utils/accountHelpers.ts");
+const { getChatActivity, sidebarAccountName } = await loadModule("src/utils/accountHelpers.ts");
+const museOwner = { providerId: "muse", agentName: "山雀", alias: "工作主号" };
+assert.equal(sidebarAccountName(museOwner), "工作主号 · 山雀");
+assert.equal(sidebarAccountName({ ...museOwner, alias: "山雀" }), "山雀");
+assert.equal(sidebarAccountName({ ...museOwner, alias: "old@example.test" }), "山雀");
+assert.equal(sidebarAccountName({ ...museOwner, alias: "工作 @ 华东.主号" }), "工作 @ 华东.主号 · 山雀");
+assert.equal(sidebarAccountName({ ...museOwner, alias: "资料姓名", autoAlias: true }), "山雀");
+assert.equal(sidebarAccountName({ ...museOwner, providerId: "hark" }), "工作主号");
 const versions = { groupChatsVersion: "7", cueDirectChatsVersion: "8" };
 const current = {
   ...versions,
@@ -147,6 +154,15 @@ assert.equal(quota.findBestAvailableAccount(ranked, "muse")?.uuid, "c");
 assert.equal(quota.findBestAvailableAccount(ranked, "dot"), null);
 console.log("Mobile quota ring, reset caption and smart switch checks passed.");
 
+const { renderRailPanel } = await loadModule("src/views/railPanel.ts");
+const rail = (hasUpdate) => renderRailPanel({
+  state: { accounts: [], providers: [], groupChats: [] }, pinnedRailProviders: [],
+  themeMode: "light", themeLabelText: "Light", themeIconSvg: "", hasUpdate, latestVersion: "1.2.3",
+});
+assert.doesNotMatch(rail(false), /update-dot/);
+// The compact rail hides the text spans inside utility buttons.
+assert.match(rail(true), /id="check-update-btn"[^>]*has-update[^>]*1\.2\.3[^>]*>[\s\S]*?<i class="update-dot" aria-hidden="true">/);
+
 const { renderBuiltinBrowserSidePane, renderMuseTabActivities } = await loadModule("src/views/builtinBrowserPane.ts");
 const accounts = ["one", "two", "three"].map((uuid) => ({
   uuid, alias: uuid, providerId: "muse", authState: "authenticated",
@@ -162,6 +178,7 @@ function renderPlugin(active, overrides = {}) {
     },
   });
 }
+assert.match(renderPlugin(0), /id="bb-translate-btn"[^>]*aria-pressed="false"[^>]*Google[\s\S]*?id="bb-reload-btn"/);
 const offline = renderPlugin(2);
 assert.match(offline, /id="bb-muse-share"[^>]*has-error/);
 assert.match(offline, /2\/3 在线/);
@@ -269,6 +286,18 @@ for (const phase of ["created", "blank", "failed", "unconfirmed"]) {
   assert.match(result, /&lt;example&gt;/);
   assert.doesNotMatch(result, /已读取网页|已加载网页|<example>/);
 }
+for (const activeTabId of ["tab_1", "tab_2"]) {
+  const pane = renderBuiltinBrowserSidePane({
+    state: { accounts: [accounts[0], { ...accounts[1], agentName: "蓝<鲸>" }], settings: {} },
+    tabs, activeTabId, widthPct: 50, urlInput: "", title: "", statusText: "",
+    pluginPanelOpen: false, pluginBusy: false, museSharing: false,
+    pluginStatus: { ...tabState, nativeConnectedUuids: ["one", "two"] },
+  });
+  assert.doesNotMatch(pane, /bb-page-frame|bb-frame-head|bb-operator|data-bb-collapse-frame/);
+  assert.match(pane, /class="bb-task-strip"[\s\S]*data-task-tab="tab_2"[\s\S]*蓝&lt;鲸&gt;[\s\S]*data-task-tab="tab_1"/);
+  assert.equal(pane.match(/id="builtin-browser-mount-hole"/g)?.length, 1);
+}
+console.log("All Muse tab activities stay in the task strip with no page frame.");
 const { canRestoreRoute, routeChoice } = await loadModule("src/utils/routeChecks.ts");
 const { routeStatusText } = await loadModule("src/views/poolsPanel.ts");
 const routeState = { platform: "macos", accounts, proxyPools: [
@@ -303,3 +332,43 @@ assert.match(routeStatusText(routeState, accounts[0], { ok: true, latencyMs: 123
 assert.match(routeStatusText(routeState, accounts[1], { ok: false }, plugin), /线路验证失败.*插件已连接/);
 assert.match(routeStatusText({ ...routeState, accountErrors: [accounts[1]] }, accounts[1], { ok: true }, plugin), /账号页面异常/);
 console.log("Quota freshness, tab receipts and route verification/restore checks passed.");
+
+const { PageTranslation } = await loadModule("src/utils/pageTranslation.ts");
+{
+  const calls = [];
+  let pending;
+  let finish;
+  globalThis.window = {
+    setTimeout(fn) { pending = fn; return 1; },
+    clearTimeout() { pending = undefined; },
+  };
+  const pages = tabs.map(tab => ({ ...tab, url: "https://example.test/" + tab.id }));
+  const controller = new PageTranslation((action, tab, id, url) => {
+    calls.push({ action, tab, id, url });
+    if (action === "translate_next") return new Promise(resolve => { finish = resolve; });
+    return Promise.resolve(action === "translate_start" ? "more" : "gone");
+  }, () => {}, assert.fail);
+  controller.sync(pages, "tab_1");
+  assert.equal(calls.length, 0);
+  controller.toggle(pages[0]);
+  await Promise.resolve();
+  assert.equal(calls[0].url, pages[0].url);
+  pending();
+  controller.sync(pages, "tab_2");
+  finish("more");
+  await Promise.resolve();
+  assert.equal(pending, undefined);
+  assert.equal(controller.state, "off");
+  assert.ok(calls.every(c => c.tab === "tab_1"));
+  controller.sync(pages, "tab_1");
+  assert.equal(controller.state, "translated");
+  assert.equal(calls.at(-1).action, "translate_next");
+  controller.sync([{ ...pages[0], url: "https://example.test/other" }], "tab_1");
+  finish("more");
+  await Promise.resolve();
+  assert.equal(controller.state, "off");
+  assert.equal(calls.at(-1).action, "translate_restore");
+  assert.equal(calls.at(-1).id, calls[0].id);
+  assert.equal(pending, undefined);
+}
+console.log("Update badge and tab-scoped translation controls passed.");
