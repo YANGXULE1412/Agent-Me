@@ -1,32 +1,32 @@
 {
-  "version": "0.8.10",
-  "notes": "- fix(proxy): v0.8.10 — detect split-route TUN for Xray/sing-box bypass on macOS & Windows\n- chore(release): sync updates/latest.json for v0.8.9",
-  "pub_date": "2026-12-12T09:19:30Z",
-  "release_page_url": "https://github.com/YANGXULE1412/Agent-Me/releases/tag/v0.8.10",
+  "version": "0.8.11",
+  "notes": "- 按应用实际大小为 macOS 通用安装镜像预留空间并校验 DMG\n- 修复 Muse 多标签导航和表单操作，减少重复读页开销并修正代理与跨端同步\n- fix(windows): v0.8.11 — fix zero-byte EOF proxy failover, Windows UTF-8 bypass & sync upgrade for XHTTP nodes\n- chore(release): sync updates/latest.json for v0.8.10\n- fix(ci): decouple warm-rust-cache from release.yml permissions and simplify publish condition\n- perf(ci): parallelize macOS universal build, share main Rust cache across tags, and add platform selector",
+  "pub_date": "2026-12-13T00:44:06Z",
+  "release_page_url": "https://github.com/YANGXULE1412/Agent-Me/releases/tag/v0.8.11",
   "platforms": {
     "macos": {
-      "url": "https://github.com/YANGXULE1412/Agent-Me/releases/download/v0.8.10/agent-me-macos-universal.app.tar.gz",
-      "sha256": "13561c0057e410bbe58862f601cc12936c656604ce3b314db7b00c37bc081bc5",
+      "url": "https://github.com/YANGXULE1412/Agent-Me/releases/download/v0.8.11/agent-me-macos-universal.app.tar.gz",
+      "sha256": "16128bd0fd35d187205571a763d0a0dbdf24c6e8a84f0e6f209dc085cd21e6a9",
       "filename": "agent-me-macos-universal.app.tar.gz",
-      "size": 78521444
+      "size": 79373900
     },
     "windows": {
-      "url": "https://github.com/YANGXULE1412/Agent-Me/releases/download/v0.8.10/agent-me-windows-x64-setup.exe",
-      "sha256": "175a8a34221fa690cd4c4737ac42b749a324484d9eb6481dcc1325b8db7bffbb",
+      "url": "https://github.com/YANGXULE1412/Agent-Me/releases/download/v0.8.11/agent-me-windows-x64-setup.exe",
+      "sha256": "f5d55b634db0c9f9824953a6dbfc2ff7c8d90bbd91a7a5107e5f8536dd2465ed",
       "filename": "agent-me-windows-x64-setup.exe",
-      "size": 30005878
+      "size": 29996717
     },
     "android": {
-      "url": "https://github.com/YANGXULE1412/Agent-Me/releases/download/v0.8.10/agent-me-android-universal-release.apk",
-      "sha256": "18ccd699d9770d6d32d8f55705bce42e84bc8a586a665b257782c6719edea670",
+      "url": "https://github.com/YANGXULE1412/Agent-Me/releases/download/v0.8.11/agent-me-android-universal-release.apk",
+      "sha256": "ba8654113b44450c8df93e901cb48841881e195f5b9f98ff42b14d2141cc4d8b",
       "filename": "agent-me-android-universal-release.apk",
-      "size": 30120915
+      "size": 30153683
     },
     "ios": {
-      "url": "https://github.com/YANGXULE1412/Agent-Me/releases/download/v0.8.10/agent-me-ios-unsigned.ipa",
-      "sha256": "c38e051a7b5667f030201c2fd368ba2baa16dcf25ed3e09f4f47d597082e4909",
+      "url": "https://github.com/YANGXULE1412/Agent-Me/releases/download/v0.8.11/agent-me-ios-unsigned.ipa",
+      "sha256": "b418102f6169498d34779b00505bcfc5187aae2769a10aa6a87fb70f7c5334ba",
       "filename": "agent-me-ios-unsigned.ipa",
-      "size": 12824067
+      "size": 12840584
     }
   }
 }
