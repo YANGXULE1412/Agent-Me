@@ -684,6 +684,8 @@ export interface ManagerSnapshot {
   globalShortcutActive: boolean;
   globalShortcutError: string | null;
   groupChats: GroupChatRecord[];
+  groupChatsVersion?: string;
+  cueDirectChatsVersion?: string;
   activeGroupId: string | null;
   externalAgents: ExternalAgentRecord[];
   cueDirectChats?: CueDirectChatRecord[];
@@ -882,4 +884,5 @@ export interface ChatStreamDeltaEvent {
   groupId?: string | null;
   msgId: string;
   content: string;
+  historyVersion?: string;
 }

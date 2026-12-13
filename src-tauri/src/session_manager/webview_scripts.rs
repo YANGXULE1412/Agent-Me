@@ -2517,32 +2517,87 @@ pub(super) const IDENTITY_PROBE_JS: &str = r#"(() => {
       return window.__maamAvatarData || window.__maamApiAvatar || '';
     };
 
-    const extractQuota = () => {
-      if (isPrimary) {
-        if (typeof window.__maamRefreshBackendQuota === 'function') {
-          window.__maamRefreshBackendQuota(false);
-        }
-      }
-
-      if (window.__maamQuotaDetail && window.__maamQuotaDetail.planLabel) {
-        const d = window.__maamQuotaDetail;
-        const rem = typeof d.planUsedPercent === 'number' ? Math.max(0, 100 - d.planUsedPercent) : null;
-        return { text: d.planValue || d.planLabel, pct: rem, detail: d };
-      }
-
-      try {
-        const cachedV2 = localStorage.getItem('__maam_cached_quota_detail_v2__');
-        if (cachedV2) {
-          const d = JSON.parse(cachedV2);
-          if (d && d.planLabel) {
-            window.__maamQuotaDetail = d;
-            const rem = typeof d.planUsedPercent === 'number' ? Math.max(0, 100 - d.planUsedPercent) : null;
-            return { text: d.planValue || d.planLabel, pct: rem, detail: d };
+    const readUsedPercent = (row) => {
+      const match = /(?:已使用|已用|\bused)\s*(\d{1,3}(?:\.\d+)?)\s*[%％]|(?:^|\s)(\d{1,3}(?:\.\d+)?)\s*%\s*used\b/i.exec(row);
+      if (!match) return null;
+      const pct = Number(match[1] || match[2]);
+      return pct <= 100 ? Math.round(pct) : null;
+    };
+    const visibleMuseQuota = (cached) => {
+      if (host !== 'muse.ai' && !host.endsWith('.muse.ai')) return null;
+      // Restrict matching to the settings UI. A percentage in the chat or top-up
+      // row must never replace the weekly plan's usage.
+      const panels = Array.from(document.querySelectorAll('dialog[open], [role="dialog"], [aria-modal="true"], [data-testid*="settings" i]'));
+      // Muse also opens General as a bottom sheet without a dialog role.
+      for (const heading of document.querySelectorAll('h2, [role="heading"]')) {
+        if (!/^(使用情况|使用情況|用量|Usage)$/i.test((heading.textContent || '').trim())) continue;
+        if (heading.closest('[role="log"], [data-message-id], [data-message-author-role], [data-testid*="message" i]')) continue;
+        let box = heading.parentElement;
+        for (let i = 0; i < 5 && box && box !== document.body; i++, box = box.parentElement) {
+          if (box.querySelector('progress, [role="progressbar"]')) {
+            panels.push(box);
+            break;
           }
         }
-      } catch (_) {}
+      }
+      if (!hasChatComposer && /^\/(?:settings|account)\b/.test(path)) panels.push(document.body);
+      for (const panel of panels) {
+        if (!isElVisible(panel) || panel.closest('[role="log"], [data-message-id], [data-message-author-role]')) continue;
+        const text = (panel.innerText || '').replace(/\s+/g, ' ');
+        const section = /(?:使用情况|使用情況|用量|(?:^|\s)Usage\b)(.{1,240})/i.exec(text);
+        if (!section) continue;
+        const [plan, extra = ''] = section[1].split(/额外|額外|\b(?:extra|additional|top[- ]?up)\b/i, 2);
+        const reset = /(?:周限额重置时间|每周限額重設時間|週限額重設時間|weekly (?:limit|quota) resets?)\s*[:：]?\s*(?:(\d{1,2}月\s*\d{1,2}日)|(?:on\s+)?(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\.?\s+\d{1,2}(?:,\s*\d{4})?)?/i.exec(plan);
+        if (!reset) continue;
+        const used = readUsedPercent(plan);
+        if (used === null) continue;
+        const extraUsed = readUsedPercent(extra);
+        const label = /免费版|免費版|\bFree\b/i.exec(plan);
+        const detail = {
+          ...cached,
+          planLabel: label ? label[0] : cached?.planLabel || '基础额度',
+          planValue: '已使用 ' + used + '%',
+          planUsedPercent: used,
+          planSubtext: reset[1] ? '周限额重置时间：' + reset[1] : /\d/.test(reset[0]) ? reset[0].trim() : null,
+        };
+        if (extraUsed !== null) {
+          const balance = /[（(][^()（）]{1,80}[）)]/.exec(extra);
+          detail.extraLabel = cached?.extraLabel || '额外的使用额度';
+          detail.extraUsedPercent = extraUsed;
+          detail.extraValue = '已使用 ' + extraUsed + '%' + (balance ? balance[0] : '');
+        }
+        return { detail, needsRefresh: extraUsed === null || !detail.planSubtext };
+      }
+      return null;
+    };
+    const extractQuota = () => {
+      let detail = window.__maamQuotaDetail;
+      if (!detail?.planLabel) {
+        try {
+          detail = JSON.parse(localStorage.getItem('__maam_cached_quota_detail_v2__') || 'null');
+          if (detail?.planLabel) window.__maamQuotaDetail = detail;
+        } catch (_) {}
+      }
+      const visible = visibleMuseQuota(detail);
+      if (visible) {
+        const next = visible.detail;
+        if (Object.keys(next).some(key => next[key] !== detail?.[key])) {
+          if (typeof window.__maamSaveDetail === 'function') window.__maamSaveDetail(next);
+          else window.__maamQuotaDetail = next;
+        }
+        detail = next;
+      }
+      if ((!visible || visible.needsRefresh) && isPrimary && typeof window.__maamRefreshBackendQuota === 'function') {
+        window.__maamRefreshBackendQuota(false);
+        if (!visible) detail = window.__maamQuotaDetail || detail;
+      }
+      if (detail?.planLabel) {
+        const rem = typeof detail.planUsedPercent === 'number' ? Math.max(0, 100 - detail.planUsedPercent) : null;
+        return { text: detail.planValue || detail.planLabel, pct: rem, detail };
+      }
 
       if (host.endsWith('hark.com')) {
+        const bodyText = getVisibleBodyText();
         const mDaily = bodyText.match(/(?:已使用每日上限的\s*(\d+(?:\.\d+)?)\s*%|(\d+(?:\.\d+)?)\s*%\s*of\s*daily\s*limit\s*used)/i);
         const mMonthly = bodyText.match(/(?:已使用每月上限的\s*(\d+(?:\.\d+)?)\s*%|(\d+(?:\.\d+)?)\s*%\s*of\s*monthly\s*limit\s*used)/i);
         if (mDaily || mMonthly) {
@@ -2762,7 +2817,7 @@ pub(super) const IDENTITY_PROBE_JS: &str = r#"(() => {
         try { pushRawEmails(decodeURIComponent(rawCookie)); } catch (_) {}
       }
     } catch (_) {}
-    pushRawEmails(bodyText);
+    if (!hasChatComposer) pushRawEmails(getVisibleBodyText());
 
     const validEmails = [];
     for (const c of candidates) {

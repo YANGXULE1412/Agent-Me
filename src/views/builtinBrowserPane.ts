@@ -190,13 +190,15 @@ export function renderBuiltinBrowserSidePane(opts: BuiltinBrowserPaneRenderOpts)
         <button id="bb-forward-btn" class="wx-hdr-btn icon-only" type="button" title="${tHtml("前进")}">→</button>
         <button id="bb-reload-btn" class="wx-hdr-btn icon-only" type="button" title="${tHtml("刷新")}">${ICON_REFRESH}</button>
         <input id="bb-url-input" class="bb-url-input" type="text" placeholder="${tHtml("输入网址或搜索词，Enter 打开…")}" value="${escapeHtml(urlInput)}" autocomplete="off" spellcheck="false" />
-        <button id="bb-bookmark-btn" class="wx-hdr-btn bb-icon-btn bb-star-btn ${isBookmarked ? "active" : ""}" type="button" title="${isBookmarked ? tHtml("取消书签收藏") : tHtml("收藏当前网页到书签栏")}">${isBookmarked ? "★" : "☆"}</button>
-        <button id="bb-summarize-btn" class="wx-hdr-btn bb-icon-btn" type="button" title="${tHtml("让当前 AI 总结右侧网页核心内容")}">${ICON_BOLT}</button>
-        <button id="bb-save-note-btn" class="wx-hdr-btn bb-icon-btn" type="button" title="${tHtml("保存当前网页正文到笔记本")}">${ICON_NOTEBOOK_SM}</button>
-        <button id="bb-handoff-mobile-btn" class="wx-hdr-btn bb-icon-btn" type="button" title="${tHtml("发送到手机继续阅读（置顶跨端接力笔记）")}">${ICON_EXPORT}</button>
-        <button id="bb-share-group-btn" class="wx-hdr-btn bb-icon-btn" type="button" title="${tHtml("一键分享当前网页到群聊")}">${ICON_GROUP}</button>
-        <button id="bb-monitor-btn" class="wx-hdr-btn bb-icon-btn" type="button" title="${tHtml("定时巡检网页内容变化并提醒")}">${ICON_HISTORY}</button>
-        <button id="bb-proxy-btn" class="wx-hdr-btn bb-icon-btn bb-proxy-btn ${proxyCustomActive ? "active" : ""}" type="button" title="${tHtml("切换内置浏览器代理（当前：{0}）", escapeHtml(proxyMode === "active_account" ? t("跟随当前账号") : proxyMode === "system" ? t("跟随系统") : proxyMode))}">${ICON_PROXY_STATUS}</button>
+        <div class="bb-page-actions">
+          <button id="bb-bookmark-btn" class="wx-hdr-btn bb-icon-btn bb-star-btn ${isBookmarked ? "active" : ""}" type="button" title="${isBookmarked ? tHtml("取消书签收藏") : tHtml("收藏当前网页到书签栏")}">${isBookmarked ? "★" : "☆"}</button>
+          <button id="bb-summarize-btn" class="wx-hdr-btn bb-icon-btn" type="button" title="${tHtml("让当前 AI 总结右侧网页核心内容")}">${ICON_BOLT}</button>
+          <button id="bb-save-note-btn" class="wx-hdr-btn bb-icon-btn" type="button" title="${tHtml("保存当前网页正文到笔记本")}">${ICON_NOTEBOOK_SM}</button>
+          <button id="bb-handoff-mobile-btn" class="wx-hdr-btn bb-icon-btn" type="button" title="${tHtml("发送到手机继续阅读（置顶跨端接力笔记）")}">${ICON_EXPORT}</button>
+          <button id="bb-share-group-btn" class="wx-hdr-btn bb-icon-btn" type="button" title="${tHtml("一键分享当前网页到群聊")}">${ICON_GROUP}</button>
+          <button id="bb-monitor-btn" class="wx-hdr-btn bb-icon-btn" type="button" title="${tHtml("定时巡检网页内容变化并提醒")}">${ICON_HISTORY}</button>
+          <button id="bb-proxy-btn" class="wx-hdr-btn bb-icon-btn bb-proxy-btn ${proxyCustomActive ? "active" : ""}" type="button" title="${tHtml("切换内置浏览器代理（当前：{0}）", escapeHtml(proxyMode === "active_account" ? t("跟随当前账号") : proxyMode === "system" ? t("跟随系统") : proxyMode))}">${ICON_PROXY_STATUS}</button>
+        </div>
       </header>
       ${
         pluginPanelOpen

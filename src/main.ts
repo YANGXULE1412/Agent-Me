@@ -46,6 +46,13 @@ import { renderRailPanel } from "./views/railPanel";
 import { renderGroupsPanel } from "./views/groupsPanel";
 import { renderPoolsPanel } from "./views/poolsPanel";
 import { buildDirectHandoverContext } from "./utils/handover";
+import {
+  applyChatStreamDelta,
+  isCurrentStreamDelta,
+  reconcileHistory,
+  restoreSwitchHistory,
+  type AccountSwitchReply,
+} from "./utils/accountSwitch";
 import { GROUP_WORKFLOW_PRESETS, formatGroupRoundArchiveMarkdown } from "./views/groupWorkflowPresets";
 import { initMobileTouchGestures } from "./utils/mobileGestures";
 import {
@@ -85,6 +92,7 @@ import {
   formatProgressSummary,
   formatReviewStageChain,
   formatShortTime,
+  getChatActivity,
   getLatestRoundCompletedReplies,
   groupByMemberCategory,
   groupHasNeedsAuth,
@@ -785,6 +793,9 @@ let builtinBrowserStatusError = false;
 let builtinBrowserProxyBlockedError: string | null = null;
 let builtinBrowserRecoverableTabs: BuiltinBrowserRecoverableTab[] = [];
 let builtinBrowserLayoutRaf: number | null = null;
+let builtinBrowserDragging = false;
+let builtinBrowserMount: HTMLElement | null = null;
+let builtinBrowserResizeObserver: ResizeObserver | null = null;
 let lastBuiltinBrowserLayoutKey = "";
 
 function syncBuiltinBrowserStatusUi(): void {
@@ -1079,6 +1090,7 @@ function loadDesktopSidebarLayout(): DesktopSidebarLayout {
 let desktopSidebarLayout: DesktopSidebarLayout = loadDesktopSidebarLayout();
 let desktopLayoutAnimTimer: number | null = null;
 let desktopBackendWidthRaf: number | null = null;
+let desktopZoomSettleTimer: number | null = null;
 let lastSyncedDesktopLayoutKey = "";
 
 function saveDesktopSidebarLayout(): void {
@@ -1128,10 +1140,10 @@ function syncAndroidDocumentZoom(zoomPercent: number): void {
 function scheduleDesktopLayoutSyncAfterZoom(): void {
   if (!snapshot || isMobilePlatform(snapshot.platform)) return;
   lastSyncedDesktopLayoutKey = "";
-  requestAnimationFrame(() => {
-    syncDesktopLeftPaneWidthToBackend(true);
-  });
-  window.setTimeout(() => {
+  syncDesktopLeftPaneWidthToBackend();
+  if (desktopZoomSettleTimer !== null) window.clearTimeout(desktopZoomSettleTimer);
+  desktopZoomSettleTimer = window.setTimeout(() => {
+    desktopZoomSettleTimer = null;
     lastSyncedDesktopLayoutKey = "";
     syncDesktopLeftPaneWidthToBackend(true);
   }, 80);
@@ -1141,11 +1153,12 @@ async function applyFrontendUiZoom(zoomPercent: number, persist: boolean): Promi
   const clamped = clampUiZoomPercent(zoomPercent);
   syncAndroidDocumentZoom(clamped);
   try {
-    const nextSnap = await invoke<ManagerSnapshot>("set_ui_zoom", {
+    const nextSnap = await invoke<ManagerSnapshot | null>("set_ui_zoom", {
       zoomPercent: clamped,
       persist,
+      previewOnly: !persist,
     });
-    if (persist) {
+    if (persist && nextSnap) {
       snapshot = nextSnap;
       syncViewModeFromSnapshot(nextSnap);
       if (modal.kind === "settings") {
@@ -1204,6 +1217,8 @@ function syncBuiltinBrowserLayoutToBackend(immediate = false): void {
     if (!snapshot || isMobilePlatform(snapshot.platform)) return;
     if (modal.kind !== "none") return;
     if (!builtinBrowserOpen) {
+      builtinBrowserResizeObserver?.disconnect();
+      builtinBrowserMount = null;
       if (lastBuiltinBrowserLayoutKey !== "hidden") {
         lastBuiltinBrowserLayoutKey = "hidden";
         void invoke<BuiltinBrowserState>("set_builtin_browser_layout", {
@@ -1220,6 +1235,13 @@ function syncBuiltinBrowserLayoutToBackend(immediate = false): void {
     }
     const hole = document.querySelector<HTMLElement>("#builtin-browser-mount-hole");
     if (!hole) return;
+    // Toolbar wrapping and status changes can resize the WebView without a window resize.
+    if (hole !== builtinBrowserMount && typeof ResizeObserver !== "undefined") {
+      builtinBrowserResizeObserver ??= new ResizeObserver(() => syncBuiltinBrowserLayoutToBackend());
+      builtinBrowserResizeObserver.disconnect();
+      builtinBrowserResizeObserver.observe(hole);
+      builtinBrowserMount = hole;
+    }
     const rect = hole.getBoundingClientRect();
     if (rect.width <= 40 || rect.height <= 40) return;
     const directCtrlForActive = Boolean(
@@ -1227,11 +1249,14 @@ function syncBuiltinBrowserLayoutToBackend(immediate = false): void {
       snapshot?.activeAccount &&
       snapshot.activeAccount.providerId !== "muse"
     );
-    const key = `vis|${rect.left.toFixed(1)}|${rect.top.toFixed(1)}|${rect.width.toFixed(1)}|${rect.height.toFixed(1)}|dc:${directCtrlForActive ? 1 : 0}|auto:${bbAutoControlEnabled ? 1 : 0}`;
+    // Include the drag phase so release always refreshes the live URL and title, even at identical bounds.
+    const previewOnly = builtinBrowserDragging;
+    const key = `vis|${previewOnly ? "drag" : "rest"}|${rect.left.toFixed(1)}|${rect.top.toFixed(1)}|${rect.width.toFixed(1)}|${rect.height.toFixed(1)}|dc:${directCtrlForActive ? 1 : 0}|auto:${bbAutoControlEnabled ? 1 : 0}`;
     if (lastBuiltinBrowserLayoutKey === key) return;
     lastBuiltinBrowserLayoutKey = key;
-    void invoke<BuiltinBrowserState>("set_builtin_browser_layout", {
+    void invoke<BuiltinBrowserState | null>("set_builtin_browser_layout", {
       visible: true,
+      previewOnly,
       x: rect.left,
       y: rect.top,
       width: rect.width,
@@ -2132,8 +2157,7 @@ function matchesChatFilterForHit(hit: GlobalSearchHit, filter: string): boolean 
   return hit.kind !== "group" && hit.providerId === filter;
 }
 
-function renderChatPlatformFilterBar(state: ManagerSnapshot, variant: "desktop" | "mobile"): string {
-  const pills = buildChatPlatformFilterPills(state);
+function renderChatPlatformFilterBar(pills: ChatFilterPill[], variant: "desktop" | "mobile"): string {
   if (pills.length <= 2) return "";
   const activeId = resolveEffectiveChatFilter(pills);
   return `
@@ -2161,7 +2185,9 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
     directChatMap.set(`${dc.providerId ?? "cue"}:${dc.accountUuid}`, dc);
   }
   const q = query.trim().toLowerCase();
-  const effectiveFilter = resolveEffectiveChatFilter(buildChatPlatformFilterPills(state));
+  const effectiveFilter = chatPlatformFilter === "all"
+    ? "all"
+    : resolveEffectiveChatFilter(buildChatPlatformFilterPills(state));
 
   type ChatEntry = {
     id: string;
@@ -2176,15 +2202,11 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
 
   if (effectiveFilter === "all" || effectiveFilter === "group") {
     for (const g of state.groupChats) {
-    const memberNames = g.members
-      .map((m) => resolveMemberMeta(state, m).alias)
-      .join(" ");
-    if (
-      q &&
-      !g.name.toLowerCase().includes(q) &&
-      !memberNames.toLowerCase().includes(q)
-    ) {
-      continue;
+    if (q && !g.name.toLowerCase().includes(q)) {
+      const memberNames = g.members
+        .map((m) => resolveMemberMeta(state, m).alias)
+        .join(" ");
+      if (!memberNames.toLowerCase().includes(q)) continue;
     }
     const lastMsg = g.messages[g.messages.length - 1];
     const lastTs = lastMsg?.createdAtMs ?? g.createdAtMs;
@@ -2234,10 +2256,6 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
     if (effectiveFilter !== "all" && effectiveFilter !== acc.providerId) continue;
     const prov = providerMap.get(acc.providerId);
     if (!prov || !prov.enabled) continue;
-    const directChat = directChatMap.get(`${acc.providerId}:${acc.uuid}`);
-    const lastDirect = directChat?.messages[directChat.messages.length - 1];
-    const pageError = findAccountPageError(state, acc);
-    const quotaState = resolveQuotaState(acc);
     if (
       q &&
       !acc.alias.toLowerCase().includes(q) &&
@@ -2247,6 +2265,10 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
     ) {
       continue;
     }
+    const directChat = directChatMap.get(`${acc.providerId}:${acc.uuid}`);
+    const lastDirect = directChat?.messages[directChat.messages.length - 1];
+    const pageError = findAccountPageError(state, acc);
+    const quotaState = resolveQuotaState(acc);
     const active = viewMode === "provider" && isSameKey(state.activeAccount, acc);
     const switching = isSameKey(effectiveSwitchingKey(state), acc);
     const streamingDeadline = activeStreamingAccountKeys.get(`${acc.providerId}:${acc.uuid}`) ?? 0;
@@ -4084,7 +4106,7 @@ async function callCommand(
             w.uuid === optimisticTarget.uuid
         )
       );
-    saveScrollPosition();
+    saveScrollPosition(modal.kind !== "none");
     if (optimisticTarget && !targetIsAlreadyWarm) {
       optimisticSwitching = optimisticTarget;
       if (snapshot && isMobilePlatform(snapshot.platform)) {
@@ -4094,7 +4116,25 @@ async function callCommand(
       restoreScrollPosition();
     }
     try {
-      const nextSnap = await invoke<ManagerSnapshot>(cmd, args);
+      let nextSnap: ManagerSnapshot;
+      if (cmd === "switch_account" && snapshot) {
+        const reply = await invoke<AccountSwitchReply>(cmd, {
+          ...args,
+          groupChatsVersion: snapshot.groupChatsVersion,
+          cueDirectChatsVersion: snapshot.cueDirectChats ? snapshot.cueDirectChatsVersion : undefined,
+        });
+        if (myGen !== navSwitchGen) return true;
+        const restored = restoreSwitchHistory(reply, snapshot);
+        if (restored) {
+          nextSnap = restored;
+        } else {
+          const full = await invoke<ManagerSnapshot>("get_manager_state");
+          if (myGen !== navSwitchGen) return true;
+          nextSnap = reconcileHistory(full, snapshot);
+        }
+      } else {
+        nextSnap = await invoke<ManagerSnapshot>(cmd, args);
+      }
       if (myGen !== navSwitchGen) return true;
       snapshot = nextSnap;
       invalidateCachedCustomReplySound();
@@ -5362,7 +5402,8 @@ function renderMobileQuickMenu(state: ManagerSnapshot): string {
 function renderMobileMessagesTab(state: ManagerSnapshot): string {
   const conflictsHtml = renderConflictsHtml(state);
   const q = mobileMessagesQuery.trim().toLowerCase();
-  const effectiveFilter = resolveEffectiveChatFilter(buildChatPlatformFilterPills(state));
+  const pills = buildChatPlatformFilterPills(state);
+  const effectiveFilter = resolveEffectiveChatFilter(pills);
   const providerMap = new Map(state.providers.map((p) => [p.id, p]));
   const directChatMap = new Map(
     (state.cueDirectChats ?? []).map((c) => [`${c.providerId ?? "cue"}:${c.accountUuid}`, c])
@@ -5377,22 +5418,15 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
 
   if (effectiveFilter === "all" || effectiveFilter === "group") {
     for (const g of state.groupChats) {
-    const memberNames = g.members
-      .map((m) => resolveMemberMeta(state, m).alias)
-      .filter(Boolean)
-      .join(" ");
-    if (
-      q &&
-      !g.name.toLowerCase().includes(q) &&
-      !memberNames.toLowerCase().includes(q)
-    ) {
-      continue;
+    if (q && !g.name.toLowerCase().includes(q)) {
+      const memberNames = g.members
+        .map((m) => resolveMemberMeta(state, m).alias)
+        .filter(Boolean)
+        .join(" ");
+      if (!memberNames.toLowerCase().includes(q)) continue;
     }
     const active = state.activeGroupId === g.id && viewMode === "groups";
-    const hasNeedsAuth = groupHasNeedsAuth(g);
-    const isStreaming = g.messages.some(
-      (m) => m.status === "queued" || m.status === "sending" || m.status === "streaming"
-    );
+    const { needsAuth: hasNeedsAuth, pending } = getChatActivity(g.messages);
     const lastMsg = g.messages[g.messages.length - 1];
     const lastSenderName = lastMsg ? resolveGroupMessageSenderName(state, lastMsg) : "";
     const preview = lastMsg
@@ -5424,7 +5458,7 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
             <div class="wx-chat-top">
               <span class="wx-chat-name">${escapeHtml(g.name)}</span>
               <span class="wx-brand-tag group">${tHtml("群({0})", g.members.length)}</span>
-              ${isStreaming ? `<span class="loading-status-badge">${tHtml("回复中")}</span>` : ""}
+              ${pending ? `<span class="loading-status-badge">${tHtml("回复中")}</span>` : ""}
               ${timeText ? `<span class="wx-chat-time">${escapeHtml(timeText)}</span>` : ""}
             </div>
             <div class="wx-chat-sub">
@@ -5646,7 +5680,7 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
       <input id="mobile-messages-search" class="mobile-search-input" type="search" placeholder="${tHtml("搜索对话、账号或群聊")}" value="${escapeHtml(mobileMessagesQuery)}" />
       ${mobileMessagesQuery ? `<button id="mobile-messages-search-clear" class="mini-link-btn" type="button">${tHtml("清空")}</button>` : ""}
     </div>
-    ${renderChatPlatformFilterBar(state, "mobile")}
+    ${renderChatPlatformFilterBar(pills, "mobile")}
     ${conflictsHtml}
     <div class="mobile-im-scroll">${bodyHtml}</div>
   `;
@@ -6203,9 +6237,7 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
   const draftVal = cueDirectDrafts[draftKey] ?? "";
   const attached = directAttachedFiles[draftKey] ?? [];
   const supportsBinaryUpload = cfg.providerId === "hark" || cfg.providerId === "muse";
-  const hasBusyMsg = allMessages.some(
-    (m) => m.status === "sending" || m.status === "streaming" || m.status === "queued"
-  );
+  const busyMsg = getChatActivity(allMessages).pending;
 
   const isMobile = isMobilePlatform(state.platform);
   let prevDirectMsgMs: number | null = null;
@@ -6517,8 +6549,8 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
             placeholder="${escapeHtml(inputPlaceholder)}"
           >${escapeHtml(draftVal)}</textarea>
           ${
-            hasBusyMsg
-              ? `<button id="cue-direct-stop-btn" class="btn danger-outline group-send-btn" type="button" data-stop-msg-id="${escapeHtml(allMessages.slice().reverse().find((m) => m.status === "sending" || m.status === "streaming" || m.status === "queued")?.id ?? "")}">${tHtml("停止")}</button>`
+            busyMsg
+              ? `<button id="cue-direct-stop-btn" class="btn danger-outline group-send-btn" type="button" data-stop-msg-id="${escapeHtml(busyMsg.id)}">${tHtml("停止")}</button>`
               : `<button id="cue-direct-send-btn" class="btn primary group-send-btn" type="button" ${cueDirectSending ? "disabled" : ""}>${cueDirectSending ? t("发送中…") : t("发送")}</button>`
           }
         </div>
@@ -9777,7 +9809,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
               render();
             }
           } else {
-            const blobUrl = await getOrCreateMediaBlobUrl(localPath);
+            const blobUrl = await getOrCreateMediaBlobUrl(localPath, payload);
             if ((modal as unknown) === previewModal) {
               previewModal.loading = false;
               previewModal.loadedText = payload.textContent ?? previewModal.textPreview ?? null;
@@ -14510,6 +14542,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       const splitContainer = resizer.closest<HTMLElement>(".wx-stage-split");
       const bbPane = splitContainer?.querySelector<HTMLElement>(".bb-browser-pane");
       if (!splitContainer || !bbPane) return;
+      builtinBrowserDragging = true;
       resizer.classList.add("dragging");
       try {
         resizer.setPointerCapture(ev.pointerId);
@@ -14527,16 +14560,28 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         builtinBrowserWidthPct = clamped;
         bbPane.style.flex = `0 0 ${clamped}%`;
         bbPane.style.width = `${clamped}%`;
-        syncBuiltinBrowserLayoutToBackend(false);
       };
 
+      let moveFrame: number | null = null;
+      let latestX = ev.clientX;
       const onMove = (moveEv: PointerEvent) => {
-        updateRatio(moveEv.clientX);
+        latestX = moveEv.clientX;
+        if (moveFrame !== null) return;
+        moveFrame = requestAnimationFrame(() => {
+          moveFrame = null;
+          updateRatio(latestX);
+          syncBuiltinBrowserLayoutToBackend(true);
+        });
       };
       const finishDrag = () => {
         window.removeEventListener("pointermove", onMove);
         window.removeEventListener("pointerup", finishDrag);
         window.removeEventListener("pointercancel", finishDrag);
+        if (moveFrame !== null) {
+          cancelAnimationFrame(moveFrame);
+          updateRatio(latestX);
+        }
+        builtinBrowserDragging = false;
         resizer.classList.remove("dragging");
         shield.remove();
         try {
@@ -16873,6 +16918,7 @@ function flushPendingStreamDeltas(): void {
   pendingStreamDeltas.clear();
 
   for (const evt of entries) {
+    if (!isCurrentStreamDelta(snapshot, evt)) continue;
     const msgEl = document.querySelector<HTMLElement>(
       `.group-msg[data-msg-id="${CSS.escape(evt.msgId)}"]`
     );
@@ -16888,7 +16934,8 @@ function flushPendingStreamDeltas(): void {
       }
     }
 
-    const rawStreamHtml = renderMessageTextWithMentions(evt.content, memberAliases);
+    // Partial replies change on every frame. Cache the completed message on regular render.
+    const rawStreamHtml = renderMessageTextWithMentions(evt.content, memberAliases, false);
     const activeStreamQuery = evt.kind === "direct" ? directSearchQuery : groupSearchQuery;
     const renderedHtml = highlightSearchMatchesInHtml(rawStreamHtml, activeStreamQuery);
     let textEl = bubbleEl.querySelector<HTMLElement>(".group-msg-text");
@@ -17386,22 +17433,9 @@ async function bootstrap(): Promise<void> {
 
   await listen<ChatStreamDeltaEvent>("chat-stream-delta", (event) => {
     const evt = event.payload;
-    if (!snapshot) return;
+    if (!snapshot || !applyChatStreamDelta(snapshot, evt)) return;
     if (evt.kind === "direct" && evt.providerId && evt.accountUuid) {
       activeStreamingAccountKeys.set(`${evt.providerId}:${evt.accountUuid}`, Date.now() + 3000);
-      const chat = (snapshot.cueDirectChats ?? []).find(
-        (c) => (c.providerId ?? "cue") === evt.providerId && c.accountUuid === evt.accountUuid
-      );
-      const msg = chat?.messages.find((m) => m.id === evt.msgId);
-      if (msg) {
-        msg.content = evt.content;
-      }
-    } else if (evt.kind === "group" && evt.groupId) {
-      const grp = snapshot.groupChats.find((g) => g.id === evt.groupId);
-      const msg = grp?.messages.find((m) => m.id === evt.msgId);
-      if (msg) {
-        msg.content = evt.content;
-      }
     }
     scheduleStreamDeltaPatch(evt);
   });
@@ -17439,7 +17473,7 @@ async function bootstrap(): Promise<void> {
 
   await listen<ManagerSnapshot>("manager-state-changed", (event) => {
     const prevSnapshot = snapshot;
-    const nextSnapshot = event.payload;
+    const nextSnapshot = reconcileHistory(event.payload, prevSnapshot);
     if (
       modal.kind === "group" &&
       !modal.saving &&

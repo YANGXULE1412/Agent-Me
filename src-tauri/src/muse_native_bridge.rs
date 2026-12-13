@@ -492,7 +492,6 @@ pub(crate) fn build_register_capabilities_payload(
         "browser_endpoint_capacity": "10",
         "browser_endpoint_max_targets_per_task": "10",
         "action_boundary_consent_supported": "true",
-        "browser_endpoint_presentation_capture": "true",
         "browser_endpoint_reregistered_task_ids": "true",
         "browser_endpoint_client_enabled": "true",
         "browser_endpoint_client_default": "true",
@@ -2026,6 +2025,9 @@ async fn handle_page_command(
     return endpoint_error_payload(request_id, "invalid_page_command", false);
   };
   let cmd_kind = command.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+  if cmd_kind == "capture" {
+    return endpoint_error_payload(request_id, "unsupported_operation", false);
+  }
   if method == "page.observe" && cmd_kind != "observe" {
     return endpoint_error_payload(request_id, "invalid_page_command", false);
   }
@@ -3022,6 +3024,9 @@ mod tests {
   fn register_capabilities_has_extension_metadata() {
     let payload = build_register_capabilities_payload("node-1", "rt-1", 3);
     assert_eq!(payload["platform"], "chrome_extension");
+    assert!(payload["device_metadata"]["metadata"]
+      .get("browser_endpoint_presentation_capture")
+      .is_none());
     assert_eq!(
       payload["capabilities"]["device_commands"]["browser.endpoint.v1"]["supports_background_execution"],
       true

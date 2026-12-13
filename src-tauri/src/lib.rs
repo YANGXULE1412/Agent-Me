@@ -1210,8 +1210,11 @@ async fn switch_account(
   mgr: State<'_, Arc<SessionManager>>,
   provider_id: String,
   uuid: String,
+  group_chats_version: Option<String>,
+  cue_direct_chats_version: Option<String>,
 ) -> Result<ManagerSnapshot, String> {
-  mgr.switch_account(&app, &provider_id, &uuid).await
+  let snap = mgr.switch_account(&app, &provider_id, &uuid).await?;
+  Ok(snap.for_account_switch(group_chats_version.as_deref(), cue_direct_chats_version.as_deref()))
 }
 
 #[tauri::command]
@@ -1230,12 +1233,13 @@ async fn set_ui_zoom(
   webview: tauri::Webview,
   zoom_percent: u16,
   persist: Option<bool>,
-) -> Result<ManagerSnapshot, String> {
+  preview_only: Option<bool>,
+) -> Result<Option<ManagerSnapshot>, String> {
   if webview.label() != "manager" {
     return Err("仅账号管理页可以修改缩放比例".to_string());
   }
   mgr
-    .set_ui_zoom(&app, zoom_percent, persist.unwrap_or(true))
+    .set_ui_zoom(&app, zoom_percent, persist.unwrap_or(true), preview_only.unwrap_or(false))
     .await
 }
 
@@ -1998,19 +2002,22 @@ async fn set_builtin_browser_layout(
   url: Option<String>,
   direct_control: Option<bool>,
   auto_control: Option<bool>,
-) -> Result<builtin_browser::BuiltinBrowserState, String> {
+  preview_only: Option<bool>,
+) -> Result<Option<builtin_browser::BuiltinBrowserState>, String> {
   if webview.label() != "manager" {
     return Err("仅账号管理页可以控制内置浏览器布局".to_string());
   }
   #[cfg(desktop)]
   {
     mgr
-      .set_builtin_browser_layout(&app, visible, x, y, width, height, url, direct_control, auto_control)
+      .set_builtin_browser_layout(
+        &app, visible, x, y, width, height, url, direct_control, auto_control, preview_only.unwrap_or(false),
+      )
       .await
   }
   #[cfg(not(desktop))]
   {
-    let _ = (app, mgr, visible, x, y, width, height, url, direct_control, auto_control);
+    let _ = (app, mgr, visible, x, y, width, height, url, direct_control, auto_control, preview_only);
     Err("内置分屏浏览器仅支持桌面端".to_string())
   }
 }

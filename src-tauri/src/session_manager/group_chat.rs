@@ -2251,6 +2251,7 @@ impl SessionManager {
           group_id: Some(group_id.to_string()),
           msg_id: msg_id.to_string(),
           content: m.content.clone(),
+          history_version: locked.store.group_chats.version(),
         })
       } else {
         let has_content = !m.content.trim().is_empty() || !m.media.is_empty();

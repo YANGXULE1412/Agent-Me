@@ -193,13 +193,19 @@ export function setPdfPreviewCached(
   }
 }
 
-export async function getOrCreateMediaBlobUrl(cacheFile: string): Promise<string> {
+export async function getOrCreateMediaBlobUrl(
+  cacheFile: string,
+  loadedPayload?: CachedMediaPayload
+): Promise<string> {
   const cached = mediaObjectUrlCache.get(cacheFile);
   if (cached) {
     setMediaObjectUrlCached(cacheFile, cached);
     return cached;
   }
-  const payload = await fetchCachedMediaPayload(cacheFile);
+  const payload = loadedPayload ?? await fetchCachedMediaPayload(cacheFile);
+  // Concurrent elements await the same payload. Only the first should allocate a Blob.
+  const shared = mediaObjectUrlCache.get(cacheFile);
+  if (shared) return shared;
   const binStr = atob(payload.dataBase64);
   const bytes = new Uint8Array(binStr.length);
   for (let i = 0; i < binStr.length; i += 1) {

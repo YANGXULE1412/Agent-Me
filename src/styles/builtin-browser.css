@@ -50,19 +50,20 @@
 }
 
 .bb-tab-bar {
-  height: 30px;
+  min-height: 30px;
+  flex-wrap: wrap;
   padding: 0 6px;
   border-bottom: 1px solid var(--wx-border);
   background: var(--wx-card-bg);
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 6px;
+  gap: 3px 6px;
   flex-shrink: 0;
 }
 
 .bb-tab-bar-tabs {
-  flex: 1 1 auto;
+  flex: 1 1 102px;
   min-width: 0;
   display: flex;
   align-items: center;
@@ -77,7 +78,11 @@
 }
 
 .bb-tab-bar-actions {
-  flex: 0 0 auto;
+  flex: 0 1 auto;
+  max-width: 100%;
+  margin-left: auto;
+  flex-wrap: wrap;
+  justify-content: flex-end;
   display: flex;
   align-items: center;
   gap: 4px;
@@ -140,12 +145,14 @@
 }
 
 .bb-tab-add {
+  position: sticky;
+  right: 0;
   flex: 0 0 auto;
   width: 22px;
   height: 22px;
   border-radius: 6px;
   border: 1px solid transparent;
-  background: transparent;
+  background: var(--wx-card-bg);
   color: var(--wx-text-sub);
   font-size: 14px;
   line-height: 1;
@@ -294,19 +301,27 @@
 }
 
 .bb-toolbar {
-  height: 34px;
-  padding: 0 6px;
+  min-height: 34px;
+  padding: 2px 6px;
+  flex-wrap: wrap;
   border-bottom: 1px solid var(--wx-border);
   display: flex;
   align-items: center;
   gap: 4px;
   background: var(--wx-stage-bg);
   flex-shrink: 0;
-  overflow: hidden;
+}
+
+.bb-page-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  margin-left: auto;
 }
 
 .bb-url-input {
-  flex: 1 1 110px;
+  flex: 1 1 96px;
   min-width: 70px;
   height: 25px;
   padding: 0 8px;

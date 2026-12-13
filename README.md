@@ -74,6 +74,22 @@ npm run tauri -- dev
 npm run tauri -- build --config src-tauri/tauri.desktop.conf.json
 ```
 
+### 本地性能回归
+
+用模拟账号和消息检查搜索顺序、额度与名称更新、切号快照和缩放预览的返回大小，无需登录。请在同一台机器、相同构建模式下对比多次运行的中位数。单项耗时不代表整次交互耗时。
+
+```bash
+node scripts/benchmark-search.mjs
+node scripts/test-account-switch.mjs
+cargo test --manifest-path src-tauri/Cargo.toml --locked --offline --lib --release --features tauri/custom-protocol benchmark_account -- --ignored --nocapture --test-threads=1
+```
+
+切号时，`storage.rs` 的 `ChatHistory` 在快照与保存任务间共享记录，写入时复制。存盘与同步仍使用原有 JSON 数组。若切号时消息回退，检查 `session_manager/mod.rs` 的 `for_account_switch` 与 `src/utils/accountSwitch.ts` 的 `restoreSwitchHistory`、`reconcileHistory`。群聊和私聊分别校验版本，省略的列表仅在版本一致时复用，否则重新读取完整状态。切号回复和补读结果都保留较新的消息列表，并按消息重放更新的流式内容。新版本的空数组表示清空。
+
+若 Muse 额度不一致，检查 `session_manager/webview_scripts.rs` 的 `visibleMuseQuota`。对照设置页的周额度、额外额度和重置日期。周额度用完后，额外额度是否耗尽会影响账号可用性。运行 `cargo test --manifest-path src-tauri/Cargo.toml --locked --offline --lib visible_muse_weekly` 可用中英文模拟页面验证。
+
+单独执行 `benchmark_account_switch` 可测量切号快照生成和 JSON 编码。设置环境变量 `AGENTME_BENCH_FULL_REPLY=1` 可在同一版本下对照完整返回。该开关仅用于测试。
+
 ---
 
 ## 参考与致谢

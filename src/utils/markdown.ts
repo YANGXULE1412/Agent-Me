@@ -311,10 +311,17 @@ export function renderMarkdownBlocks(segment: string, memberAliases: string[]): 
 }
 
 const MD_RENDER_CACHE_MAX = 500;
+// Bound both input and rendered HTML. Long replies can otherwise dominate the cache.
+const MD_RENDER_CACHE_MAX_CHARS = 2 * 1024 * 1024;
 const mdRenderCache = new Map<string, string>();
+let mdRenderCacheChars = 0;
 
-export function renderMessageTextWithMentions(content: string, memberAliases: string[]): string {
-  const skipCache = content.length > 24_000;
+export function renderMessageTextWithMentions(
+  content: string,
+  memberAliases: string[],
+  cacheResult = true
+): string {
+  const skipCache = !cacheResult || content.length > 24_000;
   const cacheKey = skipCache
     ? ""
     : memberAliases.length > 0
@@ -358,14 +365,15 @@ export function renderMessageTextWithMentions(content: string, memberAliases: st
     out += renderMarkdownBlocks(tail, memberAliases);
   }
   const result = out || renderPlainTextWithMentions(content, memberAliases);
-  if (!skipCache) {
-    if (mdRenderCache.size >= MD_RENDER_CACHE_MAX) {
-      const oldestKey = mdRenderCache.keys().next().value;
-      if (oldestKey !== undefined) {
-        mdRenderCache.delete(oldestKey);
-      }
+  const chars = cacheKey.length + result.length;
+  if (!skipCache && chars <= MD_RENDER_CACHE_MAX_CHARS) {
+    for (const [key, html] of mdRenderCache) {
+      if (mdRenderCache.size < MD_RENDER_CACHE_MAX && mdRenderCacheChars + chars <= MD_RENDER_CACHE_MAX_CHARS) break;
+      mdRenderCache.delete(key);
+      mdRenderCacheChars -= key.length + html.length;
     }
     mdRenderCache.set(cacheKey, result);
+    mdRenderCacheChars += chars;
   }
   return result;
 }

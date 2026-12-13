@@ -8,7 +8,8 @@ use std::fs::{self, File};
 use std::hash::{Hash, Hasher};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
@@ -1142,6 +1143,80 @@ pub struct AccountUsageSample {
   pub source: String,
 }
 
+// Store copies, pending disk writes and UI snapshots share immutable history.
+// Each mutable borrow invalidates its version, including edits to an existing message.
+// Versions are process-local. Only the original JSON array goes to disk or sync.
+#[derive(Debug, Clone)]
+pub struct ChatHistory<T> {
+  records: Arc<Vec<T>>,
+  version: u64,
+}
+
+impl<T> ChatHistory<T> {
+  fn next_version() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+  }
+
+  pub fn version(&self) -> String {
+    self.version.to_string()
+  }
+}
+
+impl<T> From<Vec<T>> for ChatHistory<T> {
+  fn from(records: Vec<T>) -> Self {
+    Self { records: Arc::new(records), version: Self::next_version() }
+  }
+}
+
+impl<T> Default for ChatHistory<T> {
+  fn default() -> Self {
+    Vec::new().into()
+  }
+}
+
+impl<T> std::ops::Deref for ChatHistory<T> {
+  type Target = Vec<T>;
+  fn deref(&self) -> &Self::Target {
+    &self.records
+  }
+}
+
+impl<T: Clone> std::ops::DerefMut for ChatHistory<T> {
+  fn deref_mut(&mut self) -> &mut Self::Target {
+    self.version = Self::next_version();
+    Arc::make_mut(&mut self.records)
+  }
+}
+
+impl<'a, T> IntoIterator for &'a ChatHistory<T> {
+  type Item = &'a T;
+  type IntoIter = std::slice::Iter<'a, T>;
+  fn into_iter(self) -> Self::IntoIter {
+    self.iter()
+  }
+}
+
+impl<'a, T: Clone> IntoIterator for &'a mut ChatHistory<T> {
+  type Item = &'a mut T;
+  type IntoIter = std::slice::IterMut<'a, T>;
+  fn into_iter(self) -> Self::IntoIter {
+    self.iter_mut()
+  }
+}
+
+impl<T: Serialize> Serialize for ChatHistory<T> {
+  fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+    self.as_slice().serialize(serializer)
+  }
+}
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for ChatHistory<T> {
+  fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+    Vec::<T>::deserialize(deserializer).map(Self::from)
+  }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AccountsStoreFile {
@@ -1152,11 +1227,11 @@ pub struct AccountsStoreFile {
   #[serde(default)]
   pub pending_login_clear: Vec<AccountKey>,
   #[serde(default)]
-  pub group_chats: Vec<GroupChatRecord>,
+  pub group_chats: ChatHistory<GroupChatRecord>,
   #[serde(default)]
   pub external_agents: Vec<ExternalAgentRecord>,
   #[serde(default)]
-  pub cue_direct_chats: Vec<CueDirectChatRecord>,
+  pub cue_direct_chats: ChatHistory<CueDirectChatRecord>,
   #[serde(default)]
   pub proxy_pools: Vec<ProxyPool>,
   #[serde(default)]
@@ -1193,9 +1268,9 @@ impl Default for AccountsStoreFile {
       last_committed: None,
       pending_cleanup: Vec::new(),
       pending_login_clear: Vec::new(),
-      group_chats: Vec::new(),
+      group_chats: ChatHistory::default(),
       external_agents: Vec::new(),
-      cue_direct_chats: Vec::new(),
+      cue_direct_chats: ChatHistory::default(),
       proxy_pools: Vec::new(),
       custom_providers: Vec::new(),
       prompt_templates: default_prompt_templates(),
@@ -2750,9 +2825,9 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
       last_committed,
       pending_cleanup,
       pending_login_clear,
-      group_chats,
+      group_chats: group_chats.into(),
       external_agents,
-      cue_direct_chats,
+      cue_direct_chats: cue_direct_chats.into(),
       proxy_pools,
       custom_providers,
       prompt_templates,

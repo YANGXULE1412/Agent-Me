@@ -739,6 +739,7 @@ impl SessionManager {
           group_id: None,
           msg_id: msg_id.to_string(),
           content: msg.content.clone(),
+          history_version: locked.store.cue_direct_chats.version(),
         })
       } else {
         let has_content = !msg.content.trim().is_empty() || !msg.media.is_empty();

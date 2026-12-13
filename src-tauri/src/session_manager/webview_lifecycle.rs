@@ -51,12 +51,30 @@ impl SessionManager {
     let _ = warm_labels;
   }
 
+  pub(super) fn update_ui_zoom_locked(
+    &self,
+    locked: &mut InnerState,
+    next: u16,
+    persist: bool,
+    preview_only: bool,
+  ) -> Option<ManagerSnapshot> {
+    if persist {
+      locked.store.settings.ui_zoom_percent = next;
+      self.ui_zoom_percent.store(next, Ordering::SeqCst);
+      self.schedule_debounced_store_save();
+      self.mark_store_dirty();
+    }
+    // Slider previews only update live WebViews. Keep full replies for saves and older clients.
+    (persist || !preview_only).then(|| Self::snapshot_from_locked(locked))
+  }
+
   pub async fn set_ui_zoom(
     &self,
     app: &AppHandle,
     zoom_percent: u16,
     persist: bool,
-  ) -> Result<ManagerSnapshot, String> {
+    preview_only: bool,
+  ) -> Result<Option<ManagerSnapshot>, String> {
     let next = normalize_ui_zoom_percent(zoom_percent);
     let (snap, warm_labels) = {
       let mut locked = self.inner.lock().await;
@@ -71,17 +89,11 @@ impl SessionManager {
         .collect::<Vec<_>>();
       #[cfg(not(desktop))]
       let labels: Vec<String> = Vec::new();
-      if persist {
-        locked.store.settings.ui_zoom_percent = next;
-        self.ui_zoom_percent.store(next, Ordering::SeqCst);
-        self.schedule_debounced_store_save();
-        self.mark_store_dirty();
-      }
-      (Self::snapshot_from_locked(&locked), labels)
+      (self.update_ui_zoom_locked(&mut locked, next, persist, preview_only), labels)
     };
     Self::apply_ui_zoom_to_webviews(app, next, &warm_labels);
-    if persist {
-      self.emit_snapshot(app, &snap);
+    if let Some(snapshot) = snap.as_ref().filter(|_| persist) {
+      self.emit_snapshot(app, snapshot);
     }
     Ok(snap)
   }
@@ -797,12 +809,11 @@ impl SessionManager {
           locked.notice = Some("该账号正在清理本地资料，请稍后重试或重新创建".to_string());
           DesktopSwitchPlan::Abort(Self::snapshot_from_locked(&locked))
         } else {
-          let Some(acc) = locked
+          let Some(account_idx) = locked
             .store
             .accounts
             .iter()
-            .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
-            .cloned()
+            .position(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
           else {
             self.hide_foreground_slot(app, next_seq, &mut locked).await;
             locked.notice = Some("账号归属核对失败，已回到管理页".to_string());
@@ -815,7 +826,8 @@ impl SessionManager {
           locked.hark_browser_waiting_uuid = None;
           locked.notice = None;
           locked.prewarm_failed.remove(&key);
-          if Self::uses_native_direct_stage(&acc) {
+          if Self::uses_native_direct_stage(&locked.store.accounts[account_idx]) {
+            let authenticated = locked.store.accounts[account_idx].auth_state == AuthState::Authenticated;
             self.hide_foreground_slot(app, next_seq, &mut locked).await;
             if let Some(entry) = locked.warm_pool.remove(&key) {
               Self::close_warm_entry(app, entry);
@@ -829,7 +841,7 @@ impl SessionManager {
             });
             self.active_view_id.store(vid, Ordering::SeqCst);
             if let Some(main_win) = app.get_window("main") {
-              let _ = main_win.set_title(&format!("{} · {}", spec.info.short_name, acc.alias));
+              let _ = main_win.set_title(&format!("{} · {}", spec.info.short_name, locked.store.accounts[account_idx].alias));
             }
             Self::apply_desktop_layout_locked(app, &locked);
             let snap = Self::snapshot_from_locked(&locked);
@@ -842,7 +854,7 @@ impl SessionManager {
                 let _ = mgr_bg.refresh_cue_account_status(&app_bg, &uuid_bg).await;
               });
             } else if (key.provider_id.is_xiaodou() || key.provider_id.is_dot())
-              && acc.auth_state == AuthState::Authenticated
+              && authenticated
             {
               let mgr_bg = Arc::clone(self);
               let app_bg = app.clone();
@@ -862,32 +874,15 @@ impl SessionManager {
               Some((
                 entry.view_instance_id,
                 entry.paint_ready,
-                entry.staged_painted,
                 entry.watcher_running,
                 Arc::clone(&entry.probe_notify),
-                Arc::clone(&entry.load_gen),
-                entry.last_url.clone(),
               ))
             } else {
               None
             }
           });
 
-          if let Some((
-            vid,
-            paint_ready,
-            staged_painted,
-            watcher_running,
-            probe_notify,
-            load_gen,
-            last_url,
-          )) = warm_state
-          {
-            #[cfg(not(target_os = "macos"))]
-            let _ = (staged_painted, &load_gen, &last_url);
-            #[cfg(target_os = "macos")]
-            let _ = (staged_painted, &load_gen, &last_url);
-
+          if let Some((vid, paint_ready, watcher_running, probe_notify)) = warm_state {
             if paint_ready {
               Self::close_active_slot_popups_locked(app, &mut locked);
               locked.pending_external_auth = None;
@@ -905,7 +900,7 @@ impl SessionManager {
                 committed: true,
               });
               self.active_view_id.store(vid, Ordering::SeqCst);
-              let title = format!("{} · {}", spec.info.short_name, acc.alias);
+              let title = format!("{} · {}", spec.info.short_name, locked.store.accounts[account_idx].alias);
               if let Some(main_win) = app.get_window("main") {
                 let _ = main_win.set_title(&title);
               }
@@ -923,7 +918,8 @@ impl SessionManager {
                   entry.watcher_running = true;
                 }
               }
-              Self::apply_desktop_layout_locked(app, &locked);
+              // InstantWarm starts or wakes the watcher after focus. Don't schedule a second probe here.
+              Self::apply_desktop_layout_with_probe_locked(app, &locked, false);
               if need_save_last_committed {
                 self.schedule_debounced_store_save();
               }
@@ -964,7 +960,7 @@ impl SessionManager {
             let vid = self.view_counter.fetch_add(1, Ordering::SeqCst);
             let dir = locked.app_data_dir.clone();
             DesktopSwitchPlan::CreateCold {
-              account: acc,
+              account: locked.store.accounts[account_idx].clone(),
               app_data_dir: dir,
               view_instance_id: vid,
             }
@@ -5281,7 +5277,7 @@ impl SessionManager {
     quota_text_opt: Option<String>,
     quota_pct_opt: Option<u8>,
     quota_detail_opt: Option<QuotaDetail>,
-  ) -> (Option<ManagerSnapshot>, bool, bool, Option<String>, bool) {
+  ) -> (Option<AccountMetaPatchEvent>, bool, bool, Option<String>, bool) {
     if !Self::is_view_instance_valid(locked, key, view_instance_id) {
       return (None, false, false, None, false);
     }
@@ -5381,13 +5377,15 @@ impl SessionManager {
     let needs_cookie_check =
       became_authenticated || (target.cookie_expires_at_ms.is_none() && !target.cookie_session_only);
 
-    let snap_opt = if changed || cleared_err {
-      Some(Self::snapshot_from_locked(locked))
+    // A routine quota or profile refresh only needs the changed account. Cloning
+    // all conversations here would hold the manager lock for the entire history.
+    let patch_opt = if changed || cleared_err {
+      Self::build_account_meta_patch_locked(locked, key)
     } else {
       None
     };
 
-    let fg_title = if snap_opt.is_some() {
+    let fg_title = if patch_opt.is_some() {
       alias_updated.and_then(|new_alias| {
         let is_fg = locked
           .active_slot
@@ -5408,7 +5406,7 @@ impl SessionManager {
     };
 
     (
-      snap_opt,
+      patch_opt,
       became_authenticated,
       needs_cookie_check,
       fg_title,
@@ -5429,7 +5427,7 @@ impl SessionManager {
     quota_pct_opt: Option<u8>,
     quota_detail_opt: Option<QuotaDetail>,
   ) -> (bool, bool) {
-    let (snap_opt, became_authenticated, needs_cookie_check, fg_title, should_push_auth) = {
+    let (patch_opt, became_authenticated, needs_cookie_check, fg_title, should_push_auth) = {
       let mut locked = self.inner.lock().await;
       Self::apply_detected_metadata_locked(
         &mut locked,
@@ -5444,8 +5442,13 @@ impl SessionManager {
       )
     };
 
-    if snap_opt.is_some() {
-      self.schedule_debounced_store_save();
+    let Some(patch) = patch_opt else {
+      return (became_authenticated, needs_cookie_check);
+    };
+    self.schedule_debounced_store_save();
+    // Publish before waiting on the mobile title update, which may outlive a newer quota change.
+    if !became_authenticated {
+      self.emit_account_meta_patch(app, &patch);
     }
     if let Some(title) = fg_title {
       #[cfg(desktop)]
@@ -5464,10 +5467,8 @@ impl SessionManager {
       }
     }
 
-    #[allow(unused_mut)]
-    if let Some(mut snap) = snap_opt {
-      self.schedule_debounced_store_save();
-      if became_authenticated && key.provider_id.is_muse() {
+    if became_authenticated {
+      if key.provider_id.is_muse() {
         #[cfg(desktop)]
         {
           let should_resync = {
@@ -5483,18 +5484,17 @@ impl SessionManager {
           }
         }
       }
-      if became_authenticated && key.provider_id.is_hark() {
+      if key.provider_id.is_hark() {
         #[cfg(desktop)]
         {
           let mut locked = self.inner.lock().await;
           if locked.hark_browser_waiting_uuid.as_deref() == Some(key.uuid.as_str()) {
             locked.hark_browser_waiting_uuid = None;
             Self::apply_desktop_layout_locked(app, &locked);
-            snap = Self::snapshot_from_locked(&locked);
           }
         }
       }
-      if became_authenticated && key.provider_id.is_cue() && view_instance_id > 0 {
+      if key.provider_id.is_cue() && view_instance_id > 0 {
         #[cfg(desktop)]
         {
           let mut locked = self.inner.lock().await;
@@ -5502,7 +5502,6 @@ impl SessionManager {
             Self::close_warm_entry(app, entry);
           }
           Self::apply_desktop_layout_locked(app, &locked);
-          snap = Self::snapshot_from_locked(&locked);
         }
         #[cfg(mobile)]
         {
@@ -5510,7 +5509,7 @@ impl SessionManager {
           let _ = crate::platform::mobile::close_active_session(app, next_seq).await;
         }
       }
-      if became_authenticated && key.provider_id.is_xiaodou() && view_instance_id > 0 {
+      if key.provider_id.is_xiaodou() && view_instance_id > 0 {
         let should_close = {
           let locked = self.inner.lock().await;
           locked
@@ -5527,7 +5526,6 @@ impl SessionManager {
               Self::close_warm_entry(app, entry);
             }
             Self::apply_desktop_layout_locked(app, &locked);
-            snap = Self::snapshot_from_locked(&locked);
           }
           #[cfg(mobile)]
           {
@@ -5570,6 +5568,7 @@ impl SessionManager {
                   st.quota_detail,
                 )
                 .0
+                .map(|_| Self::snapshot_from_locked(&locked))
               };
               if let Some(snap) = snap_opt {
                 mgr_xd.schedule_debounced_store_save();
@@ -5583,21 +5582,13 @@ impl SessionManager {
         self.mark_store_dirty();
         self.schedule_auth_cloud_push(app);
       }
-      if became_authenticated {
-        self.emit_snapshot(app, &snap);
-      } else {
-        let patch_opt = {
-          let locked = self.inner.lock().await;
-          Self::build_account_meta_patch_locked(&locked, &key)
-        };
-        if let Some(patch) = patch_opt {
-          self.emit_account_meta_patch(app, &patch);
-        } else {
-          self.emit_snapshot(app, &snap);
-        }
-      }
-      self.check_and_alert_account_health(app, &key).await;
+      let snap = {
+        let locked = self.inner.lock().await;
+        Self::snapshot_from_locked(&locked)
+      };
+      self.emit_snapshot(app, &snap);
     }
+    self.check_and_alert_account_health(app, &key).await;
 
     (became_authenticated, needs_cookie_check)
   }
@@ -5816,7 +5807,7 @@ impl SessionManager {
     key: &AccountKey,
     view_instance_id: u64,
     raw_agent_name: &str,
-  ) -> (Option<ManagerSnapshot>, Option<String>) {
+  ) -> (Option<AccountMetaPatchEvent>, Option<String>) {
     if !Self::is_view_instance_valid(locked, key, view_instance_id) {
       return (None, None);
     }
@@ -5863,7 +5854,7 @@ impl SessionManager {
         }
       })
     });
-    (Some(Self::snapshot_from_locked(locked)), fg_title)
+    (Self::build_account_meta_patch_locked(locked, key), fg_title)
   }
 
   #[cfg_attr(not(desktop), allow(dead_code))]
@@ -5874,31 +5865,19 @@ impl SessionManager {
     view_instance_id: u64,
     raw_agent_name: &str,
   ) {
-    let (snap_opt, patch_opt, fg_title) = {
+    let (patch, fg_title) = {
       let mut locked = self.inner.lock().await;
-      let (snap_opt, fg_title) =
-        Self::apply_detected_agent_name_locked(&mut locked, &key, view_instance_id, raw_agent_name);
-      let patch_opt = if snap_opt.is_some() {
-        Self::build_account_meta_patch_locked(&locked, &key)
-      } else {
-        None
-      };
-      (snap_opt, patch_opt, fg_title)
+      Self::apply_detected_agent_name_locked(&mut locked, &key, view_instance_id, raw_agent_name)
     };
-    if snap_opt.is_some() {
-      self.schedule_debounced_store_save();
-    }
+    let Some(patch) = patch else { return };
+    self.schedule_debounced_store_save();
     if let Some(title) = fg_title {
       #[cfg(desktop)]
       if let Some(main_win) = app.get_window("main") {
         let _ = main_win.set_title(&title);
       }
     }
-    if let Some(patch) = patch_opt {
-      self.emit_account_meta_patch(app, &patch);
-    } else if let Some(snap) = snap_opt {
-      self.emit_snapshot(app, &snap);
-    }
+    self.emit_account_meta_patch(app, &patch);
   }
 
 }

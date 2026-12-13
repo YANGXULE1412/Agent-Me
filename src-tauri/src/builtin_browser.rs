@@ -847,6 +847,11 @@ const BUILTIN_BROWSER_INIT_JS: &str = r#"(() => {
         'border-radius:999px;background:rgba(17,24,39,0.95);color:#fff;box-shadow:0 6px 20px rgba(0,0,0,0.28);' +
         'font:600 12px/1.2 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;' +
         `top:${Math.round(top)}px;left:${Math.round(left)}px;`;
+      // Selection rects are in viewport pixels. Cancel inherited page zoom so
+      // the fixed toolbar uses the same coordinates and keeps readable buttons.
+      const pageZoom = parseFloat(getComputedStyle(document.documentElement).zoom) *
+        (document.body ? parseFloat(getComputedStyle(document.body).zoom) : 1);
+      if (pageZoom > 0 && pageZoom !== 1) box.style.zoom = String(1 / pageZoom);
       const actions = [
         ['ask', '问 AI'],
         ['translate', '翻译'],
@@ -926,6 +931,7 @@ const BUILTIN_BROWSER_INIT_JS: &str = r#"(() => {
       removeSelBubble();
     }, true);
     window.addEventListener('scroll', removeSelBubble, { passive: true, capture: true });
+    window.addEventListener('resize', removeSelBubble, { passive: true });
     document.addEventListener('keydown', (ev) => {
       try {
         if ((ev.metaKey || ev.ctrlKey) && !ev.shiftKey && !ev.altKey && (ev.key === '\\' || ev.code === 'Backslash')) {
@@ -994,6 +1000,7 @@ fn attach_builtin_browser_tab_sync(
   .focused(false)
   .background_throttling(tauri::utils::config::BackgroundThrottlingPolicy::Disabled)
   .initialization_script(BUILTIN_BROWSER_INIT_JS)
+  .initialization_script(include_str!("builtin_browser_fit.js"))
   .on_navigation(move |url| {
     if let Some(evt) = parse_builtin_browser_evt(url) {
       match evt {
@@ -2125,6 +2132,141 @@ mod tests {
   fn builtin_browser_snapshot_is_valid_javascript() {
     let output = std::process::Command::new("node")
       .args(["-e", "new (require('node:vm').Script)(process.argv[1])", BUILTIN_BROWSER_SNAPSHOT_JS])
+      .output()
+      .expect("Node.js is required to check the WebView script");
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+  }
+
+  #[cfg(desktop)]
+  #[test]
+  fn builtin_browser_keeps_selection_toolbar_at_viewport_scale() {
+    let test = r#"
+      const assert = require('node:assert/strict');
+      const vm = require('node:vm');
+      for (const zoom of [1, 0.5, 0.25]) {
+        const events = {};
+        let toolbar;
+        const root = { zoom };
+        const document = {
+          documentElement: root,
+          body: { zoom: 1, appendChild(el) { toolbar = el; } },
+          createElement: () => ({ style: {}, appendChild() {}, addEventListener() {}, setAttribute() {} }),
+          querySelector: () => null, addEventListener: (name, callback) => events[name] = callback,
+        };
+        const rect = { left: 300, top: 200, width: 40, height: 18 };
+        const window = { innerWidth: 600, innerHeight: 600, addEventListener() {},
+          getSelection: () => ({ rangeCount: 1, toString: () => 'sample',
+            getRangeAt: () => ({ getBoundingClientRect: () => rect }) }) };
+        window.top = window;
+        vm.runInNewContext(process.argv[1], {
+          window, document, history: {}, location: {}, getComputedStyle: el => el,
+          setTimeout(fn) { fn(); },
+        });
+        events.mouseup({});
+        assert.equal(Number(toolbar.style.zoom || 1) * zoom, 1);
+        assert.match(toolbar.style.cssText, /top:160px;left:224px/);
+      }
+    "#;
+    let output = std::process::Command::new("node")
+      .args(["-e", test, BUILTIN_BROWSER_INIT_JS])
+      .output()
+      .expect("Node.js is required to check the WebView script");
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+  }
+
+  #[cfg(desktop)]
+  #[test]
+  fn builtin_browser_fits_only_overflowing_top_level_pages() {
+    let test = r#"
+      const assert = require("node:assert/strict");
+      const vm = require("node:vm");
+      const script = new vm.Script(process.argv[1]);
+      function page({ frame = false, zoom = "", minWidth = 1140, nativeOverflow = 0, clipped = false } = {}) {
+        const style = { zoom, maxWidth: "", removeProperty(name) {
+          this[name === "max-width" ? "maxWidth" : "zoom"] = "";
+        } };
+        const root = {
+          style, tagName: "HTML", clientWidth: 710,
+          get scrollWidth() {
+            return Math.max(this.clientWidth, clipped ? 1010 : 0, minWidth * (Number(style.zoom) || 1)) +
+              (style.zoom && !style.maxWidth ? nativeOverflow : 0);
+          }
+        };
+        const events = {};
+        const window = { innerWidth: 727, addEventListener(name, fn) { events[name] = fn; } };
+        const body = { offsetWidth: 710, children: [] };
+        if (clipped) {
+          const menu = { getBoundingClientRect: () => ({ left: 710, right: 1010, width: 300 }) };
+          const content = { getBoundingClientRect: () => ({ left: 0, right: minWidth, width: minWidth }) };
+          body.children.push(menu, {
+            clientWidth: 710, get scrollWidth() { return minWidth; }, children: [content],
+            getBoundingClientRect: () => ({ left: 0, right: 710, width: 710 }),
+          });
+        }
+        let notify = () => {};
+        class MutationObserver {
+          constructor(callback) { this.callback = callback; }
+          observe(target, options) {
+            if (target === body && options.subtree && options.childList) notify = this.callback;
+          }
+        }
+        if (!frame) window.top = window;
+        script.runInNewContext({
+          window, location: { protocol: "https:" },
+          document: { documentElement: root, body, addEventListener() {} },
+          MutationObserver, ResizeObserver: class { observe() {} },
+          getComputedStyle: el => ({ zoom: "1", maxWidth: "none",
+            overflowX: clipped && (el === root || el === body) ? "hidden" : "visible" }),
+          setTimeout(fn) { fn(); }
+        });
+        return { style, changeContent(width) {
+          minWidth = width;
+          notify([{ type: "childList", target: {}, addedNodes: [{}], removedNodes: [] }]);
+        }, resize(width) {
+          root.clientWidth = width;
+          window.innerWidth = width + 17;
+          events.resize();
+        } };
+      }
+      const tab = page();
+      const first = Number(tab.style.zoom);
+      assert(first > 0.6 && first * 1140 <= 710);
+      tab.resize(710);
+      assert.equal(Number(tab.style.zoom), first);
+      tab.resize(400);
+      assert(Number(tab.style.zoom) > 0.34 && Number(tab.style.zoom) * 1140 <= 400);
+      tab.resize(1280);
+      assert.equal(tab.style.zoom, "");
+      assert.equal(page({ minWidth: 0 }).style.zoom, "");
+      assert.equal(page({ minWidth: 727 }).style.zoom, "");
+      const drawer = page({ minWidth: 0, clipped: true });
+      assert.equal(drawer.style.zoom, "");
+      drawer.changeContent(1100);
+      assert(Number(drawer.style.zoom) > 0.6 && Number(drawer.style.zoom) * 1100 <= 710);
+      drawer.changeContent(0);
+      assert.equal(drawer.style.zoom, "");
+      const dynamic = page({ minWidth: 0 });
+      dynamic.changeContent(1100);
+      assert(Number(dynamic.style.zoom) > 0.6 && Number(dynamic.style.zoom) * 1100 <= 710);
+      dynamic.changeContent(0);
+      assert.equal(dynamic.style.zoom, "");
+      tab.resize(1135);
+      assert(Number(tab.style.zoom) > 0.98 && Number(tab.style.zoom) * 1140 <= 1135);
+      const narrow = page({ nativeOverflow: 8 });
+      narrow.resize(300);
+      assert.equal(narrow.style.maxWidth, "1140px");
+      narrow.resize(1280);
+      assert.equal(narrow.style.maxWidth, "");
+      assert.equal(page({ minWidth: 5000 }).style.zoom, "");
+      assert.equal(page({ frame: true }).style.zoom, "");
+      assert.equal(page({ zoom: "1.2" }).style.zoom, "1.2");
+      tab.resize(700);
+      tab.style.zoom = "0.9";
+      tab.resize(800);
+      assert.equal(tab.style.zoom, "0.9");
+    "#;
+    let output = std::process::Command::new("node")
+      .args(["-e", test, include_str!("builtin_browser_fit.js")])
       .output()
       .expect("Node.js is required to check the WebView script");
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));

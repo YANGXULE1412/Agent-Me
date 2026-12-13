@@ -55,9 +55,25 @@ function scoreSearchMatch(
 
 export function searchAllMessages(state: ManagerSnapshot, rawQuery: string, limit = 24): GlobalSearchHit[] {
   const q = rawQuery.trim().toLowerCase();
-  if (!q) return [];
+  if (!q || limit === 0) return [];
   const tokens = q.split(/\s+/).filter(Boolean);
-  const hits: Array<GlobalSearchHit & { _score: number }> = [];
+  type Candidate = Omit<GlobalSearchHit, "snippet"> & { content: string; score: number };
+  const hits: Candidate[] = [];
+  const rank = (a: Candidate, b: Candidate) => (b.score - a.score) || (b.createdAtMs - a.createdAtMs);
+  // Keep at most two result pages. Stable sorting preserves traversal order on ties.
+  let cutoff: Candidate | undefined;
+  const qualifies = (score: number, time: number) => {
+    if (score <= 0) return false;
+    if (cutoff && (score < cutoff.score || (score === cutoff.score && time <= cutoff.createdAtMs))) {
+      return false;
+    }
+    if (limit > 0 && Number.isInteger(limit) && hits.length >= 2 * limit) {
+      hits.sort(rank);
+      hits.length = limit;
+      cutoff = hits[limit - 1];
+    }
+    return true;
+  };
   const provMap = new Map(state.providers.map((p) => [p.id, p]));
   const accMap = new Map(state.accounts.map((a) => [`${a.providerId}:${a.uuid}`, a]));
   const extMap = new Map((state.externalAgents ?? []).map((e) => [e.id, e]));
@@ -69,16 +85,16 @@ export function searchAllMessages(state: ManagerSnapshot, rawQuery: string, limi
       if (!m.content) continue;
       const badge = m.senderName || (m.role === "user" ? t("我") : t("群聊"));
       const score = scoreSearchMatch(m.content.toLowerCase(), titleLower, badge.toLowerCase(), q, tokens);
-      if (score <= 0) continue;
+      if (!qualifies(score, m.createdAtMs)) continue;
       hits.push({
         kind: "group",
         groupId: g.id,
         msgId: m.id,
         title: g.name,
         badge,
-        snippet: makeSearchSnippet(m.content, q, tokens),
+        content: m.content,
         createdAtMs: m.createdAtMs,
-        _score: score,
+        score,
       });
     }
   }
@@ -97,7 +113,7 @@ export function searchAllMessages(state: ManagerSnapshot, rawQuery: string, limi
       const m = dc.messages[i];
       if (!m.content) continue;
       const score = scoreSearchMatch(m.content.toLowerCase(), titleLower, badgeLower, q, tokens);
-      if (score <= 0) continue;
+      if (!qualifies(score, m.createdAtMs)) continue;
       hits.push({
         kind: "direct",
         providerId: pid,
@@ -106,9 +122,9 @@ export function searchAllMessages(state: ManagerSnapshot, rawQuery: string, limi
         msgId: m.id,
         title,
         badge,
-        snippet: makeSearchSnippet(m.content, q, tokens),
+        content: m.content,
         createdAtMs: m.createdAtMs,
-        _score: score,
+        score,
       });
     }
     for (const topic of dc.archivedTopics ?? []) {
@@ -118,7 +134,7 @@ export function searchAllMessages(state: ManagerSnapshot, rawQuery: string, limi
         const m = topic.messages[i];
         if (!m.content) continue;
         const score = scoreSearchMatch(m.content.toLowerCase(), topicTitleLower, badgeLower, q, tokens);
-        if (score <= 0) continue;
+        if (!qualifies(score, m.createdAtMs)) continue;
         hits.push({
           kind: "direct",
           providerId: pid,
@@ -127,16 +143,19 @@ export function searchAllMessages(state: ManagerSnapshot, rawQuery: string, limi
           msgId: m.id,
           title: topicTitle,
           badge,
-          snippet: makeSearchSnippet(m.content, q, tokens),
+          content: m.content,
           createdAtMs: m.createdAtMs,
-          _score: score,
+          score,
         });
       }
     }
   }
 
-  hits.sort((a, b) => (b._score - a._score) || (b.createdAtMs - a.createdAtMs));
-  return hits.slice(0, limit).map(({ _score: _, ...hit }) => hit);
+  hits.sort(rank);
+  return hits.slice(0, limit).map(({ score: _, content, ...hit }) => ({
+    ...hit,
+    snippet: makeSearchSnippet(content, q, tokens),
+  }));
 }
 
 export function collectDashboardAlertItems(state: ManagerSnapshot): Array<{

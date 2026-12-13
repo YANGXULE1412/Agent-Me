@@ -925,8 +925,9 @@ impl SessionManager {
     url: Option<String>,
     direct_control: Option<bool>,
     auto_control: Option<bool>,
-  ) -> Result<crate::builtin_browser::BuiltinBrowserState, String> {
-    let (app_data_dir, need_create_tab, existing_active_label, proxy_url, zoom_factor, skip_noop) = {
+    preview_only: bool,
+  ) -> Result<Option<crate::builtin_browser::BuiltinBrowserState>, String> {
+    let (app_data_dir, need_create_tab, existing_active_label, proxy_url, zoom_factor) = {
       let mut locked = self.inner.lock().await;
       let prev_visible = locked.builtin_browser_visible;
       let prev_rect = locked.builtin_browser_rect;
@@ -957,7 +958,7 @@ impl SessionManager {
             .and_then(|l| app.get_webview(l))
             .is_some());
       if is_noop {
-        return Ok(Self::builtin_browser_state_from_locked(&locked));
+        return Ok(Some(Self::builtin_browser_state_from_locked(&locked)));
       }
       if let Some(dc) = direct_control {
         locked.builtin_browser_direct_control = dc;
@@ -994,10 +995,8 @@ impl SessionManager {
         active_lbl,
         proxy,
         zoom,
-        false,
       )
     };
-    let _ = skip_noop;
 
     if need_create_tab {
       let has_blocked = {
@@ -1144,7 +1143,11 @@ impl SessionManager {
       Self::apply_desktop_layout_locked(app, &locked);
     }
 
-    self.builtin_browser_get_state(app).await
+    // Each drag frame still applies geometry and route checks. Read the live page once on release.
+    if preview_only && visible && url.is_none() && !need_create_tab {
+      return Ok(None);
+    }
+    self.builtin_browser_get_state(app).await.map(Some)
   }
 
   #[cfg(desktop)]
@@ -1236,8 +1239,9 @@ impl SessionManager {
     };
     let (px, py, pw, ph) = rect.unwrap_or((420.0, 52.0, 760.0, 680.0));
     self
-      .set_builtin_browser_layout(app, true, px, py, pw, ph, Some(normalized), None, None)
-      .await
+      .set_builtin_browser_layout(app, true, px, py, pw, ph, Some(normalized), None, None, false)
+      .await?
+      .ok_or_else(|| "内置浏览器未返回导航状态".to_string())
   }
 
   #[cfg(desktop)]

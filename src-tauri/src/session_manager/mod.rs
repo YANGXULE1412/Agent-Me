@@ -22,7 +22,7 @@ use crate::storage::{
   normalize_uuid, now_ms, parse_cue_role_uuid, remove_offloaded_custom_reply_sound,
   save_store_atomic, write_offloaded_custom_reply_sound, AccountKey, AccountRecord,
   AccountsStoreFile, AiNoteActionKind, AiNoteActionRecord, AiNoteActionStatus, AppSettings,
-  AuthState, CloudSyncProvider, ConflictItem, CueDirectChatRecord, CustomProviderRecord,
+  AuthState, ChatHistory, CloudSyncProvider, ConflictItem, CueDirectChatRecord, CustomProviderRecord,
   DirectApprovalRequest, DirectChatTopic, ExternalAgentKind, ExternalAgentRecord, GroupChatRecord,
   GroupMediaAttachment, GroupMemberRole, GroupReplyStatus, GroupSharedSkill, GroupWorkflowMode,
   NoteRecord, PromptTemplate, ProxyPool, QuotaDetail, SubscriptionNode,
@@ -121,10 +121,14 @@ pub struct ManagerSnapshot {
   pub settings: AppSettings,
   pub global_shortcut_active: bool,
   pub global_shortcut_error: Option<String>,
-  pub group_chats: Vec<GroupChatRecord>,
+  pub group_chats_version: String,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub group_chats: Option<ChatHistory<GroupChatRecord>>,
   pub active_group_id: Option<String>,
   pub external_agents: Vec<ExternalAgentRecord>,
-  pub cue_direct_chats: Vec<CueDirectChatRecord>,
+  pub cue_direct_chats_version: String,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub cue_direct_chats: Option<ChatHistory<CueDirectChatRecord>>,
   pub proxy_pools: Vec<ProxyPool>,
   pub account_errors: Vec<AccountPageError>,
   pub cue_browser_waiting_uuid: Option<String>,
@@ -150,6 +154,19 @@ pub struct ManagerSnapshot {
   pub keep_ready_statuses: Vec<AccountKeepReadyStatus>,
   #[serde(default)]
   pub active_routes: Vec<AccountActiveRoute>,
+}
+
+impl ManagerSnapshot {
+  // Only the switch command accepts cached versions. Other callers always receive full lists.
+  pub(crate) fn for_account_switch(mut self, groups: Option<&str>, direct: Option<&str>) -> Self {
+    if groups == Some(self.group_chats_version.as_str()) {
+      self.group_chats = None;
+    }
+    if direct == Some(self.cue_direct_chats_version.as_str()) {
+      self.cue_direct_chats = None;
+    }
+    self
+  }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1067,6 +1084,7 @@ pub struct ChatStreamDeltaEvent {
   pub group_id: Option<String>,
   pub msg_id: String,
   pub content: String,
+  pub history_version: String,
 }
 
 pub(crate) fn is_pure_stream_delta(
@@ -2500,10 +2518,12 @@ impl SessionManager {
       settings: settings_snap,
       global_shortcut_active: locked.global_shortcut_active,
       global_shortcut_error: locked.global_shortcut_error.clone(),
-      group_chats: locked.store.group_chats.clone(),
+      group_chats_version: locked.store.group_chats.version(),
+      group_chats: Some(locked.store.group_chats.clone()),
       active_group_id: locked.active_group_id.clone(),
       external_agents: locked.store.external_agents.clone(),
-      cue_direct_chats: locked.store.cue_direct_chats.clone(),
+      cue_direct_chats_version: locked.store.cue_direct_chats.version(),
+      cue_direct_chats: Some(locked.store.cue_direct_chats.clone()),
       proxy_pools: locked.store.proxy_pools.clone(),
       account_errors,
       cue_browser_waiting_uuid: locked.cue_browser_waiting_uuid.clone(),
@@ -4649,6 +4669,11 @@ impl SessionManager {
 
   #[cfg(desktop)]
   fn apply_desktop_layout_locked(app: &AppHandle, locked: &InnerState) {
+    Self::apply_desktop_layout_with_probe_locked(app, locked, true);
+  }
+
+  #[cfg(desktop)]
+  fn apply_desktop_layout_with_probe_locked(app: &AppHandle, locked: &InnerState, probe_active: bool) {
     Self::revoke_invalid_muse_share(locked);
     let Some(main_win) = app.get_window("main") else {
       return;
@@ -4807,7 +4832,7 @@ impl SessionManager {
       builtin_browser_active_label: active_bb_label.clone(),
     };
     let hide_all_for_modal = locked.modal_active || right_phys <= 1 || wv_height_phys <= 1;
-    let all_suspended_match = locked.warm_pool.values().all(|entry| {
+    let all_suspended_match = || locked.warm_pool.values().all(|entry| {
       let keep_ready_bg = !hide_all_for_modal
         && Self::is_account_keep_ready_locked(locked, &entry.account_key);
       if hide_all_for_modal {
@@ -4834,7 +4859,7 @@ impl SessionManager {
         .last_applied_layout
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-      if *cache == Some(next_layout.clone()) && all_suspended_match {
+      if cache.as_ref() == Some(&next_layout) && all_suspended_match() {
         return;
       }
       let resized = cache
@@ -4926,8 +4951,11 @@ impl SessionManager {
             if entry.suspended.swap(false, Ordering::AcqRel) {
               let _ = acc_wv.eval("window.__maamSetSuspended && window.__maamSetSuspended(false)");
             }
-            entry.probe_notify.notify_one();
+            if probe_active {
+              entry.probe_notify.notify_one();
+            }
             Self::apply_warm_entry_bounds_if_changed(&acc_wv, entry, split_rect);
+            #[cfg(windows)]
             if let Some(mgr_wv) = app.get_webview("manager") {
               platform::lower_desktop_webview_to_bottom(&mgr_wv);
             }
@@ -4951,6 +4979,7 @@ impl SessionManager {
       }
       if let Some(ref target_bb_label) = active_bb_label {
         if let Some(bb_wv) = app.get_webview(target_bb_label) {
+          #[cfg(windows)]
           if let Some(mgr_wv) = app.get_webview("manager") {
             platform::lower_desktop_webview_to_bottom(&mgr_wv);
           }
@@ -5025,7 +5054,10 @@ impl SessionManager {
           if entry.suspended.swap(false, Ordering::AcqRel) {
             let _ = acc_wv.eval("window.__maamSetSuspended && window.__maamSetSuspended(false)");
           }
-          entry.probe_notify.notify_one();
+          if probe_active {
+            entry.probe_notify.notify_one();
+          }
+          #[cfg(windows)]
           if let Some(mgr_wv) = app.get_webview("manager") {
             platform::lower_desktop_webview_to_bottom(&mgr_wv);
           }

@@ -122,8 +122,29 @@ export function renderUserAvatarHtml(): string {
   return `<div class="chat-user-avatar" aria-hidden="true">${ICON_ME}</div>`;
 }
 
+// Status changes arrive as new message arrays. Stream deltas only replace the text.
+// A WeakMap lets account switches reuse the summary without retaining old histories.
+type ChatActivity = { needsAuth: boolean; pending?: GroupChatMessage };
+const activityByMessages = new WeakMap<GroupChatMessage[], ChatActivity>();
+
+export function getChatActivity(messages: GroupChatMessage[]): ChatActivity {
+  const cached = activityByMessages.get(messages);
+  if (cached) return cached;
+  const result: ChatActivity = { needsAuth: false };
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const msg = messages[i];
+    if (msg.status === "needs_auth") result.needsAuth = true;
+    if (!result.pending && (msg.status === "sending" || msg.status === "streaming" || msg.status === "queued")) {
+      result.pending = msg;
+    }
+    if (result.needsAuth && result.pending) break;
+  }
+  activityByMessages.set(messages, result);
+  return result;
+}
+
 export function groupHasNeedsAuth(group: GroupChatRecord): boolean {
-  return group.messages.some((m) => m.status === "needs_auth");
+  return getChatActivity(group.messages).needsAuth;
 }
 
 export function isExternalProviderId(providerId: ProviderId): boolean {

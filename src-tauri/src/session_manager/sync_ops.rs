@@ -141,7 +141,7 @@ impl SessionManager {
           })
           .collect::<Vec<_>>()
       } else {
-        locked.store.group_chats.clone()
+        locked.store.group_chats.to_vec()
       };
       let cue_direct_chats = if accounts.len() < total_count {
         let kept_keys = accounts
@@ -159,7 +159,7 @@ impl SessionManager {
           })
           .collect::<Vec<_>>()
       } else {
-        locked.store.cue_direct_chats.clone()
+        locked.store.cue_direct_chats.to_vec()
       };
       (
         accounts,

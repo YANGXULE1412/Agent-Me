@@ -31,6 +31,239 @@
     }
   }
 
+  fn seed_account_history(locked: &mut InnerState, accounts: usize, messages: usize) {
+    locked.store.accounts = (0..accounts).map(|i| {
+      let mut acc = make_test_account(ProviderId::muse(), &format!("account-{i}"), "test");
+      acc.auth_state = AuthState::Authenticated;
+      acc
+    }).collect();
+    let msg: GroupChatMessage = serde_json::from_value(serde_json::json!({
+      "id": "m", "role": "assistant", "content": "x".repeat(256)
+    })).unwrap();
+    locked.store.cue_direct_chats = vec![crate::storage::CueDirectChatRecord {
+      provider_id: Some(ProviderId::muse()),
+      account_uuid: "account-0".into(),
+      thread_url: None,
+      last_remote_event_id: None,
+      active_topic_id: None,
+      active_topic_title: None,
+      archived_topics: vec![],
+      messages: vec![msg; messages],
+    }].into();
+  }
+
+  #[tokio::test]
+  #[ignore = "manual timing of account switch snapshots and IPC encoding"]
+  async fn benchmark_account_switch() {
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    let mgr = SessionManager::new(std::env::temp_dir().join(format!("agentme-switch-{}", Uuid::new_v4())));
+    let mut locked = mgr.inner.lock().await;
+    for (accounts, messages) in [(2, 0), (32, 20_000)] {
+      seed_account_history(&mut locked, accounts, messages);
+      let cached = std::env::var_os("AGENTME_BENCH_FULL_REPLY").is_none();
+      let groups = cached.then(|| locked.store.group_chats.version());
+      let direct = cached.then(|| locked.store.cue_direct_chats.version());
+      let mut samples = Vec::new();
+      let mut bytes = 0;
+      for i in 0..35 {
+        let start = Instant::now();
+        locked.active_slot = Some(ActiveSessionSlot {
+          account_key: AccountKey {
+            provider_id: ProviderId::muse(),
+            uuid: format!("account-{}", i % accounts),
+          },
+          view_instance_id: 1,
+          switch_seq: i as u64,
+          committed: true,
+        });
+        let snap = SessionManager::snapshot_from_locked(&locked)
+          .for_account_switch(groups.as_deref(), direct.as_deref());
+        let reply = serde_json::to_string(&snap).unwrap();
+        bytes = bytes.max(reply.len());
+        drop(black_box((snap, reply)));
+        if i >= 4 {
+          samples.push(start.elapsed().as_nanos());
+        }
+      }
+      samples.sort_unstable();
+      println!(
+        "switch {accounts}/{messages} median={}ns p95={}ns max_bytes={bytes}",
+        samples[15], samples[29],
+      );
+    }
+  }
+
+  #[tokio::test]
+  #[ignore = "manual timing with synthetic chat history"]
+  async fn benchmark_account_updates() {
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    let mgr = SessionManager::new(std::env::temp_dir().join(format!("agentme-bench-{}", Uuid::new_v4())));
+    let mut locked = mgr.inner.lock().await;
+    let key = AccountKey { provider_id: ProviderId::muse(), uuid: "account-0".into() };
+    for (accounts, messages) in [(2, 0), (32, 20_000)] {
+      seed_account_history(&mut locked, accounts, messages);
+      let full = mgr.update_ui_zoom_locked(&mut locked, 110, false, false);
+      let preview = mgr.update_ui_zoom_locked(&mut locked, 110, false, true);
+      println!(
+        "zoom {accounts} accounts / {messages} messages: full={} bytes preview={} bytes",
+        serde_json::to_vec(&full).unwrap().len(),
+        serde_json::to_vec(&preview).unwrap().len(),
+      );
+      drop(full);
+      for op in ["idle", "quota", "name", "switch_snapshot"] {
+        let mut samples = Vec::new();
+        for i in 0..55 {
+          let start = Instant::now();
+          match op {
+            "idle" | "quota" => {
+              let pct = if op == "idle" { 97 } else { 97 + (i % 2) as u8 };
+              let change = SessionManager::apply_detected_metadata_locked(
+                &mut locked, &key, 0, None, None, None,
+                Some(format!("已使用 {}%", 100 - pct)), Some(pct), None,
+              );
+              if i >= 4 { assert_eq!(change.0.is_some(), op == "quota"); }
+              drop(black_box(change));
+            }
+            "name" => {
+              let name = if i % 2 == 0 { "Alpha" } else { "Beta" };
+              let change = SessionManager::apply_detected_agent_name_locked(&mut locked, &key, 0, name);
+              assert!(change.0.is_some());
+              drop(black_box(change));
+            }
+            _ => {
+              locked.active_slot = Some(ActiveSessionSlot {
+                account_key: AccountKey { provider_id: ProviderId::muse(), uuid: format!("account-{}", i % accounts) },
+                view_instance_id: 1, switch_seq: i as u64, committed: true,
+              });
+              drop(black_box(SessionManager::snapshot_from_locked(&locked)));
+            }
+          }
+          if i >= 4 { samples.push(start.elapsed().as_nanos()); }
+        }
+        samples.sort_unstable();
+        println!("bench {accounts} accounts / {messages} messages / {op}: median={}ns p95={}ns", samples[25], samples[48]);
+      }
+    }
+  }
+
+  #[tokio::test]
+  async fn switch_omits_only_unchanged_history_and_preserves_explicit_clears() {
+    let mgr = SessionManager::new(std::env::temp_dir().join(format!("agentme-history-{}", Uuid::new_v4())));
+    let mut locked = mgr.inner.lock().await;
+    seed_account_history(&mut locked, 2, 3);
+    locked.store.group_chats.push(serde_json::from_value(serde_json::json!({
+      "id": "g1", "name": "Team", "messages": [{"id": "1", "role": "user", "content": "first"}]
+    })).unwrap());
+
+    let old = SessionManager::snapshot_from_locked(&locked);
+    let groups = Some(old.group_chats_version.as_str());
+    let direct = Some(old.cue_direct_chats_version.as_str());
+    let full = serde_json::to_value(old.clone().for_account_switch(None, None)).unwrap();
+    assert_eq!(full["groupChats"][0]["messages"][0]["content"], "first");
+    assert_eq!(full["cueDirectChats"][0]["messages"].as_array().unwrap().len(), 3);
+    assert_eq!(full["groupChatsVersion"], groups.unwrap());
+    assert_eq!(full["cueDirectChatsVersion"], direct.unwrap());
+    let cached = serde_json::to_value(old.clone().for_account_switch(groups, direct)).unwrap();
+    assert!(cached.get("groupChats").is_none() && cached.get("cueDirectChats").is_none());
+    assert_eq!(cached["accounts"], full["accounts"]);
+
+    // A same-length edit and a background stream must invalidate independent lists.
+    locked.store.group_chats[0].messages[0].content = "later".into();
+    let updated = SessionManager::snapshot_from_locked(&locked).for_account_switch(groups, direct);
+    assert_eq!(updated.group_chats.unwrap()[0].messages[0].content, "later");
+    assert!(updated.cue_direct_chats.is_none());
+    assert_eq!(old.group_chats.as_ref().unwrap()[0].messages[0].content, "first");
+
+    let current = locked.store.group_chats.version();
+    let msgs = &mut locked.store.cue_direct_chats[0].messages;
+    msgs.last_mut().unwrap().content = "new text".into();
+    let changed = SessionManager::snapshot_from_locked(&locked).for_account_switch(Some(&current), direct);
+    assert!(changed.group_chats.is_none());
+    assert_eq!(changed.cue_direct_chats.unwrap()[0].messages[2].content, "new text");
+    locked.store.cue_direct_chats.clear();
+    let cleared = SessionManager::snapshot_from_locked(&locked).for_account_switch(Some(&current), direct);
+    assert_eq!(serde_json::to_value(cleared).unwrap()["cueDirectChats"], serde_json::json!([]));
+  }
+
+  #[tokio::test]
+  async fn history_shares_data_until_write_and_roundtrips_without_versions() {
+    let mgr = SessionManager::new(std::env::temp_dir().join(format!("agentme-copy-{}", Uuid::new_v4())));
+    let mut locked = mgr.inner.lock().await;
+    seed_account_history(&mut locked, 2, 3);
+    let store = locked.store.clone();
+    let snap = SessionManager::snapshot_from_locked(&locked);
+    let history = snap.cue_direct_chats.as_ref().unwrap();
+    assert_eq!(history.as_ptr(), locked.store.cue_direct_chats.as_ptr());
+    assert_eq!(history.as_ptr(), store.cue_direct_chats.as_ptr());
+    let original = serde_json::to_value(&store).unwrap();
+    assert!(original.get("cueDirectChatsVersion").is_none());
+    assert!(original.get("groupChatsVersion").is_none());
+    let restored: AccountsStoreFile = serde_json::from_value(original.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&restored).unwrap(), original);
+    assert_ne!(restored.cue_direct_chats.version(), history.version());
+
+    let mut branch = store.clone();
+    for chat in &mut branch.cue_direct_chats {
+      chat.messages.clear();
+    }
+    locked.store.cue_direct_chats[0].messages.remove(0);
+    assert_eq!(history[0].messages.len(), 3);
+    assert_eq!(locked.store.cue_direct_chats[0].messages.len(), 2);
+    assert!(branch.cue_direct_chats[0].messages.is_empty());
+    assert_ne!(branch.cue_direct_chats.version(), locked.store.cue_direct_chats.version());
+    assert_eq!(serde_json::to_value(&store).unwrap(), original);
+  }
+
+  #[tokio::test]
+  async fn zoom_preview_keeps_settings_and_only_omits_an_opted_in_reply() {
+    let mgr = SessionManager::new(std::env::temp_dir().join(format!("agentme-zoom-{}", Uuid::new_v4())));
+    let mut locked = mgr.inner.lock().await;
+    let initial = locked.store.settings.ui_zoom_percent;
+    let initial_factor = mgr.ui_zoom_factor();
+    let before = mgr.update_ui_zoom_locked(&mut locked, 110, false, false).unwrap();
+    assert_eq!(before.settings.ui_zoom_percent, initial);
+    assert!(mgr.update_ui_zoom_locked(&mut locked, 110, false, true).is_none());
+    assert_eq!(locked.store.settings.ui_zoom_percent, initial);
+    assert_eq!(mgr.ui_zoom_factor(), initial_factor);
+    assert!(!mgr.has_pending_store_save());
+    for (zoom, preview_only) in [(115, false), (125, true)] {
+      let saved = mgr.update_ui_zoom_locked(&mut locked, zoom, true, preview_only).unwrap();
+      assert_eq!(saved.settings.ui_zoom_percent, zoom);
+      assert_eq!(mgr.ui_zoom_factor(), f64::from(zoom) / 100.0);
+      assert!(mgr.has_pending_store_save());
+    }
+  }
+
+  #[tokio::test]
+  async fn quota_patch_is_scoped_and_repeated_values_are_silent() {
+    let mgr = SessionManager::new(std::env::temp_dir().join(format!("agentme-patch-{}", Uuid::new_v4())));
+    let mut locked = mgr.inner.lock().await;
+    let key = AccountKey { provider_id: ProviderId::muse(), uuid: "primary".to_string() };
+    let mut acc = make_test_account(ProviderId::muse(), "primary", "Main");
+    acc.auth_state = AuthState::Authenticated;
+    locked.store.accounts = vec![make_test_account(ProviderId::muse(), "other", "Other"), acc];
+    let update = |state: &mut InnerState| SessionManager::apply_detected_metadata_locked(
+      state, &key, 0, None, None, None, Some("已使用 3%".into()), Some(97), None,
+    );
+    let (patch, newly_authenticated, _, _, _) = update(&mut locked);
+    let patch = patch.expect("changed quota needs an account patch");
+    assert!(!newly_authenticated);
+    assert_eq!(patch.account_uuid, key.uuid);
+    assert_eq!(patch.quota_percent, Some(97));
+    assert_eq!(patch.quota_text.as_deref(), Some("已使用 3%"));
+    assert!(locked.store.accounts[0].quota_percent.is_none());
+    assert!(update(&mut locked).0.is_none());
+    let (rename, _) = SessionManager::apply_detected_agent_name_locked(&mut locked, &key, 0, "Alpha");
+    let rename = rename.expect("name patch");
+    assert_eq!(rename.agent_name.as_deref(), Some("Alpha"));
+    assert_eq!(rename.quota_percent, Some(97));
+    assert!(SessionManager::apply_detected_agent_name_locked(&mut locked, &key, 0, "Alpha").0.is_none());
+  }
+
   #[tokio::test]
   async fn reorder_accounts_updates_only_target_provider_and_validates() {
     let temp_dir = std::env::temp_dir().join(format!("maam-reorder-test-{}", Uuid::new_v4()));
@@ -55,9 +288,9 @@
       last_committed: None,
       pending_cleanup: Vec::new(),
       pending_login_clear: Vec::new(),
-      group_chats: Vec::new(),
+      group_chats: Default::default(),
       external_agents: Vec::new(),
-      cue_direct_chats: Vec::new(),
+      cue_direct_chats: Default::default(),
       proxy_pools: Vec::new(),
       custom_providers: Vec::new(),
       prompt_templates: Vec::new(),
@@ -153,9 +386,9 @@
       last_committed: None,
       pending_cleanup: Vec::new(),
       pending_login_clear: Vec::new(),
-      group_chats: Vec::new(),
+      group_chats: Default::default(),
       external_agents: Vec::new(),
-      cue_direct_chats: Vec::new(),
+      cue_direct_chats: Default::default(),
       proxy_pools: Vec::new(),
       custom_providers: Vec::new(),
       prompt_templates: Vec::new(),
@@ -431,9 +664,9 @@
       last_committed: None,
       pending_cleanup: Vec::new(),
       pending_login_clear: Vec::new(),
-      group_chats: vec![group],
+      group_chats: vec![group].into(),
       external_agents: Vec::new(),
-      cue_direct_chats: Vec::new(),
+      cue_direct_chats: Default::default(),
       proxy_pools: Vec::new(),
       custom_providers: Vec::new(),
       prompt_templates: Vec::new(),
@@ -677,20 +910,103 @@
       .update_group_workflow("g-hybrid-1".to_string(), GroupWorkflowMode::Review, 3, None)
       .await
       .unwrap();
-    assert_eq!(wf_snap.group_chats[0].workflow_mode, GroupWorkflowMode::Review);
-    assert_eq!(wf_snap.group_chats[0].max_relay_hops, 3);
+    assert_eq!(wf_snap.group_chats.as_ref().unwrap()[0].workflow_mode, GroupWorkflowMode::Review);
+    assert_eq!(wf_snap.group_chats.as_ref().unwrap()[0].max_relay_hops, 3);
 
     let reset_snap = mgr
       .reset_group_thread_binding("g-hybrid-1".to_string(), k3.clone())
       .await
       .unwrap();
-    assert!(reset_snap.group_chats[0].thread_bindings.is_empty());
+    assert!(reset_snap.group_chats.as_ref().unwrap()[0].thread_bindings.is_empty());
 
     let del_snap = mgr.delete_external_agent(api_key.uuid).await.unwrap();
     assert_eq!(del_snap.external_agents.len(), 1);
-    assert!(!del_snap.group_chats[0].members.iter().any(|m| m.provider_id.is_api()));
+    assert!(!del_snap.group_chats.as_ref().unwrap()[0].members.iter().any(|m| m.provider_id.is_api()));
 
     let _ = std::fs::remove_dir_all(&temp_dir);
+  }
+
+  #[cfg(desktop)]
+  #[test]
+  fn visible_muse_weekly_usage_supersedes_cached_quota_without_reading_chat_or_topup() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let test = r#"
+      const assert = require('node:assert/strict');
+      const vm = require('node:vm');
+      const probe = new vm.Script(require('node:fs').readFileSync(0, 'utf8'));
+      const old = {planLabel:'免费版', planValue:'已使用 1%', planUsedPercent:1, extraUsedPercent:0};
+      const panel = {
+        innerText: '使用情况\n免费版\n周限额重置时间：12月13日\n已使用 3%\n额外的使用额度\n已使用 0%',
+        isConnected: true, closest: () => null, querySelector: () => ({}),
+        getBoundingClientRect: () => ({width:350, height:240}),
+      };
+      const heading = {textContent:'使用情况', parentElement:panel, closest: () => null};
+      const location = {hostname:'muse.ai', pathname:'/chat'};
+      const storage = {length:0, getItem:key=>key === '__maam_cached_quota_detail_v2__' ? JSON.stringify(old) : null};
+      const document = {
+        readyState:'complete', body:{innerText:''}, images:[], querySelector:()=>null,
+        querySelectorAll: s => s.startsWith('h2, [role="heading"]') ? [heading] : [],
+      };
+      const window = {document, location, __maamAuthCheck:{status:'ok'}};
+      const env = {window, document, location, localStorage:storage, sessionStorage:storage, getComputedStyle:()=>({}), URL};
+      const read = () => JSON.parse(probe.runInNewContext(env));
+      const result = read();
+      assert.equal(result.auth, true);
+      assert.equal(result.quotaPct, 97);
+      assert.equal(result.quotaDetail.planUsedPercent, 3);
+      assert.equal(result.quotaDetail.extraUsedPercent, 0);
+      panel.isConnected = false;
+      assert.equal(read().quotaPct, 97);
+      panel.isConnected = true;
+      panel.innerText = '使用情况\n周限额重置时间：12月13日\n额外的使用额度\n已使用 55%';
+      assert.equal(read().quotaPct, 97);
+      panel.innerText = '使用情况\n免费版 已使用 0%\n周限额重置时间：12月20日';
+      assert.equal(read().quotaPct, 100);
+      panel.innerText = 'Usage\nFree\n5% used\nWeekly limit resets Dec 20\nExtra usage 70% used';
+      assert.equal(read().quotaPct, 95);
+      assert.equal(read().quotaDetail.planSubtext, 'Weekly limit resets Dec 20');
+      assert.equal(read().quotaDetail.extraUsedPercent, 70);
+      panel.innerText = 'Usage\nFree\n5% used\nWeekly limit resets Dec 20\nExtra usage 80% used';
+      assert.equal(read().quotaDetail.extraUsedPercent, 80);
+      panel.innerText = '使用情况\n免费版 已使用 100%\n周限额重置时间：12月20日\n额外的使用额度\n已使用 100%（剩余 0 个词元）';
+      assert.equal(read().quotaDetail.extraUsedPercent, 100);
+      window.__maamQuotaDetail = null;
+      const getItem = storage.getItem;
+      storage.getItem = () => null;
+      panel.innerText = '使用情况\n免费版 已使用 100%\n周限额重置时间：12月20日\n额外的使用额度\n已使用 3%（剩余 10 亿个词元）';
+      const fresh = read().quotaDetail;
+      assert.equal(fresh.extraUsedPercent, 3);
+      assert.match(fresh.extraValue, /剩余 10 亿个词元/);
+      let refreshes = 0;
+      window.__maamRefreshBackendQuota = () => refreshes++;
+      panel.innerText = 'Usage\nFree\nWeekly limit resets on January 2, 2027\n100% used';
+      const incomplete = read().quotaDetail;
+      assert.equal(incomplete.planSubtext, 'Weekly limit resets on January 2, 2027');
+      assert.equal(incomplete.extraUsedPercent, 3);
+      assert.equal(refreshes, 1);
+      storage.getItem = getItem;
+      window.__maamQuotaDetail = old;
+      heading.closest = () => ({});
+      assert.equal(read().quotaPct, 99);
+      heading.closest = () => null;
+      location.hostname = 'app.hark.com';
+      window.__maamQuotaDetail = null;
+      storage.getItem = () => null;
+      document.body.innerText = '已使用每日上限的 30%';
+      assert.equal(read().quotaPct, 70);
+    "#;
+    // Pass the full probe on stdin to stay within Windows command-line limits.
+    let mut child = Command::new("node")
+      .args(["-e", test])
+      .stdin(Stdio::piped())
+      .stderr(Stdio::piped())
+      .spawn()
+      .expect("Node.js is required to check the WebView script");
+    child.stdin.take().unwrap().write_all(IDENTITY_PROBE_JS.as_bytes()).unwrap();
+    let output = child.wait_with_output().expect("run quota probe");
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
   }
 
   #[tokio::test]
@@ -1074,9 +1390,9 @@
         max_relay_hops: 2,
         commander: None,
         thread_bindings: vec![],
-      }],
+      }].into(),
       external_agents: Vec::new(),
-      cue_direct_chats: Vec::new(),
+      cue_direct_chats: Default::default(),
       proxy_pools: Vec::new(),
       custom_providers: Vec::new(),
       prompt_templates: Vec::new(),
@@ -1148,7 +1464,7 @@
     let eligible = SessionManager::collect_group_eligible_members_locked(&locked, 0);
     assert_eq!(eligible, vec![(k2.clone(), "Muse-Ok".to_string())]);
 
-    let (snap_recovered, became_auth, _, _, _) = SessionManager::apply_detected_metadata_locked(
+    let (patch_recovered, became_auth, _, _, _) = SessionManager::apply_detected_metadata_locked(
       &mut locked,
       &k1,
       vid,
@@ -1160,8 +1476,10 @@
       None,
     );
     assert!(!became_auth);
-    let snap_recovered = snap_recovered.expect("should emit snapshot when clearing page error");
-    assert!(snap_recovered.account_errors.is_empty());
+    let patch = patch_recovered.expect("clearing a page error should update its account");
+    assert!(patch.page_error.is_none());
+    assert_eq!(patch.account_uuid, k1.uuid);
+    assert!(locked.account_page_errors.is_empty());
     assert_eq!(
       SessionManager::collect_group_eligible_members_locked(&locked, 0).len(),
       2
@@ -1228,9 +1546,9 @@
       last_committed: None,
       pending_cleanup: Vec::new(),
       pending_login_clear: Vec::new(),
-      group_chats: Vec::new(),
+      group_chats: Default::default(),
       external_agents: Vec::new(),
-      cue_direct_chats: Vec::new(),
+      cue_direct_chats: Default::default(),
       proxy_pools: Vec::new(),
       custom_providers: Vec::new(),
       prompt_templates: Vec::new(),
@@ -1451,9 +1769,9 @@
       last_committed: None,
       pending_cleanup: Vec::new(),
       pending_login_clear: Vec::new(),
-      group_chats: Vec::new(),
+      group_chats: Default::default(),
       external_agents: Vec::new(),
-      cue_direct_chats: Vec::new(),
+      cue_direct_chats: Default::default(),
       proxy_pools: Vec::new(),
       custom_providers: Vec::new(),
       prompt_templates: Vec::new(),
@@ -1933,6 +2251,7 @@
       group_id: None,
       msg_id: "msg-42".to_string(),
       content: "hello".to_string(),
+      history_version: "9007199254740993".to_string(),
     };
     let v = serde_json::to_value(&evt).expect("serialize ChatStreamDeltaEvent");
     assert_eq!(v["kind"], "direct");
@@ -1940,6 +2259,7 @@
     assert_eq!(v["accountUuid"], "acc-1");
     assert!(v["groupId"].is_null());
     assert_eq!(v["msgId"], "msg-42");
+    assert_eq!(v["historyVersion"], "9007199254740993");
     assert_eq!(v["content"], "hello");
   }
 
@@ -1962,9 +2282,9 @@
       last_committed: None,
       pending_cleanup: Vec::new(),
       pending_login_clear: Vec::new(),
-      group_chats: Vec::new(),
+      group_chats: Default::default(),
       external_agents: Vec::new(),
-      cue_direct_chats: Vec::new(),
+      cue_direct_chats: Default::default(),
       proxy_pools: Vec::new(),
       custom_providers: Vec::new(),
       prompt_templates: Vec::new(),
@@ -2376,9 +2696,9 @@
         last_committed: None,
         pending_cleanup: Vec::new(),
         pending_login_clear: Vec::new(),
-        group_chats: Vec::new(),
+        group_chats: Default::default(),
         external_agents: Vec::new(),
-        cue_direct_chats: Vec::new(),
+        cue_direct_chats: Default::default(),
         custom_providers: Vec::new(),
         prompt_templates: Vec::new(),
         notes: Vec::new(),
@@ -2557,9 +2877,9 @@
         last_committed: None,
         pending_cleanup: Vec::new(),
         pending_login_clear: Vec::new(),
-        group_chats: Vec::new(),
+        group_chats: Default::default(),
         external_agents: Vec::new(),
-        cue_direct_chats: Vec::new(),
+        cue_direct_chats: Default::default(),
         custom_providers: Vec::new(),
         prompt_templates: Vec::new(),
         notes: Vec::new(),
@@ -2882,9 +3202,9 @@
       last_committed: None,
       pending_cleanup: Vec::new(),
       pending_login_clear: Vec::new(),
-      group_chats: Vec::new(),
+      group_chats: Default::default(),
       external_agents: Vec::new(),
-      cue_direct_chats: Vec::new(),
+      cue_direct_chats: Default::default(),
       custom_providers: Vec::new(),
       prompt_templates: Vec::new(),
       notes: Vec::new(),
@@ -2935,9 +3255,9 @@
       last_committed: None,
       pending_cleanup: Vec::new(),
       pending_login_clear: Vec::new(),
-      group_chats: Vec::new(),
+      group_chats: Default::default(),
       external_agents: Vec::new(),
-      cue_direct_chats: Vec::new(),
+      cue_direct_chats: Default::default(),
       custom_providers: Vec::new(),
       prompt_templates: Vec::new(),
       notes: Vec::new(),
@@ -3055,9 +3375,9 @@
       accounts: vec![],
       account_cookies: Default::default(),
       dot_oauth_credentials: Default::default(),
-      group_chats: vec![],
+      group_chats: Default::default(),
       external_agents: vec![],
-      cue_direct_chats: vec![],
+      cue_direct_chats: Default::default(),
       custom_providers: vec![],
       prompt_templates: vec![],
       notes: vec![],
