@@ -172,9 +172,15 @@ jobs:
           touch "$dmg_stage/.metadata_never_index"
 
           dmg_out="$out_dir/agent-me-macos-universal.dmg"
+          # Size the volume from logical file sizes, including the universal sidecars.
+          stage_kib=$(du -Ask "$dmg_stage" | awk '{print $1}')
+          stage_mib=$(( (stage_kib + 1023) / 1024 ))
           ok=0
           for attempt in 1 2 3 4 5; do
-            if hdiutil create -volname "Agent Me" -srcfolder "$dmg_stage" -ov -format UDZO "$dmg_out"; then
+            image_mib=$((stage_mib + 64 + 32 * (attempt - 1)))
+            echo "Packing ${stage_mib} MiB into a ${image_mib} MiB volume (attempt $attempt)"
+            if hdiutil create -volname "Agent Me" -size "${image_mib}m" -fs HFS+ \
+              -srcfolder "$dmg_stage" -ov -format UDZO "$dmg_out"; then
               ok=1
               break
             fi
@@ -185,6 +191,7 @@ jobs:
             echo "Failed to create macOS DMG after 5 attempts" >&2
             exit 1
           fi
+          hdiutil verify "$dmg_out"
       - uses: actions/upload-artifact@v7
         with:
           name: macos-universal-dmg
