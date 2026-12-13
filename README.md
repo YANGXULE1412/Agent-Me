@@ -27,7 +27,7 @@
 - **AES-256-GCM 加密 Cookie 保险库**：在系统休眠唤醒、定时巡检及退出软件时自动加密备份与续期会话，并在 **「设置 → 性能与保活」** 顶部提供 **「立即全量保活」** 入口。
 
 ### 3. 代理池路由与 Clash 一键节点绑定
-- **本机 Clash 发现 & 订阅直导入**：支持自动识别本机 Clash Verge / Mihomo / ClashX 配置并读取策略组，或导入订阅链接测速挑选节点，依托内置 `sing-box` 侧车实现每个账号单独绑定独立出口节点、独立代理链与时区伪装，互不串线。
+- **桌面端 Clash 发现与订阅导入**：支持自动识别本机 Clash Verge / Mihomo / ClashX 配置并读取策略组，或导入订阅链接测速挑选节点，依托内置 `sing-box` 侧车实现每个账号单独绑定独立出口节点、独立代理链与时区伪装，互不串线。
 
 ### 4. 多 AI 协同群聊、全局笔记本与外部消息通道
 - **4 种群聊编排模式**：**并行广播**、**串行交叉评审**、**接力协同 (A2A)**、**指挥官派活**，支持 `@` 点名、多模态文件互传与防循环保护。
@@ -59,7 +59,7 @@
   xattr -rd com.apple.quarantine /Applications/AgentMe.app
   ```
 - **Windows**：下载 `-setup.exe` 安装运行（内置 `sing-box` 与 WebView2 多账号数据隔离目录）。
-- **Android / iOS**：支持通用 `.apk`（含 `sing-box` VPN / 代理隔离）与未签名 `.ipa` 自签安装。
+- **Android / iOS** 支持通用 `.apk` 与未签名 `.ipa` 自签安装。手机可选手动代理、包含手动节点的代理池或直连。订阅节点和前置中转需要桌面端，手机会保留同步来的配置并提示重新选择线路。
 - **自建零知识同步服务端**：提供 Docker 镜像 `ghcr.io/yangxule1412/agent-me-sync-server:latest`（[`sync-server/`](sync-server)）与 Cloudflare Workers 一键部署（[`sync-server-cf/`](sync-server-cf)）。
 
 ---

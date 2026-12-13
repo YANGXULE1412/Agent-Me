@@ -1,6 +1,6 @@
-# 在 Muse 对话中操作 AgentMe 右栏（0.8.9）
+# 在 Muse 对话中操作 AgentMe 右栏
 
-AgentMe 0.8.9 默认通过内置官方协议原生直连，让已登录的 Muse 账号直接操作右侧内置浏览器（macOS 使用 WKWebView，Windows 使用 WebView2），无需安装外部 Chrome 扩展，也无需额外填写中转地址或设备密钥。
+AgentMe 桌面版默认通过内置的原生通道连接 Muse，让已登录的 Muse 账号直接操作右侧内置浏览器（macOS 使用 WKWebView，Windows 使用 WebView2），无需安装外部 Chrome 扩展，也无需额外填写中转地址或设备密钥。
 
 ## 默认用法：原生浏览器直连
 
@@ -17,13 +17,22 @@ Cue、Hark、Dot 等非 Muse 账号打开右栏后，标签栏右侧提供独立
 - **开**：包含网址或明确网页操作意图的提问会转为控制右栏网页；
 - **关**：普通对话正常发送给模型，仅显式以 `/web `、`/browser ` 或 `@浏览器 ` 开头的指令才会操控右栏网页。
 
-## 可选独立入口：外部 MCP 中转（Sync Server / Connector）
+## 排查新标签页空白
 
-如需让外部 MCP 客户端通过中转服务访问 AgentMe 右栏，可以使用自建中转（`sync-server` / `sync-server-cf` 或独立脚本 `browser-connector/server.mjs`）：
+「在线」表示账号通道已连接。确认一次操作成功，需要看到同一标签页的地址变成目标地址或其跳转地址，并能从该页读回内容。若界面提示结果未知，先重新读取当前标签，避免重复提交表单。标签页被回收后恢复失败时，可再次点击该标签或刷新。如果重建了视图，先重新准备页面并读取控件。
 
-1. 运行 `node browser-connector/server.mjs`（默认监听 `127.0.0.1:8787`），或部署 `sync-server` / Cloudflare `sync-server-cf`。
-2. 调用 `/v1/browser/device/register` 注册配对密钥；多 Muse 成员共用设备时在 `members` 数组中为每个成员分配独立的 `account` 与 `museKey`，服务端会按 Bearer 凭据严格绑定调用身份（`/mcp` 或 `/mcp/<account>`）。
-3. 桌面端调用 `/browser/device/start`、`/browser/device/poll`、`/browser/device/result` 建立并维持租约。
+## 可选的外部 MCP 中转
+
+默认的桌面直连无需配置 MCP。以下接口供独立客户端集成使用。各入口的设备与工具请求都需要各自的 Bearer 凭据。请勿把凭据写进文档、代码或日志。
+
+| 实现 | 配对方式 | 设备端 POST | MCP 入口 |
+| --- | --- | --- | --- |
+| `sync-server` 或 `sync-server-cf` | `POST /v1/browser/device/register` | `/browser/device/start`、`/browser/device/poll`、`/browser/device/result`、`/browser/device/stop` | `/browser/mcp` 或 `/mcp`，也支持在路径末尾添加成员标识 |
+| `browser-connector/server.mjs` | 启动前通过环境变量 `AGENTME_BROWSER_PAIRS` 配置，不提供注册接口 | `/device/start`、`/device/poll`、`/device/result`、`/device/stop` | `/mcp` |
+
+独立脚本要求 `AGENTME_BROWSER_PAIRS` 是非空 JSON 数组。每组包含主账号的 AgentMe UUID `account`、设备端的 `deviceKey` 和主账号的 `museKey`。可选的 `members` 数组最多包含 63 个成员，每个成员提供独立的 `account` 和 `museKey`。账号不可跨组重复。每个密钥都必须唯一，由 32 至 160 个英文字母、数字、下划线或短横线组成。
+
+配置好环境变量后运行 `node browser-connector/server.mjs`。脚本只监听 `127.0.0.1`，默认端口为 `8787`，可用 `PORT` 更改。设备端还需要实现上述租约和结果回传流程。
 
 ## 本地验证
 

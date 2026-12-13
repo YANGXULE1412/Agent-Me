@@ -54,8 +54,10 @@
     return ref;
   }
 
-  function isElementVisible(el) {
+  function isElementVisible(el, rect) {
     if (!el || !(el instanceof Element)) return false;
+    rect = rect || el.getBoundingClientRect();
+    if (!(rect.width > 0.5 && rect.height > 0.5)) return false;
     var style = window.getComputedStyle(el);
     if (
       !style ||
@@ -65,8 +67,7 @@
     ) {
       return false;
     }
-    var rect = el.getBoundingClientRect();
-    return rect.width > 0.5 && rect.height > 0.5;
+    return true;
   }
 
   function inferRole(el) {
@@ -168,9 +169,8 @@
       var charBudget = 0;
       for (var i = 0; i < blocks.length && charBudget < 24000; i++) {
         var b = blocks[i];
-        if (!isElementVisible(b)) continue;
         var rect = b.getBoundingClientRect();
-        if (rect.bottom < -120 || rect.top > vh + 120) continue;
+        if (rect.bottom < -120 || rect.top > vh + 120 || !isElementVisible(b, rect)) continue;
         var t = (b.innerText || "").replace(/\s+/g, " ").trim();
         if (!t || seen.has(t)) continue;
         seen.add(t);
@@ -192,11 +192,12 @@
     var vh = window.innerHeight || 800;
     var vw = window.innerWidth || 1280;
     var facts = [];
-    var seenEls = new Set();
+    // The document may outlive many SPA routes. Release detached nodes between observations.
+    state.refToEl.forEach(function (el, ref) {
+      if (!el.isConnected) state.refToEl.delete(ref);
+    });
     for (var i = 0; i < nodes.length && facts.length < 180; i++) {
       var el = nodes[i];
-      if (seenEls.has(el)) continue;
-      if (!isElementVisible(el)) continue;
       var rect = el.getBoundingClientRect();
       if (scope !== "fullPage") {
         if (
@@ -208,7 +209,7 @@
           continue;
         }
       }
-      seenEls.add(el);
+      if (!isElementVisible(el, rect)) continue;
       var ref = ensureRef(el);
       if (!ref) continue;
       var lbl = inferLabel(el);
@@ -245,8 +246,9 @@
     if (typeof target === "string") {
       if (state.refToEl.has(target)) {
         var elByStr = state.refToEl.get(target);
-        if (elByStr && elByStr.isConnected) return elByStr;
+        return elByStr && elByStr.isConnected ? elByStr : null;
       }
+      if (/^el_\d+$/.test(target)) return null;
       try {
         return document.querySelector(target);
       } catch (_) {
@@ -257,8 +259,9 @@
       var ref = target.ref || target.reference || target.id || target.controlId;
       if (typeof ref === "string" && state.refToEl.has(ref)) {
         var el = state.refToEl.get(ref);
-        if (el && el.isConnected) return el;
+        return el && el.isConnected ? el : null;
       }
+      if (target.ref || target.reference || target.controlId) return null;
       var sel = target.selector || target.css;
       if (typeof sel === "string" && sel) {
         try {
@@ -275,6 +278,14 @@
     return { ok: false, code: "staleRef", message: msg || "未找到目标页面元素" };
   }
 
+  function editableTarget(el) {
+    if (!el || !el.isConnected || el.disabled || el.readOnly ||
+        safeAttr(el, "aria-disabled") === "true" || safeAttr(el, "aria-readonly") === "true" ||
+        (el.matches && el.matches(":disabled"))) return false;
+    if (el.isContentEditable || el.tagName === "TEXTAREA") return true;
+    return el.tagName === "INPUT" && !/^(button|checkbox|color|file|hidden|image|radio|reset|submit)$/i.test(el.type);
+  }
+
   function setNativeValue(el, value) {
     var proto =
       el instanceof HTMLTextAreaElement
@@ -283,12 +294,12 @@
         ? HTMLInputElement.prototype
         : null;
     var desc = proto ? Object.getOwnPropertyDescriptor(proto, "value") : null;
-    if (desc && typeof desc.set === "function") {
-      desc.set.call(el, value);
-    } else if ("value" in el) {
-      el.value = value;
-    } else if (el.isContentEditable) {
+    if (el.isContentEditable) {
       el.textContent = value;
+    } else if (desc && typeof desc.set === "function") {
+      desc.set.call(el, value);
+    } else {
+      el.value = value;
     }
     el.dispatchEvent(new Event("input", { bubbles: true, cancelable: true }));
     el.dispatchEvent(new Event("change", { bubbles: true, cancelable: true }));
@@ -589,10 +600,16 @@
       var cmd = req.command || {};
       var kind = String(cmd.kind || "");
       var beforeUrl = String(window.location.href || "");
+      if (req.expectedDocument && req.expectedDocument !== state.docId) {
+        return elementNotFound("页面已更新，请重新读取后再操作");
+      }
 
       var receipt = null;
       var obs = null;
 
+      if (document.readyState === "loading") {
+        return { ok: false, code: "loading", message: "页面仍在加载" };
+      }
       if (kind === "info") {
         receipt = {
           kind: "info",
@@ -688,60 +705,55 @@
           resolution: "unchanged",
           focused: document.activeElement === elFocus,
         };
-      } else if (kind === "fill") {
-        var elFill = resolveElement(cmd.element);
-        if (!elFill) return elementNotFound("找不到要输入的表单元素");
-        mutated = true;
-        try {
-          elFill.scrollIntoView({ block: "center", inline: "nearest", behavior: "instant" });
-          elFill.focus();
-        } catch (_) {}
-        var existingVal = "value" in elFill ? String(elFill.value || "") : String(elFill.textContent || "");
-        var nextVal = cmd.mode === "append" ? existingVal + String(cmd.value || "") : String(cmd.value || "");
-        setNativeValue(elFill, nextVal);
-        var didSubmit = !!cmd.submit;
-        if (didSubmit) {
-          dispatchKeyPress(elFill, { named: "enter" });
-        }
-        var sensitiveFill = isSensitiveField(elFill);
-        var rawObsFill = "value" in elFill ? String(elFill.value || "") : nextVal;
-        receipt = {
-          kind: "fill",
-          resolution: "unchanged",
-          verification: "exact",
-          observedValue: sensitiveFill ? (rawObsFill ? "[REDACTED]" : "") : rawObsFill,
-          submit: didSubmit ? "acknowledged" : "notRequested",
-          transition: transitionNoNav(),
-          diagnostics: null,
-        };
-      } else if (kind === "fillAt") {
-        var fpt = cmd.point || {};
-        if (typeof fpt.x !== "number" || typeof fpt.y !== "number") {
+      } else if (kind === "fill" || kind === "fillAt") {
+        var byPoint = kind === "fillAt";
+        var point = cmd.point || {};
+        if (byPoint && (!Number.isFinite(point.x) || !Number.isFinite(point.y))) {
           return elementNotFound("缺少输入坐标");
         }
+        var elFill = byPoint ? document.elementFromPoint(point.x, point.y) : resolveElement(cmd.element);
+        if (!elFill) return elementNotFound("找不到要输入的表单元素");
+        if (byPoint && elFill.isContentEditable) {
+          while (elFill.parentElement && elFill.parentElement.isContentEditable) elFill = elFill.parentElement;
+        }
+        if (!editableTarget(elFill)) {
+          return { ok: false, code: "unsupported", message: "目标不可编辑" };
+        }
         mutated = true;
-        performClickAt(fpt.x, fpt.y, "left", 1);
-        var elPt = document.activeElement || document.elementFromPoint(fpt.x, fpt.y);
-        if (!elPt) return elementNotFound("该坐标处没有可输入元素");
-        var nextPtVal = String(cmd.value || "");
-        setNativeValue(elPt, nextPtVal);
-        var subPt = !!cmd.submit;
-        if (subPt) dispatchKeyPress(elPt, { named: "enter" });
-        var sensitivePt = isSensitiveField(elPt);
-        var rawObsPt = "value" in elPt ? String(elPt.value || "") : nextPtVal;
+        if (byPoint) {
+          performClickAt(point.x, point.y, "left", 1);
+        } else {
+          try {
+            elFill.scrollIntoView({ block: "center", inline: "nearest", behavior: "instant" });
+            elFill.focus();
+          } catch (_) {}
+        }
+        if (!editableTarget(elFill)) return elementNotFound("输入目标已变化");
+        var readValue = function () {
+          return String(elFill.isContentEditable ? elFill.textContent : elFill.value);
+        };
+        var sensitiveFill = isSensitiveField(elFill);
+        var nextVal = (cmd.mode === "append" ? readValue() : "") + String(cmd.value ?? "");
+        setNativeValue(elFill, nextVal);
+        var rawObsFill = readValue();
+        if (!elFill.isConnected || rawObsFill !== nextVal) {
+          return { ok: false, ambiguous: true, code: "unavailable", message: "页面未确认输入内容" };
+        }
+        if (cmd.submit) dispatchKeyPress(elFill, { named: "enter" });
         receipt = {
           kind: "fill",
           resolution: "unchanged",
           verification: "exact",
-          observedValue: sensitivePt ? (rawObsPt ? "[REDACTED]" : "") : rawObsPt,
-          submit: subPt ? "acknowledged" : "notRequested",
+          observedValue: sensitiveFill || isSensitiveField(elFill) ? (rawObsFill ? "[REDACTED]" : "") : rawObsFill,
+          submit: cmd.submit ? "acknowledged" : "notRequested",
           transition: transitionNoNav(),
           diagnostics: null,
         };
       } else if (kind === "press") {
         var pressTarget = document.activeElement || document.body;
         if (cmd.target && cmd.target.kind === "element") {
-          pressTarget = resolveElement(cmd.target.element) || pressTarget;
+          pressTarget = resolveElement(cmd.target.element);
+          if (!pressTarget) return elementNotFound("按键目标已失效，请重新读取页面");
         }
         mutated = true;
         dispatchKeyPress(pressTarget, cmd.chord || cmd.key);
@@ -829,7 +841,7 @@
       return {
         ok: true,
         document: state.docId,
-        metadata: buildMetadata("viewport"),
+        metadata: kind === "info" ? receipt.metadata : kind === "observe" ? obs.metadata : buildMetadata("viewport"),
         receipt: receipt,
         observation: obs,
         url: beforeUrl,

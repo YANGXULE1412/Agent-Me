@@ -1173,6 +1173,18 @@ pub struct AccountsStoreFile {
   pub settings: AppSettings,
 }
 
+impl AccountsStoreFile {
+  pub(crate) fn finish_imported_logins(&mut self, written: &HashSet<AccountKey>) -> bool {
+    let before = self.pending_login_clear.len();
+    self.pending_login_clear.retain(|key| !written.contains(key));
+    self.pending_login_clear.len() != before
+  }
+
+  pub(crate) fn profile_cleanup_pending(&self, key: &AccountKey) -> bool {
+    self.pending_cleanup.contains(key) || self.pending_login_clear.contains(key)
+  }
+}
+
 impl Default for AccountsStoreFile {
   fn default() -> Self {
     Self {

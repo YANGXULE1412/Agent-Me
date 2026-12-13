@@ -973,6 +973,7 @@ fn attach_builtin_browser_tab_sync(
   let app_load = app.clone();
   let app_win = app.clone();
   let tab_id_nav = tab_id.to_string();
+  let tab_label_nav = tab_label.to_string();
   let tab_id_load = tab_id.to_string();
   let tab_id_win = tab_id.to_string();
 
@@ -998,7 +999,7 @@ fn attach_builtin_browser_tab_sync(
       match evt {
         BuiltinBrowserJsEvent::Nav { url: nav_u, title } => {
           if let Some(mgr) = app_nav.try_state::<Arc<crate::session_manager::SessionManager>>() {
-            mgr.update_builtin_browser_tab_meta(&app_nav, &tab_id_nav, &nav_u, &title);
+            mgr.update_builtin_browser_tab_meta(&app_nav, &tab_id_nav, &tab_label_nav, &nav_u, &title);
           } else {
             let _ = app_nav.emit_to(
               "manager",
@@ -1071,26 +1072,27 @@ fn attach_builtin_browser_tab_sync(
       let url_c = url_str.clone();
       let tid = tab_id_load.clone();
       if let Some(mgr) = app_t.try_state::<Arc<crate::session_manager::SessionManager>>() {
-        mgr.update_builtin_browser_tab_meta(&app_t, &tid, &url_c, "");
+        mgr.update_builtin_browser_tab_meta(&app_t, &tid, wv.label(), &url_c, "");
       }
       let wv_c = wv.clone();
       tauri::async_runtime::spawn(async move {
-        let title = eval_webview_json(
+        let Ok(meta) = eval_webview_json(
           &wv_c,
           "(() => JSON.stringify({ title: String(document.title || ''), url: String(location.href || '') }))()",
           1200,
         )
-        .await
-        .ok()
-        .and_then(|v| v.get("title").and_then(|t| t.as_str()).map(ToString::to_string))
-        .unwrap_or_default();
+        .await else { return };
+        if meta["url"].as_str() != Some(url_c.as_str()) {
+          return;
+        }
+        let title = meta["title"].as_str().unwrap_or_default();
         if let Some(mgr) = app_t.try_state::<Arc<crate::session_manager::SessionManager>>() {
-          mgr.update_builtin_browser_tab_meta(&app_t, &tid, &url_c, &title);
+          mgr.update_builtin_browser_tab_meta(&app_t, &tid, wv_c.label(), &url_c, title);
         } else {
           let _ = app_t.emit_to(
             "manager",
             "builtin-browser-nav",
-            BuiltinBrowserNavEvent { url: url_c, title },
+            BuiltinBrowserNavEvent { url: url_c, title: title.to_owned() },
           );
         }
       });

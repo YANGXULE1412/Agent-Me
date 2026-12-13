@@ -624,7 +624,7 @@ impl SessionManager {
 
     {
       let mut locked = self.inner.lock().await;
-      if locked.active_group_id.is_none() && !is_cold_start {
+      if locked.active_group_id.is_none() && !is_cold_start && !locked.store.profile_cleanup_pending(&key) {
         let is_native_stage = locked
           .store
           .accounts
@@ -681,7 +681,7 @@ impl SessionManager {
       let locked = self.inner.lock().await;
       if !locked.conflicts.is_empty()
         || key.provider_id.is_external()
-        || locked.store.pending_cleanup.contains(&key)
+        || locked.store.profile_cleanup_pending(&key)
       {
         (false, false, false)
       } else if let Some(acc) = locked
@@ -792,7 +792,7 @@ impl SessionManager {
         if !spec.info.enabled {
           return Err(format!("{} 尚未开放应用内嵌", spec.info.name));
         }
-        if locked.store.pending_cleanup.contains(&key) {
+        if locked.store.profile_cleanup_pending(&key) {
           self.hide_foreground_slot(app, next_seq, &mut locked).await;
           locked.notice = Some("该账号正在清理本地资料，请稍后重试或重新创建".to_string());
           DesktopSwitchPlan::Abort(Self::snapshot_from_locked(&locked))
@@ -1052,7 +1052,7 @@ impl SessionManager {
         if !spec.info.enabled {
           return Err(format!("{} 尚未开放应用内嵌", spec.info.name));
         }
-        if locked.store.pending_cleanup.contains(&key) {
+        if locked.store.profile_cleanup_pending(&key) {
           self.hide_foreground_slot(app, next_seq, &mut locked).await;
           locked.notice = Some("该账号正在清理本地资料，请稍后重试或重新创建".to_string());
           return Ok(Self::snapshot_from_locked(&locked));
@@ -2376,6 +2376,7 @@ impl SessionManager {
           profile_verified: false,
           is_hidden: AtomicBool::new(false),
           direct_control_active: AtomicBool::new(false),
+          auto_control_active: AtomicBool::new(false),
           memory_low: AtomicBool::new(false),
         },
       );
@@ -2768,7 +2769,7 @@ impl SessionManager {
     let current_seq_snap = self.current_seq.load(Ordering::SeqCst);
     let (snap_opt, start_watcher, probe_notify_opt, wake_params, need_bg_probe) = {
       let mut locked = self.inner.lock().await;
-      if !locked.conflicts.is_empty() || locked.store.pending_cleanup.contains(&key) {
+      if !locked.conflicts.is_empty() || locked.store.profile_cleanup_pending(&key) {
         if let Some(entry) = locked.warm_pool.remove(&key) {
           Self::close_warm_entry(app, entry);
         }
@@ -2869,12 +2870,13 @@ impl SessionManager {
             .active_slot
             .as_ref()
             .is_some_and(|s| s.committed && s.account_key == key);
-        if should_rearm_bb {
+        if should_rearm_bb && !key.provider_id.is_muse() {
           if let Some(active_wv) = app.get_webview(&wv_label) {
             if let Some(entry) = locked.warm_pool.get(&key) {
               entry.direct_control_active.store(true, Ordering::Release);
+              entry.auto_control_active.store(locked.builtin_browser_auto_control, Ordering::Release);
             }
-            Self::sync_webview_browser_direct_control(&active_wv, true);
+            Self::sync_webview_browser_direct_control(&active_wv, true, locked.builtin_browser_auto_control);
           }
         }
         (
@@ -3038,7 +3040,7 @@ impl SessionManager {
         locked.keep_ready_errors.remove(&key);
         return Ok(());
       }
-      if locked.store.pending_cleanup.contains(&key) {
+      if locked.store.profile_cleanup_pending(&key) {
         return Err("账号资料正在清理".to_string());
       }
       let current_acc_keep_ready = locked
@@ -3138,7 +3140,7 @@ impl SessionManager {
       if !still_same_gen
         || !acc_ok
         || locked.warm_pool.contains_key(&key)
-        || locked.store.pending_cleanup.contains(&key)
+        || locked.store.profile_cleanup_pending(&key)
         || locked.warm_pool.len() >= max_warm
         || (locked.store.settings.isolate_same_proxy_keep_alive
           && Self::has_warm_proxy_conflict(&locked, &key))
@@ -3173,6 +3175,7 @@ impl SessionManager {
           profile_verified: false,
           is_hidden: AtomicBool::new(false),
           direct_control_active: AtomicBool::new(false),
+          auto_control_active: AtomicBool::new(false),
           memory_low: AtomicBool::new(false),
         },
       );
@@ -3390,7 +3393,7 @@ impl SessionManager {
           || in_flight >= MAX_CONCURRENT_PREWARMS
           || locked.warm_pool.len() >= max_warm
           || locked.warm_pool.contains_key(&key)
-          || locked.store.pending_cleanup.contains(&key)
+          || locked.store.profile_cleanup_pending(&key)
           || (locked.store.settings.isolate_same_proxy_keep_alive
             && Self::has_warm_proxy_conflict(&locked, &key))
         {
@@ -3464,7 +3467,7 @@ impl SessionManager {
               uuid: a.uuid.clone(),
             };
             !locked.warm_pool.contains_key(&k)
-              && !locked.store.pending_cleanup.contains(&k)
+              && !locked.store.profile_cleanup_pending(&k)
               && !locked.prewarm_failed.contains(&k)
               && (!isolate_same_proxy
                 || !occupied_proxy_groups.contains(&Self::normalized_proxy_group(&locked.store, a)))
@@ -3617,6 +3620,10 @@ impl SessionManager {
     let (spec, target_entry_url) = {
       let mut locked = self.inner.lock().await;
       if self.current_seq.load(Ordering::SeqCst) != expected_seq {
+        return Ok(Self::snapshot_from_locked(&locked));
+      }
+      if locked.store.profile_cleanup_pending(&key) {
+        locked.notice = Some("该账号正在清理本地资料，请稍后重试".to_string());
         return Ok(Self::snapshot_from_locked(&locked));
       }
       let spec = resolve_provider(&account.provider_id)
@@ -4208,7 +4215,7 @@ impl SessionManager {
       if classify_top_level_url(&spec, &committed_url, false) != NavigationDecision::AllowHttps {
         return;
       }
-      if !locked.conflicts.is_empty() || locked.store.pending_cleanup.contains(&key) {
+      if !locked.conflicts.is_empty() || locked.store.profile_cleanup_pending(&key) {
         self.hide_foreground_slot(app, expected_seq, &mut locked).await;
         return;
       }
@@ -4968,6 +4975,9 @@ impl SessionManager {
   }
 
   pub(super) fn is_view_instance_valid(locked: &InnerState, key: &AccountKey, view_instance_id: u64) -> bool {
+    if locked.store.profile_cleanup_pending(key) {
+      return false;
+    }
     if view_instance_id == 0
       && (key.provider_id.is_cue()
         || key.provider_id.is_hark()
@@ -5303,9 +5313,6 @@ impl SessionManager {
       became_authenticated = true;
       changed = true;
     }
-    if became_authenticated {
-      locked.store.pending_login_clear.retain(|k| k != key);
-    }
     let should_push_auth = became_authenticated && !suppressed_by_recent_sync;
 
     let is_placeholder_alias = target.alias == "已登录账号" || target.alias == "待登录账号";
@@ -5465,10 +5472,7 @@ impl SessionManager {
         {
           let should_resync = {
             let locked = self.inner.lock().await;
-            let cfg = &locked.store.settings.muse_browser_plugin;
-            cfg.enabled
-              && (!locked.muse_plugin_state.connected
-                || crate::storage::normalize_muse_plugin_relay_mode(&cfg.relay_mode) == "native_muse")
+            locked.store.settings.muse_browser_plugin.enabled
           };
           if should_resync {
             let mgr_plugin = Arc::clone(self);

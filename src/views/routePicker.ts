@@ -82,11 +82,12 @@ export function compareNodeOptionsByLatency<
 
 export function getPoolBestLatency(
   pool: ProxyPool,
-  nodeLatencyMap: Map<string, ProxyPoolSubLatency>
+  nodeLatencyMap: Map<string, ProxyPoolSubLatency>,
+  manualOnly = false
 ): ProxyPoolSubLatency | undefined {
   let best: ProxyPoolSubLatency | undefined;
-  for (const n of pool.subscriptionNodes ?? []) {
-    if (!n.enabled) continue;
+  for (const n of manualOnly ? [] : pool.subscriptionNodes ?? []) {
+    if (!n.enabled || n.unsupported) continue;
     const lat = getPoolNodeLatency(nodeLatencyMap, pool.id, n.id);
     if (lat?.ok && (!best || lat.latencyMs < best.latencyMs)) {
       best = lat;
@@ -134,6 +135,16 @@ export function formatNodeBadgeHtml(
   return formatLatencyBadgeHtml(lat, testing);
 }
 
+export function isDesktopOnlyRoute(
+  pool: ProxyPool | null | undefined,
+  nodeId?: string | null,
+  viaRelay = false
+): boolean {
+  if (!pool) return viaRelay;
+  if (nodeId?.trim()) return !nodeId.startsWith("manual:");
+  return !pool.proxies.length && Boolean(pool.subscriptionNodes?.some((node) => node.enabled));
+}
+
 export interface RouteDisplayInfo {
   label: string;
   latency?: ProxyPoolSubLatency;
@@ -146,6 +157,7 @@ export function describeCurrentRouteSelection(opts: {
   directLabel: string;
   customLabel?: string;
   hasInvalidPinnedNode?: boolean;
+  mobile?: boolean;
 }): RouteDisplayInfo {
   const {
     currentValue,
@@ -174,7 +186,7 @@ export function describeCurrentRouteSelection(opts: {
       if (!nodeId) {
         return {
           label: t("自动 · {0}", pool.name),
-          latency: getPoolBestLatency(pool, nodeLatencyMap),
+          latency: getPoolBestLatency(pool, nodeLatencyMap, opts.mobile),
         };
       }
       if (nodeId.startsWith("manual:")) {
@@ -207,6 +219,7 @@ export function renderRoutePickerTrigger(opts: {
   directLabel: string;
   customLabel?: string;
   hasInvalidPinnedNode?: boolean;
+  mobile?: boolean;
   disabled?: boolean;
   extraClass?: string;
 }): string {
@@ -238,6 +251,7 @@ export function buildRoutePickerPopoverHtml(opts: {
   directLabel: string;
   customUrl?: string;
   hasInvalidPinnedNode?: boolean;
+  mobile?: boolean;
   searchQuery: string;
   pools: ProxyPool[];
   nodeLatencyMap: Map<string, ProxyPoolSubLatency>;
@@ -254,6 +268,7 @@ export function buildRoutePickerPopoverHtml(opts: {
     nodeLatencyMap,
     testingPoolIds,
   } = opts;
+  const mobile = Boolean(opts.mobile);
   const q = searchQuery.trim().toLowerCase();
   const isAnyTesting = testingPoolIds.size > 0;
 
@@ -305,7 +320,7 @@ export function buildRoutePickerPopoverHtml(opts: {
         optKey: n.id,
         optVal: `pool:${pool.id}|${n.id}`,
         label: `[${n.protocol.toUpperCase()}] ${n.name}`,
-        unsupported: n.unsupported ?? null,
+        unsupported: mobile ? t("仅桌面端") : n.unsupported ?? null,
       }))
       .sort((a, b) => compareNodeOptionsByLatency(a, b, pool.id, nodeLatencyMap))
       .filter((item) => matches(item.label, pool.name));
@@ -321,23 +336,24 @@ export function buildRoutePickerPopoverHtml(opts: {
       .filter((item) => matches(item.label, pool.name));
 
     const autoVal = `pool:${pool.id}|`;
-    const autoLabel = t("自动 · {0}", pool.name);
+    const autoDisabled = mobile && pool.proxies.length === 0;
+    const autoLabel = mobile && !autoDisabled ? t("自动 · {0}（仅手动节点）", pool.name) : t("自动 · {0}", pool.name);
     const showAuto = matches(autoLabel, pool.name);
 
     if (!showAuto && subItems.length === 0 && manualItems.length === 0) {
       continue;
     }
 
-    const bestLat = getPoolBestLatency(pool, nodeLatencyMap);
+    const bestLat = getPoolBestLatency(pool, nodeLatencyMap, mobile);
     sections.push(`<div class="route-picker-group-hdr"><span>${escapeHtml(pool.name)}</span>${isTesting ? `<span class="route-lat loading">${tHtml("测速中…")}</span>` : ""}</div>`);
 
     if (showAuto) {
       const sel = currentValue === autoVal;
       sections.push(`
-        <button type="button" class="route-picker-opt ${sel ? "selected" : ""}" data-route-pick-value="${escapeHtml(autoVal)}">
+        <button type="button" class="route-picker-opt ${sel ? "selected" : ""}" data-route-pick-value="${escapeHtml(autoVal)}" ${autoDisabled ? "disabled" : ""}>
           <span class="route-picker-opt-check">${sel ? "✓" : ""}</span>
           <span class="route-picker-opt-label">${escapeHtml(autoLabel)}</span>
-          ${bestLat ? formatLatencyBadgeHtml(bestLat, isTesting, "") : isTesting ? formatLatencyBadgeHtml(undefined, true) : ""}
+          ${autoDisabled ? `<span class="route-lat fail">${tHtml("仅桌面端")}</span>` : bestLat ? formatLatencyBadgeHtml(bestLat, isTesting, "") : isTesting ? formatLatencyBadgeHtml(undefined, true) : ""}
         </button>
       `);
     }
@@ -347,10 +363,10 @@ export function buildRoutePickerPopoverHtml(opts: {
       const lat = getPoolNodeLatency(nodeLatencyMap, pool.id, item.optKey);
       const unsupported = item.unsupported;
       sections.push(`
-        <button type="button" class="route-picker-opt ${sel ? "selected" : ""} ${unsupported ? "unsupported" : ""}" data-route-pick-value="${escapeHtml(item.optVal)}">
+        <button type="button" class="route-picker-opt ${sel ? "selected" : ""} ${unsupported ? "unsupported" : ""}" data-route-pick-value="${escapeHtml(item.optVal)}" ${unsupported ? "disabled" : ""}>
           <span class="route-picker-opt-check">${sel ? "✓" : ""}</span>
           <span class="route-picker-opt-label" title="${escapeHtml(unsupported ? `${item.label} · ${unsupported}` : item.label)}">${escapeHtml(item.label)}</span>
-          ${formatNodeBadgeHtml(unsupported, lat, isTesting)}
+          ${mobile && unsupported ? `<span class="route-lat fail">${tHtml("仅桌面端")}</span>` : formatNodeBadgeHtml(unsupported, lat, isTesting)}
         </button>
       `);
     }
@@ -370,7 +386,7 @@ export function buildRoutePickerPopoverHtml(opts: {
   return `
     <div class="route-picker-head">
       <input id="route-picker-search-input" class="route-picker-search" type="text" placeholder="${tHtml("搜索节点名称…")}" value="${escapeHtml(searchQuery)}" autocomplete="off" spellcheck="false" />
-      <button id="route-picker-speedtest-btn" class="route-picker-test-btn" type="button" ${pools.length === 0 || isAnyTesting ? "disabled" : ""} title="${tHtml("测速全部代理池节点")}">
+      <button id="route-picker-speedtest-btn" class="route-picker-test-btn" type="button" ${!pools.some(p => p.proxies.length > 0 || (!mobile && p.subscriptionNodes?.some(n => n.enabled && !n.unsupported))) || isAnyTesting ? "disabled" : ""} title="${tHtml("测速全部代理池节点")}">
         ${isAnyTesting ? tHtml("测速中…") : tHtml("测速")}
       </button>
     </div>

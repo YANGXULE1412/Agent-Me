@@ -10,6 +10,7 @@ import type {
   ProxyTestResult,
 } from "../types";
 import {
+  isMobilePlatform,
   localizeAccountAlias,
   localizeProviderName,
   redactProxyCredentialsInText,
@@ -17,7 +18,7 @@ import {
   sanitizeProxyDisplay,
   supportsAccountProxy,
 } from "../utils/accountHelpers";
-import { renderRoutePickerTrigger } from "./routePicker";
+import { isDesktopOnlyRoute, renderRoutePickerTrigger } from "./routePicker";
 
 export interface PoolsPanelParams {
   state: ManagerSnapshot;
@@ -73,6 +74,7 @@ export function renderPoolsPanel(params: PoolsPanelParams): string {
     resolveAccountPoolSummary,
   } = params;
 
+  const mobile = isMobilePlatform(state.platform);
   const pools = state.proxyPools ?? [];
   const q = query.trim().toLowerCase();
   const filteredPools = q
@@ -222,6 +224,7 @@ export function renderPoolsPanel(params: PoolsPanelParams): string {
         </div>
       </div>
 
+      ${mobile ? `<div class="wx-pools-hint">${tHtml("手机可使用手动代理或直连。")}</div>` : `
       <div class="wx-clash-import-card">
         <div class="wx-clash-tabs" role="tablist">
           <button class="wx-clash-tab ${importMode === "sub" ? "active" : ""}" data-pools-import-mode="sub" type="button" role="tab" aria-selected="${importMode === "sub"}">${tHtml("Clash 订阅")}</button>
@@ -233,7 +236,7 @@ export function renderPoolsPanel(params: PoolsPanelParams): string {
             ? `<div class="wx-pools-status ${bannerMsg.ok ? "ok" : "err"}">${escapeHtml(tBackend(bannerMsg.text))}</div>`
             : ""
         }
-      </div>
+      </div>`}
 
       <div class="wx-pool-account-routing-section">
         <div class="wx-pool-section-head">
@@ -259,7 +262,8 @@ export function renderPoolsPanel(params: PoolsPanelParams): string {
                       : acc.proxyUrl
                         ? "custom"
                         : "direct";
-                    const routeBadge = curPool
+                    const desktopOnly = mobile && isDesktopOnlyRoute(curPool, rawNodeId, acc.proxyViaRelay);
+                    const routeBadge = desktopOnly ? t("仅桌面端") : curPool
                       ? hasInvalidPinnedNode
                         ? t("{0} · 失效节点", curPool.name)
                         : curNodeName || t("{0}·自动", curPool.name)
@@ -281,6 +285,7 @@ export function renderPoolsPanel(params: PoolsPanelParams): string {
                         <div class="wx-pool-route-controls">
                           ${renderRoutePickerTrigger({
                             kind: "pools-account",
+                            mobile,
                             providerId: acc.providerId,
                             uuid: acc.uuid,
                             currentValue,
@@ -292,7 +297,7 @@ export function renderPoolsPanel(params: PoolsPanelParams): string {
                             disabled: isAssigning,
                             extraClass: "wx-account-route-trigger",
                           })}
-                          <button class="wx-pool-icon-btn ${isTestingIp ? "spinning" : ""}" data-test-account-route="${escapeHtml(keyStr)}" title="${tHtml("测速并查看当前出口 IP")}" type="button" ${isAssigning || isTestingIp ? "disabled" : ""}>${ICON_GAUGE}</button>
+                          <button class="wx-pool-icon-btn ${isTestingIp ? "spinning" : ""}" data-test-account-route="${escapeHtml(keyStr)}" title="${tHtml("测速并查看当前出口 IP")}" type="button" ${desktopOnly || isAssigning || isTestingIp ? "disabled" : ""}>${ICON_GAUGE}</button>
                         </div>
                         ${
                           ipRes
@@ -337,9 +342,9 @@ export function renderPoolsPanel(params: PoolsPanelParams): string {
                         <span class="wx-pool-name">${escapeHtml(pool.name)}</span>
                         <span class="wx-brand-tag">${totalNodes}</span>
                         <div class="wx-pool-card-ops">
-                          <button class="wx-pool-icon-btn ${isSpeedTesting ? "spinning" : ""}" data-pool-speedtest="${escapeHtml(pool.id)}" title="${tHtml("一键测速并按延迟排序")}" type="button" ${isSpeedTesting ? "disabled" : ""}>${ICON_GAUGE}</button>
+                          <button class="wx-pool-icon-btn ${isSpeedTesting ? "spinning" : ""}" data-pool-speedtest="${escapeHtml(pool.id)}" title="${tHtml("一键测速并按延迟排序")}" type="button" ${isSpeedTesting || (mobile && !pool.proxies.length) ? "disabled" : ""}>${ICON_GAUGE}</button>
                           ${
-                            pool.subscriptionUrl
+                            !mobile && pool.subscriptionUrl
                               ? `<button class="wx-pool-icon-btn ${isRefreshingSub ? "spinning" : ""}" data-pool-refresh-sub="${escapeHtml(pool.id)}" title="${tHtml("一键刷新订阅节点")}" type="button" ${isRefreshingSub ? "disabled" : ""}>${ICON_REFRESH}</button>`
                               : ""
                           }

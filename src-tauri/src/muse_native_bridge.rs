@@ -15,7 +15,7 @@ use crate::session_manager::SessionManager;
 const NATIVE_PAGE_JS: &str = include_str!("muse_native_page.js");
 const MAX_OP_CACHE: usize = 64;
 const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(25);
-const DEFAULT_INVOKE_TIMEOUT_MS: u64 = 30_000;
+const MAX_PAGE_COMMAND_MS: u64 = 25_000;
 
 static TAB_BLOCKED_RULES: OnceLock<StdMutex<HashMap<String, Vec<String>>>> = OnceLock::new();
 
@@ -64,12 +64,23 @@ fn register_native_tab_owner(tab_id: &str, owner: NativeTabOwner) {
   }
 }
 
-fn unregister_native_tab_owner(tab_id: &str) {
-  if let Some(map) = NATIVE_TAB_OWNERS.get() {
-    if let Ok(mut guard) = map.lock() {
-      guard.remove(tab_id);
-    }
+fn unregister_native_tab_owner(tab_id: &str) -> Option<NativeTabOwner> {
+  NATIVE_TAB_OWNERS.get()?.lock().ok()?.remove(tab_id)
+}
+
+/// 用户关闭、回收和代理阻断也会销毁视图。持有管理器锁时不能等待端点锁。
+pub(crate) fn forget_native_tab(tab_id: &str) {
+  clear_tab_blocked_rules(tab_id);
+  let Some(owner) = unregister_native_tab_owner(tab_id) else { return };
+  let Some(endpoint) = owner.endpoint.upgrade() else { return };
+  if let Ok(mut state) = endpoint.try_lock() {
+    state.targets.retain(|_, t| t.tab_id != tab_id);
+    return;
   }
+  let id = tab_id.to_owned();
+  tauri::async_runtime::spawn(async move {
+    endpoint.lock().await.targets.retain(|_, t| t.tab_id != id);
+  });
 }
 
 pub(crate) fn lookup_native_tab_owner(
@@ -110,7 +121,7 @@ pub(crate) async fn adopt_popup_for_native_tab(
     if st.find_active_task_by_binding(&binding_id).is_none() {
       return Err("stale_task".to_string());
     }
-    if st.targets_for_binding(&binding_id).len() >= 10 {
+    if st.at_target_capacity(&binding_id) {
       return Err("target_capacity".to_string());
     }
     if is_url_blocked_by_rules(&norm, &st.blocked_rules) {
@@ -119,16 +130,23 @@ pub(crate) async fn adopt_popup_for_native_tab(
     (Arc::clone(&st.session_mgr), st.blocked_rules.clone())
   };
 
-  let (wv, new_tab_id, new_tab_label) = mgr
+  let (_, new_tab_id, new_tab_label) = mgr
     .create_background_builtin_browser_tab_for_muse(app, &caller_key, Some(norm.clone()))
     .await?;
-  let cur_url = wv.url().ok().map(|u| u.to_string()).unwrap_or(norm);
 
   let mut st = state_arc.lock().await;
-  if st.find_active_task_by_binding(&binding_id).is_none() {
+  if st.find_active_task_by_binding(&binding_id).is_none()
+    || !st.targets.values().any(|t| t.tab_id == source_tab_id)
+    || app.get_webview(&new_tab_label).is_none()
+  {
     drop(st);
     let _ = mgr.close_builtin_browser_tab_internal(app, &new_tab_id).await;
     return Err("stale_task".to_string());
+  }
+  if st.at_target_capacity(&binding_id) {
+    drop(st);
+    let _ = mgr.close_builtin_browser_tab_internal(app, &new_tab_id).await;
+    return Err("target_capacity".to_string());
   }
   let target_num = st.next_target_num;
   st.next_target_num += 1;
@@ -144,9 +162,9 @@ pub(crate) async fn adopt_popup_for_native_tab(
       browser_task_id: browser_task_id.clone(),
       binding_id: binding_id.clone(),
       doc_id: None,
-      url: cur_url,
+      url: norm,
       title: "新标签页".to_string(),
-      ready: true,
+      ready: false,
     },
   );
   let effective_rules = if st.blocked_rules.is_empty() {
@@ -173,8 +191,8 @@ pub(crate) async fn migrate_native_tab_labels(migrations: &[(String, String)]) {
     if let Some((state_arc, _, _, _)) = lookup_native_tab_owner(tab_id) {
       let mut st = state_arc.lock().await;
       for tgt in st.targets.values_mut() {
-        if tgt.tab_id == *tab_id {
-          tgt.tab_label = new_label.clone();
+        if tgt.tab_id == *tab_id && tgt.tab_label != *new_label {
+          tgt.replace_view(new_label);
         }
       }
     }
@@ -204,6 +222,35 @@ pub(crate) struct NativeTarget {
   pub url: String,
   pub title: String,
   pub ready: bool,
+}
+
+impl NativeTarget {
+  fn invalidate_document(&mut self) {
+    self.ready = false;
+    self.doc_id = None;
+  }
+
+  #[cfg_attr(not(windows), allow(dead_code))]
+  fn replace_view(&mut self, new_label: &str) {
+    self.tab_label = new_label.to_owned();
+    self.page_ref = format!("page_{}", Uuid::new_v4().simple());
+    self.invalidate_document();
+  }
+
+  fn same_view(&self, other: &NativeTarget) -> bool {
+    self.page_ref == other.page_ref && self.tab_label == other.tab_label && self.binding_id == other.binding_id
+  }
+
+  fn accept_document(&mut self, doc_id: &str, metadata: &Value) {
+    self.doc_id = Some(doc_id.to_owned());
+    self.ready = true;
+    if let Some(url) = metadata.get("url").and_then(Value::as_str) {
+      self.url = url.to_owned();
+    }
+    if let Some(title) = metadata.get("title").and_then(Value::as_str) {
+      self.title = title.to_owned();
+    }
+  }
 }
 
 pub(crate) struct NativeEndpointState {
@@ -287,6 +334,10 @@ impl NativeEndpointState {
       .tasks
       .values_mut()
       .find(|t| !t.retired && t.binding_id == binding_id)
+  }
+
+  fn at_target_capacity(&self, binding_id: &str) -> bool {
+    self.targets.values().filter(|t| t.binding_id == binding_id).nth(9).is_some()
   }
 
   fn targets_for_binding(&self, binding_id: &str) -> Vec<NativeTarget> {
@@ -605,6 +656,7 @@ pub(crate) fn build_page_close_receipt(op_id: &str) -> Value {
   })
 }
 
+#[cfg(test)]
 fn default_page_metadata(url: &str, title: &str) -> Value {
   let vp_scope = format!(
     "vp_{}_0000000000000000_0000000000000000",
@@ -871,54 +923,66 @@ pub(crate) fn is_url_blocked_by_rules(url_str: &str, rules: &[String]) -> bool {
   false
 }
 
-struct NavWaitOutcome {
-  committed: bool,
-  ready: bool,
+fn navigation_committed(value: &Value, nonce: &str, before: &str, destination: Option<&str>, reload: bool) -> bool {
+  let (Some(current_nonce), Some(url)) = (value["nonce"].as_str(), value["href"].as_str()) else {
+    return false;
+  };
+  if !usable_document_url(url, destination) {
+    return false;
+  }
+  current_nonce != nonce || (!reload && url != before && destination.is_none_or(|target| url == target))
+}
+
+fn usable_document_url(url: &str, destination: Option<&str>) -> bool {
+  url.starts_with("http://") || url.starts_with("https://")
+    || (url == "about:blank" && destination.is_none_or(|target| target == "about:blank"))
 }
 
 async fn wait_for_navigation_commit_and_ready(
   wv: &tauri::Webview,
   nonce: &str,
-  before_url: &str,
-  target_url: &str,
+  before: &str,
+  destination: Option<&str>,
+  reload: bool,
   max_ms: u64,
-) -> NavWaitOutcome {
-  tokio::time::sleep(Duration::from_millis(180)).await;
+) -> Option<String> {
   let started = Instant::now();
-  let deadline = tokio::time::Instant::now() + Duration::from_millis(max_ms.saturating_sub(180));
-  let script = "(() => JSON.stringify({ nonce: String(window.__agentmeNavNonce || ''), rs: String(document.readyState || ''), href: String(location.href || ''), n: (document.body && document.body.innerText ? document.body.innerText.length : 0) }))()";
-  let mut saw_commit = false;
-  while tokio::time::Instant::now() < deadline {
-    if let Ok(val) = eval_webview_json(wv, script, 350).await {
-      let cur_nonce = val.get("nonce").and_then(|v| v.as_str()).unwrap_or("");
-      let rs = val.get("rs").and_then(|v| v.as_str()).unwrap_or("");
-      let href = val.get("href").and_then(|v| v.as_str()).unwrap_or("");
-      let len = val.get("n").and_then(|v| v.as_u64()).unwrap_or(0);
-      let committed = cur_nonce != nonce
-        || (href != before_url
-          && (href == target_url || started.elapsed() >= Duration::from_millis(450)));
-      if committed {
-        saw_commit = true;
-      }
-      if committed && (rs == "complete" || (rs == "interactive" && len > 80)) {
-        return NavWaitOutcome {
-          committed: true,
-          ready: true,
-        };
+  // Reading innerText here would force a layout of the whole page on every poll.
+  let script = "JSON.stringify({nonce:String(window.__agentmeNavNonce||''),rs:document.readyState,href:location.href})";
+  while let Some(remaining) = max_ms.checked_sub(started.elapsed().as_millis() as u64) {
+    if remaining == 0 {
+      break;
+    }
+    if let Ok(val) = eval_webview_json(wv, script, remaining.min(500)).await {
+      if matches!(val["rs"].as_str(), Some("complete" | "interactive"))
+        && navigation_committed(&val, nonce, before, destination, reload)
+      {
+        return val["href"].as_str().map(str::to_owned);
       }
     }
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    tokio::time::sleep(Duration::from_millis(remaining.min(80))).await;
   }
-  NavWaitOutcome {
-    committed: saw_commit,
-    ready: false,
-  }
+  None
 }
 
-fn build_native_eval_script(envelope: &Value) -> String {
-  let payload = serde_json::to_string(envelope).unwrap_or_else(|_| "{}".to_string());
+fn page_driver_envelope(command: &Value, observe_after: &Value, document: Option<&str>) -> Value {
+  let mut envelope = json!({ "command": command });
+  if observe_after.is_object() {
+    envelope["observeAfter"] = observe_after.clone();
+  }
+  if !matches!(command["kind"].as_str(), Some("observe" | "readPage" | "info")) {
+    if let Some(id) = document {
+      envelope["expectedDocument"] = Value::String(id.to_owned());
+    }
+  }
+  envelope
+}
+
+fn build_native_eval_script(envelope: &Value, install: bool) -> String {
+  let payload = envelope.to_string();
+  let bootstrap = if install { NATIVE_PAGE_JS } else { "return JSON.stringify([false]);" };
   format!(
-    "(() => {{ if (typeof window.__agentmeNativePageExec !== 'function') {{ {NATIVE_PAGE_JS} }} return JSON.stringify(window.__agentmeNativePageExec({payload})); }})()"
+    "(() => {{ if (typeof window.__agentmeNativePageExec !== 'function') {{ {bootstrap} }} return JSON.stringify(window.__agentmeNativePageExec({payload})); }})()"
   )
 }
 
@@ -927,8 +991,58 @@ async fn run_page_driver_json(
   envelope: &Value,
   timeout_ms: u64,
 ) -> Result<Value, String> {
-  let script = build_native_eval_script(envelope);
-  eval_webview_json(wv, &script, timeout_ms).await
+  let started = Instant::now();
+  if timeout_ms == 0 {
+    return Err("页面指令已超时".into());
+  }
+  let script = build_native_eval_script(envelope, false);
+  let result = eval_webview_json(wv, &script, timeout_ms).await?;
+  // Only the explicit pre-execution sentinel permits a second dispatch. A lost callback
+  // may already have submitted a form and must never trigger a replay.
+  if result != json!([false]) {
+    return Ok(result);
+  }
+  let remaining = timeout_ms.saturating_sub(started.elapsed().as_millis() as u64);
+  if remaining == 0 {
+    return Err("页面驱动加载超时".into());
+  }
+  eval_webview_json(wv, &build_native_eval_script(envelope, true), remaining).await
+}
+
+fn confirmed_document(value: &Value, destination: Option<&str>) -> bool {
+  value["ok"] == true
+    && value["document"].as_str().is_some_and(|id| !id.trim().is_empty())
+    && value["metadata"]["url"].as_str().is_some_and(|url| usable_document_url(url, destination))
+}
+
+async fn read_ready_document(
+  wv: &tauri::Webview,
+  destination: Option<&str>,
+  observe_after: &Value,
+  timeout_ms: u64,
+  driver_loaded: bool,
+) -> Option<Value> {
+  let started = Instant::now();
+  let envelope = page_driver_envelope(&json!({"kind": "info"}), observe_after, None);
+  let mut initial = !driver_loaded;
+  loop {
+    let remaining = timeout_ms.saturating_sub(started.elapsed().as_millis() as u64);
+    if remaining == 0 {
+      return None;
+    }
+    let reply = if initial {
+      initial = false;
+      eval_webview_json(wv, &build_native_eval_script(&envelope, true), remaining.min(2500)).await
+    } else {
+      run_page_driver_json(wv, &envelope, remaining.min(1500)).await
+    };
+    if let Ok(v) = reply {
+      if confirmed_document(&v, destination) {
+        return Some(v);
+      }
+    }
+    tokio::time::sleep(Duration::from_millis(remaining.min(100))).await;
+  }
 }
 
 fn map_driver_failure_code(code: &str) -> &'static str {
@@ -1391,7 +1505,7 @@ async fn dispatch_endpoint_request(
         if initial_url != "about:blank" && is_url_blocked_by_rules(&initial_url, &st.blocked_rules) {
           return (endpoint_error_payload(request_id, "navigation_blocked", false), None);
         }
-        if st.targets_for_binding(binding_id).len() >= 10 {
+        if st.at_target_capacity(binding_id) {
           return (endpoint_error_payload(request_id, "target_capacity", false), None);
         }
         (
@@ -1404,44 +1518,51 @@ async fn dispatch_endpoint_request(
         )
       };
 
-      let (wv, tab_id, tab_label) = match mgr
+      let (view, tab_id, tab_label) = match mgr
         .create_background_builtin_browser_tab_for_muse(&app, &caller_key, Some(initial_url.clone()))
         .await
       {
         Ok(res) => res,
         Err(_) => return (endpoint_error_payload(request_id, "target_unavailable", false), None),
       };
-      let cur_url = wv
-        .url()
-        .ok()
-        .map(|u| u.to_string())
-        .unwrap_or(initial_url);
-
+      // A caller may poll inventory before calling page.prepare. Only a real driver
+      // reply makes a new blank target ready for its first command.
+      let initial_doc = if initial_url == "about:blank" {
+        read_ready_document(&view, Some(&initial_url), &Value::Null, 500, false).await
+      } else {
+        None
+      };
       let mut st = state_arc.lock().await;
-      if st.find_active_task_by_binding(binding_id).is_none() {
+      if st.find_active_task_by_binding(binding_id).is_none() || app.get_webview(&tab_label).is_none() {
         drop(st);
         let _ = mgr.close_builtin_browser_tab_internal(&app, &tab_id).await;
         return (endpoint_error_payload(request_id, "stale_task", false), None);
+      }
+      if st.at_target_capacity(binding_id) {
+        drop(st);
+        let _ = mgr.close_builtin_browser_tab_internal(&app, &tab_id).await;
+        return (endpoint_error_payload(request_id, "target_capacity", false), None);
       }
       let target_num = st.next_target_num;
       st.next_target_num += 1;
       let target_id = format!("tab:{target_num}");
       let page_ref = format!("page_{}", Uuid::new_v4().simple());
-      st.targets.insert(
-        target_id.clone(),
-        NativeTarget {
-          target_id: target_id.clone(),
-          page_ref,
-          tab_id: tab_id.clone(),
-          tab_label,
-          browser_task_id: browser_task_id.clone(),
-          binding_id: binding_id.to_string(),
-          doc_id: None,
-          url: cur_url,
-          title: "新标签页".to_string(),
-          ready: true,
-        },
-      );
+      let mut target = NativeTarget {
+        target_id: target_id.clone(),
+        page_ref,
+        tab_id: tab_id.clone(),
+        tab_label,
+        browser_task_id: browser_task_id.clone(),
+        binding_id: binding_id.to_string(),
+        doc_id: None,
+        url: initial_url,
+        title: "新标签页".to_string(),
+        ready: false,
+      };
+      if let Some(doc) = initial_doc.filter(|doc| doc["metadata"]["url"] == "about:blank") {
+        target.accept_document(doc["document"].as_str().unwrap_or_default(), &doc["metadata"]);
+      }
+      st.targets.insert(target_id.clone(), target);
       set_tab_blocked_rules(&tab_id, st.blocked_rules.clone());
       register_native_tab_owner(
         &tab_id,
@@ -1739,6 +1860,17 @@ async fn dispatch_endpoint_request(
   (resp, None)
 }
 
+// A queued action must not start after the caller has timed out.
+async fn page_execution_guard(
+  lock: &Mutex<()>,
+  remaining_ms: u64,
+) -> Option<tokio::sync::MutexGuard<'_, ()>> {
+  if remaining_ms == 0 {
+    return None;
+  }
+  tokio::time::timeout(Duration::from_millis(remaining_ms), lock.lock()).await.ok()
+}
+
 async fn handle_page_prepare(
   state_arc: &Arc<Mutex<NativeEndpointState>>,
   request_id: &str,
@@ -1761,6 +1893,19 @@ async fn handle_page_prepare(
     return endpoint_error_payload(request_id, "stale_page", false);
   };
 
+  let queued_at = Instant::now();
+  let exec_lock = {
+    let mut st = state_arc.lock().await;
+    if st.find_active_task_by_binding(binding_id).is_none() {
+      return endpoint_error_payload(request_id, "stale_task", false);
+    }
+    Arc::clone(st.task_exec_locks.entry(binding_id.to_owned()).or_default())
+  };
+  let budget = req_params["budget"]["remainingMs"].as_u64().unwrap_or(6000).min(6000);
+  let remaining = || budget.saturating_sub(queued_at.elapsed().as_millis() as u64);
+  let Some(_guard) = page_execution_guard(&exec_lock, remaining()).await else {
+    return endpoint_error_payload(request_id, "page_unavailable", false);
+  };
   let (app, target, runtime_id, generation, task, blocked_rules, trace_dir) = {
     let st = state_arc.lock().await;
     let Some(task) = st.find_active_task_by_binding(binding_id).cloned() else {
@@ -1795,112 +1940,37 @@ async fn handle_page_prepare(
   }
 
   let started = Instant::now();
-  let mut driver_out = run_page_driver_json(
-    &wv,
-    &json!({ "command": { "kind": "info" } }),
-    3500,
-  )
-  .await;
-  let first_ok = matches!(
-    driver_out,
-    Ok(ref v) if v.get("ok").and_then(|b| b.as_bool()) == Some(true)
-  );
-  if !first_ok {
-    tokio::time::sleep(Duration::from_millis(150)).await;
-    driver_out = run_page_driver_json(
-      &wv,
-      &json!({ "command": { "kind": "info" } }),
-      2500,
-    )
-    .await;
+  if remaining() == 0 {
+    return endpoint_error_payload(request_id, "page_unavailable", false);
   }
+  let result = read_ready_document(&wv, Some(&target.url), &Value::Null, remaining(), target.ready).await;
   let exec_ms = started.elapsed().as_millis() as u64;
-
-  let v = match driver_out {
-    Ok(v) if v.get("ok").and_then(|b| b.as_bool()) == Some(true) => v,
-    Ok(v) => {
-      let err_detail = v
-        .get("message")
-        .or_else(|| v.get("code"))
-        .and_then(|x| x.as_str())
-        .unwrap_or("driver_not_ok");
-      {
-        let mut st = state_arc.lock().await;
-        if let Some(t) = st.targets.get_mut(&target.target_id) {
-          t.ready = false;
-        }
+  let Some(mut v) = result else {
+    {
+      let mut st = state_arc.lock().await;
+      if let Some(t) = st.targets.get_mut(&target.target_id).filter(|t| t.same_view(&target)) {
+        t.invalidate_document();
       }
-      append_native_trace(
-        trace_dir.as_deref(),
-        &format!(
-          "prepare_driver_err req={request_id} target={} err={err_detail} ms={exec_ms}",
-          target.target_id
-        ),
-      );
-      return wrap_rejected_report(
-        state_arc,
-        request_id,
-        &op_id,
-        &target.page_ref,
-        &task_ref,
-        "unavailable",
-      )
-      .await;
     }
-    Err(err_detail) => {
-      {
-        let mut st = state_arc.lock().await;
-        if let Some(t) = st.targets.get_mut(&target.target_id) {
-          t.ready = false;
-        }
-      }
-      append_native_trace(
-        trace_dir.as_deref(),
-        &format!(
-          "prepare_driver_err req={request_id} target={} err={err_detail} ms={exec_ms}",
-          target.target_id
-        ),
-      );
-      return wrap_rejected_report(
-        state_arc,
-        request_id,
-        &op_id,
-        &target.page_ref,
-        &task_ref,
-        "unavailable",
-      )
-      .await;
-    }
+    append_native_trace(
+      trace_dir.as_deref(),
+      &format!("prepare_not_ready target={} ms={exec_ms}", target.target_id),
+    );
+    return wrap_rejected_report(
+      state_arc, request_id, &op_id, &target.page_ref, &task_ref, "unavailable",
+    ).await;
   };
-  let doc_id = v
-    .get("document")
-    .and_then(|d| d.as_str())
-    .map(ToString::to_string)
-    .unwrap_or_else(|| {
-      target
-        .doc_id
-        .clone()
-        .unwrap_or_else(|| format!("doc_{}", Uuid::new_v4().simple()))
-    });
-  let metadata = v
-    .get("metadata")
-    .cloned()
-    .unwrap_or_else(|| default_page_metadata(&live_url, &target.title));
-
+  let doc_id = v["document"].as_str().unwrap_or_default().to_owned();
+  let metadata = v["metadata"].take();
   let owned_targets = {
     let mut st = state_arc.lock().await;
-    if let Some(t) = st.targets.get_mut(&target.target_id) {
-      t.doc_id = Some(doc_id.clone());
-      t.ready = true;
-      if let Some(u) = metadata.get("url").and_then(|s| s.as_str()) {
-        t.url = u.to_string();
-      }
-      if let Some(ttl) = metadata.get("title").and_then(|s| s.as_str()) {
-        if !ttl.is_empty() {
-          t.title = ttl.to_string();
-        }
-      }
+    if is_url_blocked_by_rules(metadata["url"].as_str().unwrap_or_default(), &st.blocked_rules) {
+      return endpoint_error_payload(request_id, "navigation_blocked", false);
     }
+    let Some(t) = st.targets.get_mut(&target.target_id).filter(|t| t.same_view(&target)) else {
+      return endpoint_error_payload(request_id, "stale_page", false);
+    };
+    t.accept_document(&doc_id, &metadata);
     st.targets_for_binding(binding_id)
   };
 
@@ -1973,6 +2043,7 @@ async fn handle_page_command(
     .or_else(|| task_ref.get("controlRevision"))
     .and_then(|v| v.as_i64());
 
+  let queued_at = Instant::now();
   let exec_lock = {
     let mut st = state_arc.lock().await;
     if st.is_ambiguous_op(binding_id, &op_id) {
@@ -1988,10 +2059,11 @@ async fn handle_page_command(
         .or_insert_with(|| Arc::new(Mutex::new(()))),
     )
   };
-  let _binding_guard = if enforces_agent_control {
-    Some(exec_lock.lock().await)
-  } else {
-    None
+  let budget_ms = req_params["budget"]["remainingMs"].as_u64()
+    .unwrap_or(MAX_PAGE_COMMAND_MS).min(MAX_PAGE_COMMAND_MS);
+  let remaining = || budget_ms.saturating_sub(queued_at.elapsed().as_millis() as u64);
+  let Some(_binding_guard) = page_execution_guard(&exec_lock, remaining()).await else {
+    return endpoint_error_payload(request_id, "page_unavailable", false);
   };
 
   let (app, mgr, target, task, runtime_id, generation, account_name, blocked_rules, trace_dir) = {
@@ -2018,12 +2090,22 @@ async fn handle_page_command(
         t
       }
       None => {
-        let Some(t) = st.targets_for_binding(binding_id).into_iter().next() else {
+        let mut targets = st.targets.values().filter(|t| t.binding_id == binding_id);
+        let Some(t) = targets.next() else {
           return endpoint_error_payload(request_id, "page_unavailable", false);
         };
-        t
+        if !page_ref_in.is_null() || targets.next().is_some() {
+          return endpoint_error_payload(request_id, "stale_page", false);
+        }
+        t.clone()
       }
     };
+    if (!tgt.ready && cmd_kind != "navigate")
+      || req_params.get("expectedDocument").or_else(|| req_params.get("document"))
+        .and_then(Value::as_str).is_some_and(|id| Some(id) != tgt.doc_id.as_deref())
+    {
+      return endpoint_error_payload(request_id, "stale_page", false);
+    }
     if enforces_agent_control
       && (task.control_mode != "agent"
         || expected_control_rev.is_some_and(|rev| rev != task.control_epoch))
@@ -2060,12 +2142,6 @@ async fn handle_page_command(
     return endpoint_error_payload(request_id, "page_unavailable", false);
   };
 
-  let budget_ms = req_params
-    .get("budget")
-    .and_then(|b| b.get("remainingMs"))
-    .and_then(|v| v.as_u64())
-    .unwrap_or(DEFAULT_INVOKE_TIMEOUT_MS)
-    .clamp(1_000, 25_000);
   let started = Instant::now();
   let page_lifecycle_ref = page_ref_in
     .as_str()
@@ -2082,10 +2158,11 @@ async fn handle_page_command(
       if let Ok(blank) = "about:blank".parse::<url::Url>() {
         let _ = wv.navigate(blank);
       }
-      mgr.update_builtin_browser_tab_meta(&app, &target.tab_id, "about:blank", "");
+      mgr.update_builtin_browser_tab_meta(&app, &target.tab_id, &target.tab_label, "about:blank", "");
       {
         let mut st = state_arc.lock().await;
-        if let Some(t) = st.targets.get_mut(&target.target_id) {
+        if let Some(t) = st.targets.get_mut(&target.target_id).filter(|t| t.same_view(&target)) {
+          t.invalidate_document();
           t.url = "about:blank".to_string();
         }
       }
@@ -2099,455 +2176,181 @@ async fn handle_page_command(
       )
       .await;
     }
+    if matches!(cmd_kind, "observe" | "readPage" | "readElement") && cur_live_url != "about:blank" {
+      mgr.record_native_muse_activity(&app, format!("{account_name}: 正在读取网页")).await;
+    }
   }
 
+  if remaining() == 0 {
+    return wrap_rejected_report(
+      state_arc, request_id, &op_id, &page_lifecycle_ref, &task_ref, "unavailable",
+    ).await;
+  }
   let exec_result: PageExecResult = match cmd_kind {
-    "navigate" => {
-      let raw_url = command
-        .get("url")
-        .or_else(|| command.get("destination"))
-        .or_else(|| command.get("target").and_then(|t| t.get("url")))
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .trim();
-      let Ok(norm) = normalize_browser_url(raw_url) else {
-        return wrap_rejected_report(
-          state_arc,
-          request_id,
-          &op_id,
-          &page_lifecycle_ref,
-          &task_ref,
-          "navigationBlocked",
-        )
-        .await;
+    "navigate" | "history" | "reload" => async {
+      let unavailable = |message: &str, ambiguous| PageExecErr {
+        code: "unavailable",
+        detail: message.to_owned(),
+        ambiguous,
       };
-      if is_url_blocked_by_rules(&norm, &blocked_rules) {
-        return wrap_rejected_report(
-          state_arc,
-          request_id,
-          &op_id,
-          &page_lifecycle_ref,
-          &task_ref,
-          "navigationBlocked",
-        )
-        .await;
-      }
-      let before_url = wv
-        .url()
-        .ok()
-        .map(|u| u.to_string())
-        .unwrap_or_else(|| target.url.clone());
-      let parsed = norm.parse::<url::Url>().map_err(|e| PageExecErr {
+      let blocked = || PageExecErr {
         code: "navigationBlocked",
-        detail: format!("网址无效: {e}"),
+        detail: "导航地址无效或已被阻止".into(),
         ambiguous: false,
-      });
-      match parsed {
-        Ok(u) => {
-          mgr
-            .record_native_muse_activity(&app, format!("{account_name}: 访问 {norm}"))
-            .await;
-          let nav_nonce = Uuid::new_v4().simple().to_string();
-          let _ = eval_webview_json(
-            &wv,
-            &format!("(() => {{ window.__agentmeNavNonce = '{nav_nonce}'; return true; }})()"),
-            300,
-          )
-          .await;
-          if let Err(e) = wv.navigate(u) {
-            Err(PageExecErr {
-              code: "navigationBlocked",
-              detail: format!("导航失败: {e}"),
-              ambiguous: false,
-            })
-          } else {
-            let wait_budget = budget_ms.saturating_sub(1500).clamp(2500, 12000);
-            let nav_out = wait_for_navigation_commit_and_ready(&wv, &nav_nonce, &before_url, &norm, wait_budget)
-              .await;
-            let after_url = wv.url().ok().map(|x| x.to_string()).unwrap_or_else(|| norm.clone());
-            append_native_trace(
-              trace_dir.as_deref(),
-              &format!(
-                "nav_commit req={request_id} before={before_url} after={after_url} committed={} ready={} ms={}",
-                nav_out.committed,
-                nav_out.ready,
-                started.elapsed().as_millis()
-              ),
-            );
-            if is_url_blocked_by_rules(&after_url, &blocked_rules) {
-              if let Ok(blank) = "about:blank".parse::<url::Url>() {
-                let _ = wv.navigate(blank);
-              }
-              mgr.update_builtin_browser_tab_meta(&app, &target.tab_id, "about:blank", "");
-              {
-                let mut st = state_arc.lock().await;
-                if let Some(t) = st.targets.get_mut(&target.target_id) {
-                  t.url = "about:blank".to_string();
-                }
-              }
-              return wrap_rejected_report(
-                state_arc,
-                request_id,
-                &op_id,
-                &page_lifecycle_ref,
-                &task_ref,
-                "navigationBlocked",
-              )
-              .await;
-            }
-            if !nav_out.committed && after_url == before_url && before_url != norm {
-              Err(PageExecErr {
-                code: "unavailable",
-                detail: "页面导航超时，目标页尚未加载".to_string(),
-                ambiguous: false,
-              })
-            } else {
-              let doc_changed = nav_out.committed || after_url != before_url;
-              let info_res = run_page_driver_json(
-                &wv,
-                &json!({
-                  "command": if observe_after.is_object() {
-                    json!({ "kind": "observe", "scope": observe_after.get("scope").and_then(|s| s.as_str()).unwrap_or("viewport") })
-                  } else {
-                    json!({ "kind": "info" })
-                  }
-                }),
-                4000,
-              )
-              .await;
-              let (doc_id, meta, obs) = match info_res {
-                Ok(v) if v.get("ok").and_then(|b| b.as_bool()) == Some(true) => (
-                  v.get("document")
-                    .and_then(|s| s.as_str())
-                    .map(ToString::to_string)
-                    .unwrap_or_else(|| {
-                      target
-                        .doc_id
-                        .clone()
-                        .unwrap_or_else(|| format!("doc_{}", Uuid::new_v4().simple()))
-                    }),
-                  v.get("metadata")
-                    .cloned()
-                    .unwrap_or_else(|| default_page_metadata(&after_url, "")),
-                  v.get("observation")
-                    .cloned()
-                    .filter(|o| o.is_object())
-                    .or_else(|| {
-                      if observe_after.is_object() {
-                        v.get("receipt").and_then(|r| r.get("observation")).cloned()
-                      } else {
-                        None
-                      }
-                    }),
-                ),
-                _ => (
-                  format!("doc_{}", Uuid::new_v4().simple()),
-                  default_page_metadata(&after_url, ""),
-                  None,
-                ),
-              };
-              let waited = started.elapsed().as_millis() as u64;
-              let title = meta
-                .get("title")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-              mgr.update_builtin_browser_tab_meta(&app, &target.tab_id, &after_url, &title);
-              Ok(PageExecOk {
-                receipt: json!({
-                  "kind": "navigation",
-                  "transition": {
-                    "kind": "navigation",
-                    "waitedMs": waited,
-                    "before": before_url,
-                    "after": after_url,
-                    "documentChanged": doc_changed,
-                    "readiness": if nav_out.ready { "ready" } else { "bounded" }
-                  }
-                }),
-                observation: obs,
-                doc_id,
-                metadata: meta,
-              })
-            }
-          }
-        }
-        Err(e) => Err(e),
-      }
-    }
-
-    "reload" | "history" => {
-      let before_url = wv
-        .url()
-        .ok()
-        .map(|u| u.to_string())
-        .unwrap_or_else(|| target.url.clone());
-      let nav_nonce = Uuid::new_v4().simple().to_string();
-      let _ = eval_webview_json(
-        &wv,
-        &format!("(() => {{ window.__agentmeNavNonce = '{nav_nonce}'; return true; }})()"),
-        300,
-      )
-      .await;
-      let nav_js = if cmd_kind == "reload" {
-        "(() => { location.reload(); return true; })()".to_string()
-      } else {
-        let delta = command.get("delta").and_then(|v| v.as_i64()).unwrap_or_else(|| {
-          match command.get("direction").and_then(|v| v.as_str()).unwrap_or("back") {
-            "forward" => 1,
-            _ => -1,
-          }
-        });
-        format!("(() => {{ history.go({delta}); return true; }})()")
       };
-      let _ = eval_webview_json(&wv, &nav_js, 1500).await;
-      let wait_budget = budget_ms.clamp(1500, 6000);
-      let nav_out = wait_for_navigation_commit_and_ready(&wv, &nav_nonce, &before_url, &before_url, wait_budget)
-        .await;
-      let after_url = wv
-        .url()
-        .ok()
-        .map(|u| u.to_string())
-        .unwrap_or_else(|| before_url.clone());
-      if is_url_blocked_by_rules(&after_url, &blocked_rules) {
-        if let Ok(blank) = "about:blank".parse::<url::Url>() {
+      let destination = if cmd_kind == "navigate" {
+        let raw_url = command.get("url")
+          .or_else(|| command.get("destination"))
+          .or_else(|| command.get("target").and_then(|t| t.get("url")))
+          .and_then(Value::as_str)
+          .unwrap_or("").trim();
+        let norm = normalize_browser_url(raw_url).map_err(|_| blocked())?;
+        if is_url_blocked_by_rules(&norm, &blocked_rules) {
+          return Err(blocked());
+        }
+        Some(norm.parse::<url::Url>().map_err(|_| blocked())?)
+      } else {
+        None
+      };
+      let nonce = Uuid::new_v4().simple().to_string();
+      let mark = format!(
+        "(() => {{ window.__agentmeNavNonce = '{nonce}'; return JSON.stringify({{nonce:window.__agentmeNavNonce,href:location.href,length:history.length}}); }})()"
+      );
+      let previous = eval_webview_json(&wv, &mark, remaining().min(1000)).await
+        .map_err(|_| unavailable("原页面尚未就绪，未发起导航", false))?;
+      if previous["nonce"].as_str() != Some(&nonce) {
+        return Err(unavailable("无法确认当前页面，未发起导航", false));
+      }
+      let before = previous["href"].as_str().filter(|url| !url.is_empty())
+        .ok_or_else(|| unavailable("无法读取当前地址，未发起导航", false))?;
+      let delta = command["delta"].as_i64().unwrap_or_else(|| {
+        if command["direction"] == "forward" { 1 } else { -1 }
+      });
+      if cmd_kind == "history" && (i32::try_from(delta).is_err()
+        || previous["length"].as_u64().is_some_and(|n| delta.unsigned_abs() >= n))
+      {
+        return Err(unavailable("没有可跳转的历史记录", false));
+      }
+      if remaining() == 0 {
+        return Err(unavailable("导航时间不足，未发起导航", false));
+      }
+      {
+        let mut st = state_arc.lock().await;
+        let Some(t) = st.targets.get_mut(&target.target_id).filter(|t| t.same_view(&target)) else {
+          return Err(unavailable("原标签页已关闭或重建", false));
+        };
+        if remaining() == 0 {
+          return Err(unavailable("导航时间不足，未发起导航", false));
+        }
+        t.invalidate_document();
+        if let Some(url) = &destination {
+          t.url = url.to_string();
+        }
+      }
+      let expected = destination.as_ref().map(url::Url::as_str);
+      let reload = cmd_kind == "reload" || (cmd_kind == "history" && delta == 0);
+      if let Some(url) = destination.as_ref() {
+        wv.navigate(url.clone()).map_err(|_| unavailable("浏览器未接受导航请求", false))?;
+        mgr.record_native_muse_activity(&app, format!("{account_name}: 正在打开网页")).await;
+      } else {
+        let nav_js = if reload {
+          "(() => { location.reload(); return JSON.stringify(true); })()".to_owned()
+        } else {
+          format!("(() => {{ history.go({delta}); return JSON.stringify(true); }})()")
+        };
+        if !matches!(eval_webview_json(&wv, &nav_js, remaining().min(1500)).await, Ok(Value::Bool(true))) {
+          return Err(unavailable("未收到历史跳转或刷新回执，请先重新读取页面", true));
+        }
+      }
+      let committed = wait_for_navigation_commit_and_ready(
+        &wv, &nonce, before, expected, reload, remaining().min(12000),
+      ).await;
+      append_native_trace(
+        trace_dir.as_deref(),
+        &format!("nav_commit kind={cmd_kind} confirmed={} ms={}", committed.is_some(), started.elapsed().as_millis()),
+      );
+      let after = committed.ok_or_else(|| unavailable("未确认页面跳转，请先重新读取页面", true))?;
+      if is_url_blocked_by_rules(&after, &blocked_rules) || is_tab_url_blocked(&target.tab_id, &after) {
+        if let Ok(blank) = "about:blank".parse() {
           let _ = wv.navigate(blank);
         }
-        mgr.update_builtin_browser_tab_meta(&app, &target.tab_id, "about:blank", "");
-        {
-          let mut st = state_arc.lock().await;
-          if let Some(t) = st.targets.get_mut(&target.target_id) {
-            t.url = "about:blank".to_string();
-          }
-        }
-        return wrap_rejected_report(
-          state_arc,
-          request_id,
-          &op_id,
-          &page_lifecycle_ref,
-          &task_ref,
-          "navigationBlocked",
-        )
-        .await;
+        mgr.update_builtin_browser_tab_meta(&app, &target.tab_id, &target.tab_label, "about:blank", "");
+        return Err(blocked());
       }
-      let info_res = run_page_driver_json(
-        &wv,
-        &json!({
-          "command": if observe_after.is_object() {
-            json!({ "kind": "observe", "scope": observe_after.get("scope").and_then(|s| s.as_str()).unwrap_or("viewport") })
-          } else {
-            json!({ "kind": "info" })
-          }
-        }),
-        3500,
-      )
-      .await;
-      let (doc_id, meta, obs) = match info_res {
-        Ok(v) if v.get("ok").and_then(|b| b.as_bool()) == Some(true) => (
-          v.get("document")
-            .and_then(|s| s.as_str())
-            .map(ToString::to_string)
-            .unwrap_or_else(|| {
-              target
-                .doc_id
-                .clone()
-                .unwrap_or_else(|| format!("doc_{}", Uuid::new_v4().simple()))
-            }),
-          v.get("metadata")
-            .cloned()
-            .unwrap_or_else(|| default_page_metadata(&after_url, "")),
-          v.get("observation")
-            .cloned()
-            .filter(|o| o.is_object())
-            .or_else(|| {
-              if observe_after.is_object() {
-                v.get("receipt").and_then(|r| r.get("observation")).cloned()
-              } else {
-                None
-              }
-            }),
-        ),
-        _ => (
-          target
-            .doc_id
-            .clone()
-            .unwrap_or_else(|| format!("doc_{}", Uuid::new_v4().simple())),
-          default_page_metadata(&after_url, &target.title),
-          None,
-        ),
-      };
-      let title = meta
-        .get("title")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-      mgr.update_builtin_browser_tab_meta(&app, &target.tab_id, &after_url, &title);
+      let mut result = read_ready_document(&wv, Some(&after), &observe_after, remaining().min(4000), false)
+        .await.ok_or_else(|| unavailable("已发起跳转，未能读取新页面", true))?;
+      let doc_id = result["document"].as_str().unwrap_or_default().to_owned();
+      let metadata = result["metadata"].take();
+      let final_url = metadata["url"].as_str().unwrap_or_default();
+      if is_url_blocked_by_rules(final_url, &blocked_rules) || is_tab_url_blocked(&target.tab_id, final_url) {
+        if let Ok(blank) = "about:blank".parse() {
+          let _ = wv.navigate(blank);
+        }
+        mgr.update_builtin_browser_tab_meta(&app, &target.tab_id, &target.tab_label, "about:blank", "");
+        return Err(blocked());
+      }
       Ok(PageExecOk {
         receipt: json!({
           "kind": "navigation",
           "transition": {
             "kind": "navigation",
             "waitedMs": started.elapsed().as_millis() as u64,
-            "before": before_url,
-            "after": after_url,
-            "documentChanged": nav_out.committed,
-            "readiness": if nav_out.ready { "ready" } else { "bounded" }
+            "before": before,
+            "after": final_url,
+            "documentChanged": target.doc_id.as_deref() != Some(doc_id.as_str()),
+            "readiness": "ready"
           }
         }),
-        observation: obs,
+        observation: result.get_mut("observation").filter(|v| v.is_object()).map(Value::take),
         doc_id,
-        metadata: meta,
+        metadata,
       })
-    }
+    }.await,
 
     "wait" => {
-      let cond_kind = command
-        .get("condition")
-        .and_then(|c| c.get("kind"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("delay");
-      if cond_kind == "delay" {
-        let ms = command
-          .get("condition")
-          .and_then(|c| c.get("durationMs"))
-          .and_then(|v| v.as_u64())
-          .or_else(|| command.get("durationMs").and_then(|v| v.as_u64()))
-          .unwrap_or(500)
-          .min(budget_ms.saturating_sub(500));
+      let delay = command["condition"]["kind"].as_str().unwrap_or("delay") == "delay";
+      if delay {
+        let ms = command["condition"]["durationMs"].as_u64()
+          .or_else(|| command["durationMs"].as_u64()).unwrap_or(500)
+          .min(remaining().saturating_sub(500));
         tokio::time::sleep(Duration::from_millis(ms)).await;
-        let info = run_page_driver_json(
-          &wv,
-          &json!({ "command": { "kind": "info" } }),
-          2500,
-        )
-        .await;
-        let (doc_id, meta) = match info {
-          Ok(v) => (
-            v.get("document")
-              .and_then(|s| s.as_str())
-              .map(ToString::to_string)
-              .unwrap_or_else(|| {
-                target
-                  .doc_id
-                  .clone()
-                  .unwrap_or_else(|| format!("doc_{}", Uuid::new_v4().simple()))
-              }),
-            v.get("metadata")
-              .cloned()
-              .unwrap_or_else(|| default_page_metadata(&target.url, &target.title)),
-          ),
-          Err(_) => (
-            target
-              .doc_id
-              .clone()
-              .unwrap_or_else(|| format!("doc_{}", Uuid::new_v4().simple())),
-            default_page_metadata(&target.url, &target.title),
-          ),
-        };
-        Ok(PageExecOk {
-          receipt: json!({ "kind": "wait", "matched": true, "document": doc_id }),
-          observation: None,
-          doc_id,
-          metadata: meta,
-        })
-      } else {
-        let max_wait = command
-          .get("timeoutMs")
-          .and_then(|v| v.as_u64())
-          .unwrap_or(4000)
-          .min(budget_ms.saturating_sub(500));
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(max_wait);
-        let mut matched = false;
-        let mut last_doc = target
-          .doc_id
-          .clone()
-          .unwrap_or_else(|| format!("doc_{}", Uuid::new_v4().simple()));
-        let mut last_meta = default_page_metadata(&target.url, &target.title);
-        loop {
-          if let Ok(res) = run_page_driver_json(
-            &wv,
-            &json!({ "command": command }),
-            2000,
-          )
-          .await
-          {
-            if let Some(d) = res.get("document").and_then(|v| v.as_str()) {
-              last_doc = d.to_string();
-            }
-            if res.get("metadata").is_some_and(|m| m.is_object()) {
-              last_meta = res["metadata"].clone();
-            }
-            if res.get("matched").and_then(|b| b.as_bool()) == Some(true) {
-              matched = true;
-              break;
+      }
+      let max_wait = command["timeoutMs"].as_u64().unwrap_or(4000).min(remaining());
+      let deadline = Instant::now() + Duration::from_millis(max_wait);
+      let env = if delay { json!({"command": {"kind":"info"}}) } else { json!({"command":command}) };
+      loop {
+        let response = run_page_driver_json(&wv, &env, remaining().min(2000)).await;
+        let timed_out = Instant::now() >= deadline || remaining() == 0;
+        if let Ok(mut v) = response {
+          if confirmed_document(&v, None) {
+            let matched = delay || v["matched"] == true;
+            if matched || timed_out {
+              let doc_id = v["document"].as_str().unwrap_or_default().to_owned();
+              break Ok(PageExecOk {
+                receipt: json!({ "kind":"wait", "matched":matched, "document":doc_id }),
+                observation: None,
+                doc_id,
+                metadata: v["metadata"].take(),
+              });
             }
           }
-          if tokio::time::Instant::now() >= deadline {
-            break;
-          }
-          tokio::time::sleep(Duration::from_millis(160)).await;
         }
-        Ok(PageExecOk {
-          receipt: json!({ "kind": "wait", "matched": matched, "document": last_doc }),
-          observation: None,
-          doc_id: last_doc,
-          metadata: last_meta,
-        })
+        if timed_out {
+          break Err(PageExecErr { code: "unavailable", detail: "等待页面就绪超时".into(), ambiguous: false });
+        }
+        tokio::time::sleep(Duration::from_millis(remaining().min(160))).await;
       }
     }
 
     _ => {
-      if matches!(cmd_kind, "observe" | "readPage" | "readElement") {
-        let cur = wv.url().ok().map(|u| u.to_string()).unwrap_or_default();
-        if !cur.is_empty() && cur != "about:blank" {
-          mgr
-            .record_native_muse_activity(&app, format!("{account_name}: 读取 {cur}"))
-            .await;
-        }
-      }
-      let env = json!({
-        "command": command,
-        "observeAfter": observe_after,
-      });
-      match run_page_driver_json(&wv, &env, budget_ms.clamp(2000, 12000)).await {
-        Ok(v) if v.get("ok").and_then(|b| b.as_bool()) == Some(true) => {
-          let receipt = v.get("receipt").cloned().unwrap_or(Value::Null);
-          let obs = v
-            .get("observation")
-            .cloned()
-            .filter(|o| o.is_object());
-          let doc = v
-            .get("document")
-            .and_then(|s| s.as_str())
-            .map(ToString::to_string)
-            .unwrap_or_else(|| {
-              target
-                .doc_id
-                .clone()
-                .unwrap_or_else(|| format!("doc_{}", Uuid::new_v4().simple()))
-            });
-          let meta = v
-            .get("metadata")
-            .cloned()
-            .unwrap_or_else(|| default_page_metadata(&target.url, &target.title));
-          let next_url = meta
-            .get("url")
-            .and_then(|s| s.as_str())
-            .unwrap_or("")
-            .to_string();
-          let next_title = meta
-            .get("title")
-            .and_then(|s| s.as_str())
-            .unwrap_or("")
-            .to_string();
-          if !next_url.is_empty() {
-            mgr.update_builtin_browser_tab_meta(&app, &target.tab_id, &next_url, &next_title);
-          }
+      let env = page_driver_envelope(command, &observe_after, target.doc_id.as_deref());
+      match run_page_driver_json(&wv, &env, remaining().min(12000)).await {
+        Ok(mut v) if confirmed_document(&v, None) => {
           Ok(PageExecOk {
-            receipt,
-            observation: obs,
-            doc_id: doc,
-            metadata: meta,
+            receipt: v.get_mut("receipt").map(Value::take).unwrap_or_default(),
+            observation: v.get_mut("observation").filter(|o| o.is_object()).map(Value::take),
+            doc_id: v["document"].as_str().unwrap_or_default().to_owned(),
+            metadata: v["metadata"].take(),
           })
         }
         Ok(v) => {
@@ -2586,20 +2389,20 @@ async fn handle_page_command(
     }) => {
       let owned_targets = {
         let mut st = state_arc.lock().await;
-        if let Some(t) = st.targets.get_mut(&target.target_id) {
-          t.doc_id = Some(doc_id.clone());
-          t.ready = true;
-          if let Some(u) = metadata.get("url").and_then(|s| s.as_str()) {
-            t.url = u.to_string();
+        let Some(t) = st.targets.get_mut(&target.target_id).filter(|t| t.same_view(&target)) else {
+          if is_mutating_page_command(cmd_kind) {
+            st.record_ambiguous_op(binding_id, &op_id);
+            return endpoint_error_payload(request_id, "ambiguous_mutation", true);
           }
-          if let Some(ttl) = metadata.get("title").and_then(|s| s.as_str()) {
-            if !ttl.is_empty() {
-              t.title = ttl.to_string();
-            }
-          }
-        }
+          return endpoint_error_payload(request_id, "stale_page", false);
+        };
+        t.accept_document(&doc_id, &metadata);
         st.targets_for_binding(binding_id)
       };
+      mgr.update_builtin_browser_tab_meta(
+        &app, &target.tab_id, &target.tab_label, metadata["url"].as_str().unwrap_or_default(),
+        metadata["title"].as_str().unwrap_or_default(),
+      );
       let effect_str = if is_mutating_page_command(cmd_kind) {
         "completed"
       } else {
@@ -2923,7 +2726,7 @@ pub(crate) fn spawn_native_muse_bridge_for_account(
         Ok(Some(v)) => v,
         Ok(None) => {
           session_mgr
-            .set_native_muse_connected(&app, &account_uuid, false, None)
+            .set_native_muse_connected(&app, &account_uuid, &cancel_rx, false, None)
             .await;
           if session_mgr.is_muse_account_authenticated(&account_uuid).await {
             backoff_secs = (backoff_secs * 2).min(15);
@@ -2937,7 +2740,7 @@ pub(crate) fn spawn_native_muse_bridge_for_account(
         }
         Err(proxy_err) => {
           session_mgr
-            .set_native_muse_connected(&app, &account_uuid, false, Some(proxy_err))
+            .set_native_muse_connected(&app, &account_uuid, &cancel_rx, false, Some(proxy_err))
             .await;
           tokio::select! {
             _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
@@ -2953,7 +2756,7 @@ pub(crate) fn spawn_native_muse_bridge_for_account(
         MuseExtensionConnectOutcome::Connected(c) => c,
         MuseExtensionConnectOutcome::NeedsAuth(msg) => {
           session_mgr
-            .set_native_muse_connected(&app, &account_uuid, false, Some(msg))
+            .set_native_muse_connected(&app, &account_uuid, &cancel_rx, false, Some(msg))
             .await;
           tokio::select! {
             _ = tokio::time::sleep(Duration::from_secs(60)) => {}
@@ -2963,7 +2766,7 @@ pub(crate) fn spawn_native_muse_bridge_for_account(
         }
         MuseExtensionConnectOutcome::Failed(msg) => {
           session_mgr
-            .set_native_muse_connected(&app, &account_uuid, false, Some(msg))
+            .set_native_muse_connected(&app, &account_uuid, &cancel_rx, false, Some(msg))
             .await;
           tokio::select! {
             _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
@@ -3025,7 +2828,7 @@ pub(crate) fn spawn_native_muse_bridge_for_account(
 
       if let Err(err) = handshake_res {
         session_mgr
-          .set_native_muse_connected(&app, &account_uuid, false, Some(err))
+          .set_native_muse_connected(&app, &account_uuid, &cancel_rx, false, Some(err))
           .await;
         tokio::select! {
           _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
@@ -3036,7 +2839,7 @@ pub(crate) fn spawn_native_muse_bridge_for_account(
       }
 
       session_mgr
-        .set_native_muse_connected(&app, &account_uuid, true, None)
+        .set_native_muse_connected(&app, &account_uuid, &cancel_rx, true, None)
         .await;
       let endpoint_state = Arc::new(Mutex::new(NativeEndpointState::new(
         app.clone(),
@@ -3178,7 +2981,7 @@ pub(crate) fn spawn_native_muse_bridge_for_account(
       );
       cleanup_endpoint_tabs(&endpoint_state).await;
       session_mgr
-        .set_native_muse_connected(&app, &account_uuid, false, session_err)
+        .set_native_muse_connected(&app, &account_uuid, &cancel_rx, false, session_err)
         .await;
 
       if *cancel_rx.borrow() {
@@ -3194,11 +2997,7 @@ pub(crate) fn spawn_native_muse_bridge_for_account(
       backoff_secs = (backoff_secs * 2).min(30);
     }
 
-    drop(cancel_rx);
-    session_mgr.cleanup_closed_native_bridge(&account_uuid).await;
-    session_mgr
-      .set_native_muse_connected(&app, &account_uuid, false, None)
-      .await;
+    session_mgr.cleanup_closed_native_bridge(&app, &account_uuid, &cancel_rx).await;
   });
 }
 
@@ -3296,10 +3095,76 @@ mod tests {
   }
 
   #[test]
+  fn navigation_needs_a_real_commit_and_a_document() {
+    let old = "https://example.test/before";
+    let next = "https://example.test/after";
+    let same = json!({"nonce":"current", "href":old});
+    assert!(!navigation_committed(&same, "current", old, None, false));
+    assert!(!navigation_committed(&same, "current", old, Some(next), false));
+    assert!(!navigation_committed(&json!({}), "current", old, None, true));
+    let changed = json!({"nonce":"current", "href":next});
+    assert!(navigation_committed(&changed, "current", old, None, false));
+    assert!(!navigation_committed(&changed, "current", old, None, true));
+    assert!(navigation_committed(&json!({"nonce":"", "href":old}), "current", old, None, true));
+    let blank = json!({"nonce":"", "href":"about:blank"});
+    assert!(!navigation_committed(&blank, "current", old, Some(next), false));
+    let mut info = json!({"ok":true, "metadata":{"url":"about:blank"}});
+    assert!(!confirmed_document(&info, None));
+    info["document"] = json!("doc_one");
+    assert!(!confirmed_document(&info, Some(next)));
+    assert!(confirmed_document(&info, Some("about:blank")));
+    info["metadata"]["url"] = json!(next);
+    assert!(confirmed_document(&info, Some(next)));
+    info["ok"] = json!(false);
+    assert!(!confirmed_document(&info, Some(next)));
+  }
+
+  #[test]
+  fn rebuilding_a_view_retires_the_old_page_reference() {
+    let mut target = NativeTarget {
+      target_id: "tab:1".into(), page_ref: "page_old".into(), tab_id: "tab_1".into(),
+      tab_label: "view_one".into(), browser_task_id: "task".into(), binding_id: "binding".into(),
+      url: "about:blank".into(), title: String::new(), doc_id: None, ready: false,
+    };
+    target.accept_document("doc_1", &json!({"url":"https://example.test/","title":"one"}));
+    assert!(target.ready);
+    let old = target.clone();
+    target.replace_view("view_two");
+    assert!(!target.ready && target.doc_id.is_none());
+    assert_ne!(old.page_ref, target.page_ref);
+    assert!(!target.same_view(&old));
+    assert_eq!(target.target_id, old.target_id);
+  }
+
+  #[tokio::test]
+  async fn expired_page_commands_do_not_run_after_queueing() {
+    let lock = Mutex::new(());
+    assert!(page_execution_guard(&lock, 0).await.is_none());
+    let first = lock.lock().await;
+    assert!(page_execution_guard(&lock, 5).await.is_none());
+    drop(first);
+    assert!(page_execution_guard(&lock, 100).await.is_some());
+  }
+
+  #[test]
+  fn warm_driver_avoids_resending_the_bootstrap() {
+    let envelope = page_driver_envelope(
+      &json!({"kind":"observe","scope":"viewport"}), &Value::Null, Some("doc_1"),
+    );
+    assert_eq!(envelope, json!({"command":{"kind":"observe","scope":"viewport"}}));
+    let guarded = page_driver_envelope(&json!({"kind":"fill"}), &json!({"scope":"viewport"}), Some("doc_1"));
+    assert_eq!(guarded["expectedDocument"], "doc_1");
+    assert_eq!(guarded["observeAfter"]["scope"], "viewport");
+    let cold = build_native_eval_script(&envelope, true);
+    let warm = build_native_eval_script(&envelope, false);
+    assert!(cold.contains(NATIVE_PAGE_JS));
+    assert!(!warm.contains(NATIVE_PAGE_JS));
+    assert!(warm.len() * 100 < cold.len());
+    println!("driver payload bytes: cold={} warm={}", cold.len(), warm.len());
+  }
+
+  #[test]
   fn native_page_driver_js_executes_under_node() {
-    if !std::path::Path::new("/Users/seve/.local/node/bin/node").exists() {
-      return;
-    }
     let test_js = r#"
       global.Element = function() {};
       global.KeyboardEvent = function(type, init) { this.type = type; Object.assign(this, init || {}); };
@@ -3382,8 +3247,17 @@ mod tests {
       };
       global.__capturedEvents = events;
     "#;
+    let envelope = json!({"command":{"kind":"info"}});
+    let initial = build_native_eval_script(&envelope, true);
+    let warm = build_native_eval_script(&envelope, false);
     let script = format!(
-      "{test_js}\n{NATIVE_PAGE_JS}\n\
+      "{test_js}\n\
+      if (({warm}) !== '[false]') process.exit(26);\n\
+      const initialDoc = JSON.parse({initial}).document;\n\
+      if (!initialDoc || JSON.parse({warm}).document !== initialDoc) process.exit(27);\n\
+      document.readyState = 'loading';\n\
+      if (JSON.parse({warm}).ok) process.exit(28);\n\
+      document.readyState = 'interactive';\n\
       const clk = window.__agentmeNativePageExec({{ command: {{ kind: 'click', element: {{ ref: 'el_missing' }} }} }});\n\
       if (clk.ok !== false || clk.code !== 'staleRef') process.exit(2);\n\
       const obs = window.__agentmeNativePageExec({{ command: {{ kind: 'observe', scope: 'viewport' }} }});\n\
@@ -3410,13 +3284,29 @@ mod tests {
       const pwFill = window.__agentmeNativePageExec({{ command: {{ kind: 'fill', element: {{ selector: '#pw-fill' }}, mode: 'append', value: '+new' }} }});\n\
       if (!pwFill.ok || pwFill.receipt.observedValue !== '[REDACTED]') process.exit(9);\n\
       const pwFillAt = window.__agentmeNativePageExec({{ command: {{ kind: 'fillAt', point: {{ x: 10, y: 10 }}, value: 'pin-888' }} }});\n\
-      if (!pwFillAt.ok || pwFillAt.receipt.observedValue !== '[REDACTED]') process.exit(10);"
+      if (!pwFillAt.ok || pwFillAt.receipt.observedValue !== '[REDACTED]') process.exit(10);\n\
+      const run = command => window.__agentmeNativePageExec({{ command }});\n\
+      global.document.activeElement = searchBox;\n\
+      const count = events.length;\n\
+      const missing = run({{kind:'press', target:{{kind:'element',element:{{ref:'gone'}}}},key:'Enter'}});\n\
+      if (missing.code !== 'staleRef' || count !== events.length) process.exit(16);\n\
+      const fill = {{kind:'fill',element:{{selector:'#box'}},value:'sample',submit:true}};\n\
+      if (run(fill).ok) process.exit(17);\n\
+      document.elementFromPoint = () => containerEl;\n\
+      if (run({{kind:'fillAt',point:{{x:1,y:1}},value:'sample'}}).ok || count !== events.length) process.exit(18);\n\
+      containerEl.isContentEditable = true;\n\
+      containerEl.dispatchEvent = () => true;\n\
+      if (run({{...fill,submit:false}}).receipt.observedValue !== 'sample') process.exit(19);\n\
+      containerEl.dispatchEvent = ev => {{ if (ev.type === 'input') containerEl.textContent = ''; return true; }};\n\
+      if (run(fill).ok) process.exit(20);"
     );
-    let status = std::process::Command::new("/Users/seve/.local/node/bin/node")
-      .arg("-e")
-      .arg(script)
-      .status()
-      .expect("run node");
+    use std::io::Write;
+    let mut node = std::process::Command::new("node")
+      .arg("-")
+      .stdin(std::process::Stdio::piped())
+      .spawn().expect("run node on PATH");
+    node.stdin.take().unwrap().write_all(script.as_bytes()).unwrap();
+    let status = node.wait().expect("wait for Node fixture");
     assert!(status.success(), "node exited with {:?}", status.code());
   }
 

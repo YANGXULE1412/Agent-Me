@@ -40,20 +40,61 @@ function exercise(run) {
   } catch (err) { document.body.dataset.result = err.message; }
 }
 
+function exerciseNative() {
+  const run = (command, expectedDocument) => window.__agentmeNativePageExec({ command, expectedDocument });
+  const check = (value, message) => { if (!value) throw new Error(message); };
+  try {
+    const info = run({ kind: "info" });
+    check(info.ok && info.metadata.url.startsWith("http://127.0.0.1:"), "Native page not ready");
+    const input = document.querySelector("input");
+    const search = { kind: "fill", element: { selector: "input" }, value: "native" };
+    check(!run(search, "expired").ok && !input.value, "Stale document accepted");
+    check(run(search, info.document).receipt.observedValue === "native", "Native input mismatch");
+    check(run({ kind: "click", element: { selector: "button" } }).ok, "Native click failed");
+    check(document.querySelector("output").textContent.startsWith("native Blue "), "Native click result missing");
+    const facts = run({ kind: "observe", scope: "viewport" }).observation.controlFacts;
+    const button = facts.find(x => x.role === "button");
+    check(button, "Native button missing");
+    const old = document.querySelector("button");
+    old.replaceWith(old.cloneNode(true));
+    input.focus();
+    let pressed = 0;
+    document.addEventListener("keydown", () => pressed++);
+    const result = run({ kind: "press", key: "Enter", target: {
+      kind: "element", element: { ref: button.reference, selector: "button" },
+    } });
+    check(result.code === "staleRef" && !pressed, "Stale button redirected a key press");
+    const rect = document.querySelector("button").getBoundingClientRect();
+    check(!run({ kind: "fillAt", point: { x: rect.x + 2, y: rect.y + 2 }, value: "wrong" }).ok,
+      "Filled a non-editable target");
+    check(input.value === "native", "Coordinate input was redirected to the previous field");
+    input.value = "";
+    document.body.dataset.native = "passed";
+  } catch (err) { document.body.dataset.native = err.message; }
+}
+
 test("the browser page reads, acts, and rejects sensitive or stale element targets", {
   skip: !process.env.AGENTME_TEST_BROWSER && "Set AGENTME_TEST_BROWSER to a local Chrome or Edge executable.",
   timeout: 30000,
 }, async t => {
+  const native = await readFile(new URL("../src-tauri/src/muse_native_page.js", import.meta.url), "utf8");
   const source = await readFile(new URL("../src-tauri/src/muse_browser_page.js", import.meta.url), "utf8");
   const html = `<!doctype html><title>Local fixture</title><style>body{font:16px system-ui}#lower{margin-top:100vh}</style>
     <input type="search" aria-label="Search"><input type="password" aria-label="Password" value="private-fixture-marker">
     <select aria-label="Colour"><option>Blue</option><option>Green</option></select>
     <button type="button">Generate</button><output>Ready</output><div hidden>offscreen-fixture-marker</div><div id="lower">Bottom row</div>
     <script src="/test.js"></script>`;
-  const script = `document.querySelector("button").onclick = () => {
+  const script = `${native}
+    document.addEventListener("DOMContentLoaded", () => {
+    const onGenerate = () => {
     document.querySelector("output").textContent = [document.querySelector("input").value,
       document.querySelector("select").value, crypto.randomUUID()].join(" ");
-  }; (${exercise})(${source});`;
+  };
+  document.querySelector("button").onclick = onGenerate;
+  (${exerciseNative})();
+  document.querySelector("button").onclick = onGenerate;
+  (${exercise})(${source});
+  });`;
   const server = createServer((req, res) => {
     const js = req.url === "/test.js";
     res.setHeader("Content-Type", js ? "text/javascript" : "text/html");
@@ -70,5 +111,6 @@ test("the browser page reads, acts, and rejects sensitive or stale element targe
     "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
     "--window-size=800,600", "--user-data-dir=" + profile, "--dump-dom", "http://127.0.0.1:" + server.address().port,
   ], { timeout: 20000 });
+  assert.equal(/<body[^>]*data-native="([^"]*)"/.exec(stdout)?.[1], "passed");
   assert.equal(/<body[^>]*data-result="([^"]*)"/.exec(stdout)?.[1], "passed");
 });

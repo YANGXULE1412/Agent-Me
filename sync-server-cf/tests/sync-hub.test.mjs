@@ -339,6 +339,27 @@ test("ALLOW_REGISTER=true enforces INVITE_CODE", async () => {
   assert.equal(good.status, 200);
 });
 
+test("device poll splits UTF-8 jobs within 32 KiB and preserves FIFO order", () => {
+  const hub = Object.create(SyncHubDO.prototype);
+  const jobs = Array.from({ length: 9 }, (_, i) => ({
+    id: String(i), action: "type", args: { text: "测".repeat(2000) }
+  }));
+  const slot = { queue: jobs.map(job => ({ job, resolve() {} })), inFlight: new Map() };
+  const legacy = hub.drainQueuedBrowserJobs(slot);
+  assert.equal(legacy.length, 4);
+  assert.ok(Buffer.byteLength(JSON.stringify({ jobs: legacy, job: legacy[0] })) <= 32768);
+  assert.equal(slot.inFlight.size, 4);
+  let compact;
+  slot.pollJobsOnly = true;
+  slot.pollResolve = batch => { compact = batch; };
+  hub.wakeBrowserShareSlot(slot);
+  assert.equal(compact.length, 5);
+  assert.ok(Buffer.byteLength(JSON.stringify({ jobs: compact })) <= 32768);
+  assert.deepEqual([...legacy, ...compact], jobs);
+  assert.equal(slot.inFlight.size, jobs.length);
+  assert.equal(slot.queue.length, 0);
+});
+
 test("browser relay registration, read-only MCP tools/list, and FIFO device turn execution", async () => {
   const { req } = createMockHarness({ ALLOW_REGISTER: "first_only" });
   const u1 = await (
@@ -358,7 +379,7 @@ test("browser relay registration, read-only MCP tools/list, and FIFO device turn
   const lease = crypto.randomUUID();
   const start = await req("POST", "/browser/device/start", {
     token: deviceKey,
-    json: { lease, account: crypto.randomUUID(), background: true, readOnly: true },
+    json: { lease, account: "acc-host", background: true, readOnly: true },
   });
   assert.equal(start.status, 200);
 
@@ -399,7 +420,7 @@ test("browser relay registration, read-only MCP tools/list, and FIFO device turn
   ).json();
   assert.equal(poll.job.action, "search");
   assert.equal(poll.job.args.query, "cloud sync");
-  assert.equal(poll.job.account, "builtin_muse");
+  assert.equal(poll.job.account, "acc-host");
 
   const done = await req("POST", "/browser/device/result", {
     token: deviceKey,
@@ -583,7 +604,7 @@ test("default /browser/mcp ignores generated sess_ session header as Muse caller
       json: { lease },
     })
   ).json();
-  assert.equal(poll.job.account, "builtin_muse");
+  assert.equal(poll.job.account, "acc-host");
 
   await req("POST", "/browser/device/result", {
     token: deviceKey,

@@ -187,7 +187,8 @@ impl SessionManager {
         .map(|t| t.url.clone())
         .unwrap_or_else(|| crate::builtin_browser::DEFAULT_BUILTIN_BROWSER_URL.to_string()),
       title: active_tab.map(|t| t.title.clone()).unwrap_or_default(),
-      ready: active_tab.is_some() && locked.builtin_browser_proxy_blocked_error.is_none(),
+      ready: active_tab.is_some_and(|t| !locked.builtin_browser_discarded_tabs.contains_key(&t.id))
+        && locked.builtin_browser_proxy_blocked_error.is_none(),
       active_tab_id: active_tab.map(|t| t.id.clone()).unwrap_or_default(),
       tabs,
       proxy_mode: locked.store.settings.builtin_browser_proxy_mode.clone(),
@@ -217,6 +218,8 @@ impl SessionManager {
     let old_tabs = std::mem::take(&mut locked.builtin_browser_tabs);
     let mut closed_labels = Vec::with_capacity(old_tabs.len());
     for tab in old_tabs {
+      Self::forget_muse_tab(locked, &tab.id);
+      Self::forget_plugin_tab_locked(locked, &tab.id);
       closed_labels.push(tab.label);
       if !locked
         .builtin_browser_blocked_tabs
@@ -463,80 +466,74 @@ impl SessionManager {
   }
 
   #[cfg(desktop)]
+  pub(super) fn apply_tab_meta(
+    tab: &mut BuiltinBrowserTabEntry,
+    label: &str,
+    url: &str,
+    title: &str,
+  ) -> bool {
+    // Rebuilding the backing view keeps the tab id, but retires the old callbacks.
+    if tab.label != label {
+      return false;
+    }
+    let changed_url = !url.is_empty() && tab.url != url;
+    let title = if url == "about:blank" { "新标签页" } else { title };
+    let changed_title = !title.is_empty() && tab.title != title;
+    if changed_url {
+      tab.url = url.to_owned();
+    }
+    if changed_title {
+      tab.title = title.to_owned();
+    }
+    changed_url || changed_title
+  }
+
+  #[cfg(desktop)]
   pub(crate) fn update_builtin_browser_tab_meta(
     self: &Arc<Self>,
     app: &AppHandle,
     tab_id: &str,
+    label: &str,
     url: &str,
     title: &str,
   ) {
-    let clean_url = url.trim();
-    let clean_title = title.trim();
+    let update = |locked: &mut InnerState, id: &str, label: &str, url: &str, title: &str| {
+      let Some(tab) = locked.builtin_browser_tabs.iter_mut().find(|t| t.id == id) else {
+        return None;
+      };
+      if !Self::apply_tab_meta(tab, label, url, title) {
+        return None;
+      }
+      Some((
+        locked.builtin_browser_active_tab_id.as_deref() == Some(id),
+        Self::builtin_browser_state_from_locked(locked),
+      ))
+    };
+    let emit = |app: &AppHandle, state: Option<(bool, crate::builtin_browser::BuiltinBrowserState)>| {
+      let Some((active, bb_state)) = state else { return };
+      Self::emit_to_shell(app, "builtin-browser-state", &bb_state);
+      if active {
+        Self::emit_to_shell(app, "builtin-browser-nav", &crate::builtin_browser::BuiltinBrowserNavEvent {
+          url: bb_state.url,
+          title: bb_state.title,
+        });
+      }
+    };
+    let (url, title) = (url.trim(), title.trim());
     if let Ok(mut locked) = self.inner.try_lock() {
-      let mut is_active = false;
-      let active_id = locked.builtin_browser_active_tab_id.clone();
-      if let Some(tab) = locked
-        .builtin_browser_tabs
-        .iter_mut()
-        .find(|t| t.id == tab_id)
-      {
-        if !clean_url.is_empty() && clean_url != "about:blank" {
-          tab.url = clean_url.to_string();
-        }
-        if !clean_title.is_empty() {
-          tab.title = clean_title.to_string();
-        }
-        is_active = active_id.as_deref() == Some(tab.id.as_str());
-      }
-      let bb_state = Self::builtin_browser_state_from_locked(&locked);
-      let _ = app.emit_to("manager", "builtin-browser-state", &bb_state);
-      if is_active {
-        let _ = app.emit_to(
-          "manager",
-          "builtin-browser-nav",
-          crate::builtin_browser::BuiltinBrowserNavEvent {
-            url: bb_state.url,
-            title: bb_state.title,
-          },
-        );
-      }
+      let state = update(&mut locked, tab_id, label, url, title);
+      drop(locked);
+      emit(app, state);
       return;
     }
-
     let mgr = Arc::clone(self);
-    let app_c = app.clone();
-    let tid = tab_id.to_string();
-    let u = clean_url.to_string();
-    let t = clean_title.to_string();
+    let app = app.clone();
+    let (id, label, url, title) = (tab_id.to_owned(), label.to_owned(), url.to_owned(), title.to_owned());
     tauri::async_runtime::spawn(async move {
-      let (emit_nav, bb_state) = {
-        let mut locked = mgr.inner.lock().await;
-        let active_id = locked.builtin_browser_active_tab_id.clone();
-        let mut is_active = false;
-        if let Some(tab) = locked.builtin_browser_tabs.iter_mut().find(|x| x.id == tid) {
-          if !u.is_empty() && u != "about:blank" {
-            tab.url = u;
-          }
-          if !t.is_empty() {
-            tab.title = t;
-          }
-          if active_id.as_deref() == Some(tab.id.as_str()) {
-            is_active = true;
-          }
-        }
-        (is_active, SessionManager::builtin_browser_state_from_locked(&locked))
-      };
-      let _ = app_c.emit_to("manager", "builtin-browser-state", &bb_state);
-      if emit_nav {
-        let _ = app_c.emit_to(
-          "manager",
-          "builtin-browser-nav",
-          crate::builtin_browser::BuiltinBrowserNavEvent {
-            url: bb_state.url,
-            title: bb_state.title,
-          },
-        );
-      }
+      let mut locked = mgr.inner.lock().await;
+      let state = update(&mut locked, &id, &label, &url, &title);
+      drop(locked);
+      emit(&app, state);
     });
   }
 
@@ -837,6 +834,7 @@ impl SessionManager {
         return WindowsBuiltinRebuildOutcome::Superseded;
       }
       locked.builtin_browser_tabs = rebuilt;
+      locked.builtin_browser_discarded_tabs.clear();
       Self::migrate_muse_tab_labels_locked(&mut locked, &migrated_labels);
       for failed_tid in &failed_tab_ids {
         Self::forget_muse_tab(&mut locked, failed_tid);
@@ -926,6 +924,7 @@ impl SessionManager {
     height: f64,
     url: Option<String>,
     direct_control: Option<bool>,
+    auto_control: Option<bool>,
   ) -> Result<crate::builtin_browser::BuiltinBrowserState, String> {
     let (app_data_dir, need_create_tab, existing_active_label, proxy_url, zoom_factor, skip_noop) = {
       let mut locked = self.inner.lock().await;
@@ -949,6 +948,7 @@ impl SessionManager {
       };
       let is_noop = url.is_none()
         && direct_control.is_none()
+        && auto_control.is_none()
         && visible == prev_visible
         && same_rect
         && (!visible
@@ -961,6 +961,7 @@ impl SessionManager {
       }
       if let Some(dc) = direct_control {
         locked.builtin_browser_direct_control = dc;
+        locked.builtin_browser_auto_control = auto_control.unwrap_or(true);
       }
       locked.builtin_browser_visible = visible;
       locked.builtin_browser_rect = if visible && width > 40.0 && height > 40.0 {
@@ -1235,7 +1236,7 @@ impl SessionManager {
     };
     let (px, py, pw, ph) = rect.unwrap_or((420.0, 52.0, 760.0, 680.0));
     self
-      .set_builtin_browser_layout(app, true, px, py, pw, ph, Some(normalized), None)
+      .set_builtin_browser_layout(app, true, px, py, pw, ph, Some(normalized), None, None)
       .await
   }
 
@@ -1408,6 +1409,9 @@ impl SessionManager {
           }
           if !locked.builtin_browser_tabs.iter().any(|t| t.id == tid) {
             return Err("目标标签页已关闭".to_string());
+          }
+          if let Some(status @ DiscardedTab::Failed) = locked.builtin_browser_discarded_tabs.get_mut(tid) {
+            *status = DiscardedTab::Idle;
           }
           if let Some((lease, _)) = muse {
             Self::set_muse_active_tab(&mut locked, lease, tid);
@@ -1591,7 +1595,11 @@ impl SessionManager {
 
   #[cfg(desktop)]
   pub(super) fn forget_plugin_tab_locked(locked: &mut InnerState, tab_id: &str) {
+    crate::muse_native_bridge::forget_native_tab(tab_id);
+    locked.builtin_browser_discarded_tabs.remove(tab_id);
+    locked.builtin_browser_tab_last_active_ms.remove(tab_id);
     let rt = &mut locked.muse_plugin_state;
+    rt.observations.retain(|_, (id, _)| id != tab_id);
     rt.tab_last_used_ms.remove(tab_id);
     for list in rt.caller_tabs.values_mut() {
       list.retain(|t| t != tab_id);
@@ -1629,8 +1637,6 @@ impl SessionManager {
       let removed = locked.builtin_browser_tabs.remove(pos);
       Self::forget_muse_tab(&mut locked, &removed.id);
       Self::forget_plugin_tab_locked(&mut locked, &removed.id);
-      locked.builtin_browser_discarded_tabs.remove(&removed.id);
-      locked.builtin_browser_tab_last_active_ms.remove(&removed.id);
       if locked.builtin_browser_active_tab_id.as_deref() == Some(removed.id.as_str()) {
         let next_idx = pos.min(locked.builtin_browser_tabs.len().saturating_sub(1));
         locked.builtin_browser_active_tab_id = locked
@@ -1658,7 +1664,7 @@ impl SessionManager {
   pub(super) fn pick_discardable_builtin_tabs(
     tabs: &[(String, String, String)],
     active_tab_id: Option<&str>,
-    already_discarded: &HashSet<String>,
+    already_discarded: &HashMap<String, DiscardedTab>,
     protected: &HashSet<String>,
     last_active_ms: &HashMap<String, u64>,
     now: u64,
@@ -1668,7 +1674,7 @@ impl SessionManager {
       .iter()
       .filter(|(id, _, url)| {
         Some(id.as_str()) != active_tab_id
-          && !already_discarded.contains(id)
+          && !already_discarded.contains_key(id)
           && !protected.contains(id)
           && (url.starts_with("http://") || url.starts_with("https://"))
       })
@@ -1739,7 +1745,7 @@ impl SessionManager {
         let _ = wv.hide();
         let _ = wv.close();
       }
-      locked.builtin_browser_discarded_tabs.insert(id.clone());
+      locked.builtin_browser_discarded_tabs.insert(id.clone(), DiscardedTab::Idle);
     }
     victims.len()
   }
@@ -1758,22 +1764,39 @@ impl SessionManager {
     let _ = app.emit_to("manager", "builtin-browser-state", &st);
   }
 
-  /// 重新加载已卸载的标签：用新的视图标签名创建网页（旧视图已关闭），标签 ID 不变。
-  /// 失败时不再标记为已卸载，避免每次布局都重试。
+  #[cfg(desktop)]
+  async fn mark_tab_restore_failed(&self, app: &AppHandle, tab: &BuiltinBrowserTabEntry) {
+    let (snapshot, state) = {
+      let mut locked = self.inner.lock().await;
+      if !locked.builtin_browser_tabs.iter().any(|t| t.id == tab.id && t.label == tab.label)
+        || locked.builtin_browser_discarded_tabs.get(&tab.id) != Some(&DiscardedTab::Restoring)
+      {
+        return;
+      }
+      locked.builtin_browser_discarded_tabs.insert(tab.id.clone(), DiscardedTab::Failed);
+      locked.notice = Some("恢复网页失败，请检查网络后再次点击该标签页重试".into());
+      (Self::snapshot_from_locked(&locked), Self::builtin_browser_state_from_locked(&locked))
+    };
+    self.emit_snapshot(app, &snapshot);
+    Self::emit_to_shell(app, "builtin-browser-state", &state);
+  }
+
+  /// 标签 ID 不变。失败后只在用户再次选择时重试，避免每次布局都重新创建视图。
   #[cfg(desktop)]
   pub(super) async fn restore_discarded_builtin_tab(self: &Arc<Self>, app: &AppHandle, tab_id: String) {
     let prep = {
       let mut locked = self.inner.lock().await;
-      if !locked.builtin_browser_discarded_tabs.remove(&tab_id) {
+      if locked.builtin_browser_discarded_tabs.get(&tab_id) != Some(&DiscardedTab::Idle) {
         return;
       }
       let Some(tab) = locked.builtin_browser_tabs.iter().find(|t| t.id == tab_id).cloned() else {
         return;
       };
       if app.get_webview(&tab.label).is_some() {
-        // 期间已被重建（例如 Windows 改代理时重建全部标签），无需再加载。
+        locked.builtin_browser_discarded_tabs.remove(&tab_id);
         return;
       }
+      locked.builtin_browser_discarded_tabs.insert(tab_id.clone(), DiscardedTab::Restoring);
       let seq = locked.builtin_browser_next_tab_seq.max(1);
       locked.builtin_browser_next_tab_seq = seq + 1;
       let (px, py, pw, ph) = locked
@@ -1790,8 +1813,8 @@ impl SessionManager {
     let (tab, new_label, (px, py, pw, ph), dir, zoom) = prep;
     let proxy = match self.ensure_builtin_browser_route_unblocked(app).await {
       Ok(p) => p,
-      Err(err) => {
-        eprintln!("[memory] restore tab {tab_id} blocked: {err}");
+      Err(_) => {
+        self.mark_tab_restore_failed(app, &tab).await;
         return;
       }
     };
@@ -1807,13 +1830,13 @@ impl SessionManager {
       zoom,
     )
     .await;
-    if let Err(err) = created {
-      eprintln!("[memory] restore tab {tab_id} failed: {err}");
+    if created.is_err() {
+      self.mark_tab_restore_failed(app, &tab).await;
       return;
     }
     let st = {
       let mut locked = self.inner.lock().await;
-      let Some(entry) = locked.builtin_browser_tabs.iter_mut().find(|t| t.id == tab_id) else {
+      let Some(entry) = locked.builtin_browser_tabs.iter_mut().find(|t| t.id == tab_id && t.label == tab.label) else {
         drop(locked);
         if let Some(wv) = app.get_webview(&new_label) {
           let _ = wv.close();
@@ -1821,6 +1844,7 @@ impl SessionManager {
         return;
       };
       entry.label = new_label;
+      locked.builtin_browser_discarded_tabs.remove(&tab_id);
       locked.builtin_browser_tab_last_active_ms.insert(tab_id, now_ms());
       locked.builtin_browser_applied_proxy = proxy.as_ref().map(|u| u.to_string());
       Self::apply_desktop_layout_locked(app, &locked);
@@ -2048,6 +2072,11 @@ impl SessionManager {
 
     let wv = {
       let mut locked = self.inner.lock().await;
+      if !locked.builtin_browser_tabs.iter().any(|t| t.id == new_id && t.label == new_label) {
+        drop(locked);
+        Self::close_webview_labels(app, &[new_label]);
+        return Err("新建标签页已关闭或重建".into());
+      }
       let now_ms_val = super::now_ms();
       let rt = &mut locked.muse_plugin_state;
       let list = rt.caller_tabs.entry(caller_id.to_string()).or_default();

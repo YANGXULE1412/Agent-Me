@@ -17,7 +17,7 @@ import {
 } from "../utils/accountHelpers";
 import { renderMessageTextWithMentions } from "../utils/markdown";
 import { formatCookieExpiry } from "../utils/quota";
-import { renderRoutePickerTrigger } from "./routePicker";
+import { isDesktopOnlyRoute, renderRoutePickerTrigger } from "./routePicker";
 
 export function renderAddRenameModalHtml(
   state: ManagerSnapshot,
@@ -56,6 +56,8 @@ export function renderAddRenameModalHtml(
     ? (pools.find((pl) => pl.id === accountModal.proxyPoolIdDraft) ?? null)
     : null;
   const rawPinnedNodeId = (accountModal.proxyPoolNodeIdDraft ?? "").trim();
+  const mobile = isMobilePlatform(platform);
+  const desktopOnly = mobile && isDesktopOnlyRoute(selectedPool, rawPinnedNodeId, modal.proxyViaRelayDraft);
   const pinnedNodeValid =
     !selectedPool ||
     !rawPinnedNodeId ||
@@ -90,6 +92,7 @@ export function renderAddRenameModalHtml(
                 id: "modal-unified-route-select",
                 kind: "account-modal",
                 currentValue: unifiedRouteValue,
+                mobile,
                 pools,
                 nodeLatencyMap: poolsNodeLatencyMap,
                 directLabel: t("直连（跟随系统）"),
@@ -98,13 +101,14 @@ export function renderAddRenameModalHtml(
                 disabled: saving || proxyTesting,
                 extraClass: "modal-input modal-select",
               })}
-              ${!creating && hasSessionTemplate ? `<button id="proxy-rotate-session-btn" class="btn mini-test-btn" type="button" ${saving || proxyTesting || proxyRotating ? "disabled" : ""}>${proxyRotating ? t("切换中...") : t("换 IP")}</button>` : ""}
-              <button id="proxy-test-btn" class="btn mini-test-btn" type="button" ${saving || proxyTesting || proxyRotating ? "disabled" : ""}>${proxyTesting ? t("探测中...") : t("测速查IP")}</button>
+              ${!desktopOnly && !creating && hasSessionTemplate ? `<button id="proxy-rotate-session-btn" class="btn mini-test-btn" type="button" ${saving || proxyTesting || proxyRotating ? "disabled" : ""}>${proxyRotating ? t("切换中...") : t("换 IP")}</button>` : ""}
+              <button id="proxy-test-btn" class="btn mini-test-btn" type="button" ${desktopOnly || saving || proxyTesting || proxyRotating ? "disabled" : ""}>${proxyTesting ? t("探测中...") : t("测速查IP")}</button>
             </div>
+            ${desktopOnly ? `<div class="modal-hint" role="status">${tHtml("此线路仅支持桌面端。当前配置会保留，若要在手机使用，请选择手动代理或直连。")}</div>` : ""}
             ${
               isCustomProxy
                 ? `
-                  <input id="modal-proxy-input" class="modal-input" maxlength="512" placeholder="${tHtml("http://127.0.0.1:7890 或 socks5://user:pass@ip:port")}" value="${escapeHtml(modal.proxyDraft)}" autocomplete="off" spellcheck="false" ${saving ? "disabled" : ""} />
+                  <input id="modal-proxy-input" class="modal-input" maxlength="512" placeholder="${tHtml("http://127.0.0.1:7890 或 socks5://user:pass@ip:port")}" value="${escapeHtml(modal.proxyDraft)}" autocomplete="off" spellcheck="false" ${saving || desktopOnly ? "disabled" : ""} />
                   ${
                     !isMobilePlatform(state.platform)
                       ? `
@@ -117,7 +121,7 @@ export function renderAddRenameModalHtml(
                   }
                 `
                 : pools.length === 0
-                  ? `<div class="modal-hint">${tHtml("暂无已导入节点，可先在「代理池」导入 Clash 订阅或配置")}</div>`
+                  ? `<div class="modal-hint">${mobile ? tHtml("手机可使用手动代理或直连。") : tHtml("暂无已导入节点，可先在「代理池」导入 Clash 订阅或配置")}</div>`
                   : ""
             }
             ${testRes ? `<div id="proxy-test-result" class="proxy-test-box ${testRes.ok ? "ok" : "err"}">${escapeHtml(redactProxyCredentialsInText(testRes.message))}</div>` : ""}

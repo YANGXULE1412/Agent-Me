@@ -17,6 +17,19 @@ const SUPPORTED_PROTOCOLS: [&str; 3] = ["2025-11-25", "2025-06-18", "2025-03-26"
 const SHARE_IDLE_EXPIRY_MS: u64 = 35_000;
 const LATE_IN_FLIGHT_RETENTION_MS: u64 = 300_000;
 const MAX_LATE_IN_FLIGHT_TOMBSTONES: usize = 128;
+const MAX_POLL_BYTES: usize = 32 * 1024;
+
+// Legacy desktops also expect a copy of the first job in "job".
+fn poll_response(jobs: Vec<Value>, jobs_only: bool) -> Response {
+  #[derive(serde::Serialize)]
+  struct Poll<'a> {
+    jobs: &'a [Value],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    job: Option<&'a Value>,
+  }
+  let first = (!jobs_only).then(|| jobs.first().unwrap_or(&Value::Null));
+  Json(Poll { jobs: &jobs, job: first }).into_response()
+}
 
 struct QueuedBrowserCall {
   id: String,
@@ -37,7 +50,12 @@ pub struct BrowserShareSlot {
   last_seen_ms: u64,
   in_flight: HashMap<String, InFlightBrowserCall>,
   queue: VecDeque<QueuedBrowserCall>,
-  poll_waiter: Option<oneshot::Sender<Vec<Value>>>,
+  poll_waiter: Option<PendingPoll>,
+}
+
+struct PendingPoll {
+  tx: oneshot::Sender<Vec<Value>>,
+  jobs_only: bool,
 }
 
 impl BrowserShareSlot {
@@ -68,10 +86,22 @@ impl BrowserShareSlot {
     }
   }
 
-  fn drain_queued_jobs(&mut self, now: u64) -> Vec<Value> {
+  fn drain_queued_jobs(&mut self, now: u64, jobs_only: bool) -> Vec<Value> {
     self.prune_stale_in_flight(now);
     let mut batch = Vec::new();
+    let mut bytes = if jobs_only { br#"{"jobs":[]}"#.len() } else { br#"{"jobs":[],"job":}"#.len() };
     while let Some(call) = self.queue.pop_front() {
+      let size = call.job.to_string().len();
+      let cost = size + if !batch.is_empty() { 1 } else if jobs_only { 0 } else { size };
+      if bytes + cost > MAX_POLL_BYTES {
+        if batch.is_empty() {
+          let _ = call.tx.send((true, "Browser command exceeds the device response limit.".into()));
+          continue;
+        }
+        self.queue.push_front(call);
+        break;
+      }
+      bytes += cost;
       batch.push(call.job);
       self.in_flight.insert(
         call.id,
@@ -86,8 +116,11 @@ impl BrowserShareSlot {
 
   fn wake(&mut self, now: u64) {
     if !self.queue.is_empty() {
-      if let Some(tx) = self.poll_waiter.take() {
-        let batch = self.drain_queued_jobs(now);
+      if let Some(PendingPoll { tx, jobs_only }) = self.poll_waiter.take() {
+        if tx.is_closed() {
+          return;
+        }
+        let batch = self.drain_queued_jobs(now, jobs_only);
         let _ = tx.send(batch);
       }
     }
@@ -104,7 +137,7 @@ impl BrowserShareSlot {
       let _ = item.tx.send((true, msg.clone()));
     }
     if let Some(waiter) = self.poll_waiter.take() {
-      let _ = waiter.send(Vec::new());
+      let _ = waiter.tx.send(Vec::new());
     }
   }
 }
@@ -539,6 +572,7 @@ pub async fn device_poll_handler(
   let Some(lease) = body.get("lease").and_then(Value::as_str) else {
     return StatusCode::BAD_REQUEST.into_response();
   };
+  let jobs_only = body.get("jobsOnly").and_then(Value::as_bool) == Some(true);
   let rx = {
     let mut guard = state.browser_relay.slots.lock().await;
     let Some(slot) = guard.get_mut(&pairing.user_id) else {
@@ -548,16 +582,16 @@ pub async fn device_poll_handler(
       return StatusCode::GONE.into_response();
     }
     slot.last_seen_ms = now_ms();
-    if slot.poll_waiter.is_some() {
+    if slot.poll_waiter.as_ref().is_some_and(|waiter| !waiter.tx.is_closed()) {
       return StatusCode::CONFLICT.into_response();
     }
     if !slot.queue.is_empty() {
-      let batch = slot.drain_queued_jobs(now_ms());
-      let first = batch.first().cloned().unwrap_or(Value::Null);
-      return Json(json!({ "jobs": batch, "job": first })).into_response();
+      let batch = slot.drain_queued_jobs(now_ms(), jobs_only);
+      drop(guard);
+      return poll_response(batch, jobs_only);
     }
     let (tx, rx) = oneshot::channel();
-    slot.poll_waiter = Some(tx);
+    slot.poll_waiter = Some(PendingPoll { tx, jobs_only });
     rx
   };
 
@@ -566,15 +600,14 @@ pub async fn device_poll_handler(
     _ => {
       let mut guard = state.browser_relay.slots.lock().await;
       if let Some(slot) = guard.get_mut(&pairing.user_id) {
-        if slot.lease_id == lease {
+        if slot.lease_id == lease && slot.poll_waiter.as_ref().is_some_and(|waiter| waiter.tx.is_closed()) {
           slot.poll_waiter = None;
         }
       }
       Vec::new()
     }
   };
-  let first = batch.first().cloned().unwrap_or(Value::Null);
-  Json(json!({ "jobs": batch, "job": first })).into_response()
+  poll_response(batch, jobs_only)
 }
 
 pub async fn device_result_handler(
@@ -801,13 +834,9 @@ async fn muse_mcp_inner(
     Json(json!({ "jsonrpc": "2.0", "id": rpc_id, "error": { "code": code, "message": message } })).into_response()
   };
 
-  let (eff_read_only, eff_bg) = {
+  let eff_read_only = {
     let guard = state.browser_relay.slots.lock().await;
-    if let Some(slot) = guard.get(&pairing.user_id) {
-      (slot.read_only, slot.background)
-    } else {
-      (pairing.read_only, pairing.background)
-    }
+    guard.get(&pairing.user_id).map_or(pairing.read_only, |slot| slot.read_only)
   };
 
   match method {
@@ -884,13 +913,7 @@ async fn muse_mcp_inner(
         let caller_id = if let Some(bound) = pairing.member_account.as_deref() {
           bound.to_string()
         } else {
-          path_caller.unwrap_or_else(|| {
-            if eff_bg {
-              "builtin_muse".to_string()
-            } else {
-              slot.host_account.clone()
-            }
-          })
+          path_caller.unwrap_or_else(|| slot.host_account.clone())
         };
         let job = json!({ "id": job_id, "action": action, "args": args, "account": caller_id });
         let call = QueuedBrowserCall {
@@ -931,6 +954,37 @@ async fn muse_mcp_inner(
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[tokio::test]
+  async fn poll_limits_serialized_bytes_and_retains_the_remaining_fifo() {
+    let mut slots = HashMap::new();
+    start_or_replace_slot(&mut slots, "u", "lease", "acc".into(), true, false, 0);
+    let slot = slots.get_mut("u").unwrap();
+    for i in 0..9 {
+      let (tx, _) = oneshot::channel();
+      let id = i.to_string();
+      let job = json!({"id":id, "action":"type", "args":{"text":"测".repeat(2000)}});
+      slot.queue.push_back(QueuedBrowserCall { id, job, tx });
+    }
+    for (i, jobs_only) in [false, true].into_iter().enumerate() {
+      let jobs = if jobs_only {
+        let (tx, rx) = oneshot::channel();
+        slot.poll_waiter = Some(PendingPoll { tx, jobs_only });
+        slot.wake(1);
+        rx.await.unwrap()
+      } else {
+        slot.drain_queued_jobs(1, jobs_only)
+      };
+      assert_eq!(jobs.len(), if jobs_only { 5 } else { 4 });
+      let res = poll_response(jobs, jobs_only);
+      let body = axum::body::to_bytes(res.into_body(), MAX_POLL_BYTES).await.unwrap();
+      let payload: Value = serde_json::from_slice(&body).unwrap();
+      assert_eq!(payload["jobs"][0]["id"], (i * 4).to_string());
+      assert_eq!(payload.get("job").is_none(), jobs_only);
+      assert_eq!(slot.queue.len() + slot.in_flight.len(), 9);
+    }
+    assert!(slot.queue.is_empty());
+  }
 
   #[test]
   fn start_replaces_expired_slot_with_new_lease() {

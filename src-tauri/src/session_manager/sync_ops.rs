@@ -181,12 +181,17 @@ impl SessionManager {
       crate::protocol_dot::DotOAuthCredentials,
     > = std::collections::BTreeMap::new();
     let mut cookie_account_count = 0usize;
-    let profiles_root = {
+    let (profiles_root, clearing) = {
       let locked = self.inner.lock().await;
-      locked.app_data_dir.join("profiles")
+      let clearing: HashSet<_> = locked.store.pending_login_clear.iter()
+        .chain(&locked.store.pending_cleanup).map(|key| key.uuid.clone()).collect();
+      (locked.app_data_dir.join("profiles"), clearing)
     };
 
     for acc in &accounts {
+      if clearing.contains(&acc.uuid) {
+        continue;
+      }
       let Some(spec) = resolve_provider(&acc.provider_id) else {
         continue;
       };
@@ -304,12 +309,64 @@ impl SessionManager {
     Ok((payload, cookie_account_count))
   }
 
+  pub(super) fn merge_synced_pool(existing: &mut ProxyPool, incoming: ProxyPool) -> bool {
+    if incoming.updated_at_ms > existing.updated_at_ms {
+      *existing = incoming;
+      return true;
+    }
+    if incoming.updated_at_ms < existing.updated_at_ms {
+      return false;
+    }
+
+    // Raw TCP legitimately has no transport. Only repair explicitly unsupported legacy XHTTP.
+    let legacy = existing.updated_at_ms == 0;
+    let mut changed = false;
+    if legacy {
+      let mut known: HashSet<_> = existing.proxies.iter().cloned().collect();
+      for proxy in incoming.proxies {
+        if known.insert(proxy.clone()) {
+          existing.proxies.push(proxy);
+          changed = true;
+        }
+      }
+    }
+    if incoming.subscription_nodes.is_empty()
+      || (!legacy && !existing.subscription_nodes.iter().any(|n| n.unsupported.is_some()))
+    {
+      return changed;
+    }
+    let mut by_id: HashMap<_, _> = existing.subscription_nodes.iter().enumerate()
+      .map(|(idx, node)| (node.id.clone(), idx)).collect();
+    for mut node in incoming.subscription_nodes {
+      if let Some(&idx) = by_id.get(&node.id) {
+        let local = &mut existing.subscription_nodes[idx];
+        if local.outbound.get("transport").is_none()
+          && local.unsupported.as_deref().is_some_and(|reason| {
+            matches!(reason, "暂不支持 XHTTP 传输" | "暂不支持 SPLITHTTP 传输")
+          })
+          && crate::singbox_sidecar::is_xray_node(&node)
+          && node.unsupported.is_none()
+        {
+          node.enabled = local.enabled;
+          *local = node;
+          changed = true;
+        }
+      } else if legacy {
+        by_id.insert(node.id.clone(), existing.subscription_nodes.len());
+        existing.subscription_nodes.push(node);
+        changed = true;
+      }
+    }
+    changed
+  }
+
   pub(super) async fn apply_sync_bundle(
     self: &Arc<Self>,
     app: &AppHandle,
     payload: crate::sync_bundle::SyncBundlePayload,
     include_proxy: bool,
   ) -> Result<ImportSyncBundleResponse, String> {
+    let profile_guard = self.profile_mutation_lock.lock().await;
     let mut added_accounts = 0usize;
     let mut updated_accounts = 0usize;
     let mut merged_groups = 0usize;
@@ -321,36 +378,6 @@ impl SessionManager {
     let mut invalid_pinned_warnings: Vec<String> = Vec::new();
     let mut keep_ready_conflicts: Vec<String> = Vec::new();
     let mut proxy_changed_keys: Vec<AccountKey> = Vec::new();
-    let incoming_payload = payload;
-    let incoming_relay_proxy = incoming_payload.relay_proxy.clone();
-    let incoming_accounts_count = incoming_payload.accounts.len();
-    let incoming_proxy_pools = incoming_payload.proxy_pools;
-    let incoming_accounts = incoming_payload.accounts;
-    let incoming_account_cookies = incoming_payload.account_cookies;
-    let incoming_dot_oauth_credentials = incoming_payload.dot_oauth_credentials;
-    let incoming_group_chats = incoming_payload.group_chats;
-    let incoming_external_agents = incoming_payload.external_agents;
-    let incoming_cue_direct_chats = incoming_payload.cue_direct_chats;
-    let incoming_custom_providers = incoming_payload.custom_providers;
-    let incoming_prompt_templates = incoming_payload.prompt_templates;
-    let incoming_notes = incoming_payload.notes;
-    let payload = crate::sync_bundle::SyncBundlePayload {
-      schema_version: incoming_payload.schema_version,
-      exported_at_ms: incoming_payload.exported_at_ms,
-      source_platform: incoming_payload.source_platform,
-      accounts: incoming_accounts,
-      account_cookies: incoming_account_cookies,
-      dot_oauth_credentials: incoming_dot_oauth_credentials,
-      group_chats: incoming_group_chats,
-      external_agents: incoming_external_agents,
-      cue_direct_chats: incoming_cue_direct_chats,
-      custom_providers: incoming_custom_providers,
-      prompt_templates: incoming_prompt_templates,
-      notes: incoming_notes,
-      proxy_pools: incoming_proxy_pools,
-      relay_proxy: incoming_relay_proxy.clone(),
-    };
-    let _ = incoming_accounts_count;
     let mut pending_cookie_writes: Vec<(
       AccountKey,
       ProviderSpec,
@@ -484,57 +511,8 @@ impl SessionManager {
           }
 
           if let Some(existing) = locked.store.proxy_pools.iter_mut().find(|p| p.id == pool.id) {
-            let upgrade_stale_node = |dst: &mut crate::storage::SubscriptionNode,
-                                      src: &crate::storage::SubscriptionNode|
-             -> bool {
-              if dst.outbound.get("transport").is_none() && src.outbound.get("transport").is_some() {
-                dst.outbound = src.outbound.clone();
-                dst.unsupported = src.unsupported.clone();
-                dst.protocol = src.protocol.clone();
-                dst.server = src.server.clone();
-                dst.port = src.port;
-                dst.name = src.name.clone();
-                true
-              } else {
-                false
-              }
-            };
-            if pool.updated_at_ms > existing.updated_at_ms {
-              *existing = pool;
+            if Self::merge_synced_pool(existing, pool) {
               merged_proxy_pools += 1;
-            } else if pool.updated_at_ms == 0 && existing.updated_at_ms == 0 {
-              let mut changed = false;
-              for proxy in pool.proxies {
-                if !existing.proxies.iter().any(|p| p == &proxy) {
-                  existing.proxies.push(proxy);
-                  changed = true;
-                }
-              }
-              for node in pool.subscription_nodes {
-                if let Some(dst) = existing.subscription_nodes.iter_mut().find(|n| n.id == node.id) {
-                  if upgrade_stale_node(dst, &node) {
-                    changed = true;
-                  }
-                } else {
-                  existing.subscription_nodes.push(node);
-                  changed = true;
-                }
-              }
-              if changed {
-                merged_proxy_pools += 1;
-              }
-            } else {
-              let mut changed = false;
-              for node in &pool.subscription_nodes {
-                if let Some(dst) = existing.subscription_nodes.iter_mut().find(|n| n.id == node.id) {
-                  if upgrade_stale_node(dst, node) {
-                    changed = true;
-                  }
-                }
-              }
-              if changed {
-                merged_proxy_pools += 1;
-              }
             }
           } else {
             locked.store.proxy_pools.push(pool);
@@ -653,9 +631,6 @@ impl SessionManager {
               (incoming.provider_id.clone(), incoming.uuid.clone()),
               incoming.auth_updated_at_ms,
             );
-            if incoming.auth_updated_at_ms > existing.auth_updated_at_ms {
-              existing.auth_updated_at_ms = incoming.auth_updated_at_ms;
-            }
           }
           if !incoming.alias.trim().is_empty() {
             existing.alias = incoming.alias.clone();
@@ -805,15 +780,9 @@ impl SessionManager {
           };
           let edit_rev = locked.account_edit_revisions.get(&new_ek).copied().unwrap_or(0) + 1;
           locked.account_edit_revisions.insert(new_ek.clone(), edit_rev);
-          locked.store.pending_login_clear.retain(|k| k != &new_ek);
           locked.store.accounts.push(rec);
           added_accounts += 1;
         }
-      }
-      if !accepted_cookie_ts.is_empty() {
-        locked.store.pending_login_clear.retain(|k| {
-          !accepted_cookie_ts.contains_key(&(k.provider_id.clone(), k.uuid.clone()))
-        });
       }
 
       for ext in payload.external_agents {
@@ -1138,10 +1107,6 @@ impl SessionManager {
       self.persist_store_serialized(save_rev).await?;
     }
 
-    if merged_proxy_pools > 0 || !proxy_changed_keys.is_empty() || relay_proxy_imported {
-      let _ = self.sync_singbox_runtime(app).await;
-    }
-
     let mut skipped_cookie_accounts = 0usize;
     let mut first_cookie_err: Option<String> = None;
     let mut refreshed_keys: Vec<AccountKey> = Vec::new();
@@ -1158,8 +1123,7 @@ impl SessionManager {
         .await
       {
         Ok(_) => {
-          cookie_ok_keys.insert(key.clone());
-          if !refreshed_keys.contains(&key) {
+          if cookie_ok_keys.insert(key.clone()) {
             refreshed_keys.push(key);
           }
         }
@@ -1179,8 +1143,7 @@ impl SessionManager {
     for (key, profile_dir, creds) in pending_dot_writes {
       match crate::protocol_dot::save_oauth_credentials(&profile_dir, &creds) {
         Ok(_) => {
-          cookie_ok_keys.insert(key.clone());
-          if !refreshed_keys.contains(&key) {
+          if cookie_ok_keys.insert(key.clone()) {
             refreshed_keys.push(key);
           }
         }
@@ -1199,6 +1162,7 @@ impl SessionManager {
 
     let snap = {
       let mut locked = self.inner.lock().await;
+      let cleanup_changed = locked.store.finish_imported_logins(&cookie_ok_keys);
       let sync_mark_ts = now_ms();
       locked
         .recent_synced_cookie_keys
@@ -1267,11 +1231,20 @@ impl SessionManager {
       }
       locked.notice = Some(notice);
       let snap = Self::snapshot_from_locked(&locked);
-      self.schedule_debounced_store_save();
+      if cleanup_changed {
+        let revision = self.bump_store_disk_revision();
+        drop(locked);
+        self.persist_store_serialized(revision).await?;
+      } else {
+        self.schedule_debounced_store_save();
+      }
       snap
     };
-
+    drop(profile_guard);
     self.emit_snapshot(app, &snap);
+    if merged_proxy_pools > 0 || !proxy_changed_keys.is_empty() || relay_proxy_imported {
+      let _ = self.sync_singbox_runtime(app).await;
+    }
 
     for key in &refreshed_keys {
       if key.provider_id.is_cue() {

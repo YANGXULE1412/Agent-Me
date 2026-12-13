@@ -1997,6 +1997,7 @@ async fn set_builtin_browser_layout(
   height: f64,
   url: Option<String>,
   direct_control: Option<bool>,
+  auto_control: Option<bool>,
 ) -> Result<builtin_browser::BuiltinBrowserState, String> {
   if webview.label() != "manager" {
     return Err("仅账号管理页可以控制内置浏览器布局".to_string());
@@ -2004,12 +2005,12 @@ async fn set_builtin_browser_layout(
   #[cfg(desktop)]
   {
     mgr
-      .set_builtin_browser_layout(&app, visible, x, y, width, height, url, direct_control)
+      .set_builtin_browser_layout(&app, visible, x, y, width, height, url, direct_control, auto_control)
       .await
   }
   #[cfg(not(desktop))]
   {
-    let _ = (app, mgr, visible, x, y, width, height, url, direct_control);
+    let _ = (app, mgr, visible, x, y, width, height, url, direct_control, auto_control);
     Err("内置分屏浏览器仅支持桌面端".to_string())
   }
 }

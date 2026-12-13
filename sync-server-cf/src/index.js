@@ -1084,11 +1084,24 @@ export class SyncHubDO {
     }
   }
 
-  drainQueuedBrowserJobs(slot) {
+  drainQueuedBrowserJobs(slot, jobsOnly = false) {
     this.pruneBrowserInFlight(slot, Date.now());
     const batch = [];
-    while (slot.queue.length > 0) {
-      const call = slot.queue.shift();
+    // Include the duplicate first job needed by legacy desktops in the wire budget.
+    const encoder = new TextEncoder();
+    let bytes = jobsOnly ? '{"jobs":[]}'.length : '{"jobs":[],"job":}'.length;
+    let taken = 0;
+    for (const call of slot.queue) {
+      const size = encoder.encode(JSON.stringify(call.job)).length;
+      const cost = size + (batch.length ? 1 : jobsOnly ? 0 : size);
+      if (bytes + cost > 32 * 1024) {
+        if (batch.length) break;
+        call.resolve({ isError: true, text: "Browser command exceeds the device response limit." });
+        taken++;
+        continue;
+      }
+      bytes += cost;
+      taken++;
       slot.inFlight.set(call.job.id, {
         job: call.job,
         resolve: call.resolve,
@@ -1096,6 +1109,7 @@ export class SyncHubDO {
       });
       batch.push(call.job);
     }
+    slot.queue.splice(0, taken);
     return batch;
   }
 
@@ -1103,7 +1117,7 @@ export class SyncHubDO {
     if (slot && slot.pollResolve && slot.queue.length > 0) {
       const resolve = slot.pollResolve;
       slot.pollResolve = null;
-      resolve(this.drainQueuedBrowserJobs(slot));
+      resolve(this.drainQueuedBrowserJobs(slot, slot.pollJobsOnly));
     }
   }
 
@@ -1227,8 +1241,8 @@ export class SyncHubDO {
       if (path === "/browser/device/poll") {
         if (slot.pollResolve) return jsonResp(409, { error: "poll_conflict" });
         if (slot.queue.length > 0) {
-          const jobs = this.drainQueuedBrowserJobs(slot);
-          return jsonResp(200, { jobs, job: jobs[0] ?? null });
+          const jobs = this.drainQueuedBrowserJobs(slot, body.jobsOnly === true);
+          return jsonResp(200, body.jobsOnly === true ? { jobs } : { jobs, job: jobs[0] ?? null });
         }
         const jobs = await new Promise((resolve) => {
           const timer = setTimeout(() => {
@@ -1239,10 +1253,11 @@ export class SyncHubDO {
             clearTimeout(timer);
             resolve(Array.isArray(val) ? val : []);
           };
+          slot.pollJobsOnly = body.jobsOnly === true;
           slot.pollResolve = done;
           this.wakeBrowserShareSlot(slot);
         });
-        return jsonResp(200, { jobs, job: jobs[0] ?? null });
+        return jsonResp(200, body.jobsOnly === true ? { jobs } : { jobs, job: jobs[0] ?? null });
       }
       if (path === "/browser/device/result") {
         this.pruneBrowserInFlight(slot, now);
@@ -1288,7 +1303,6 @@ export class SyncHubDO {
 
     const liveSlot = this.browserShares.get(pairing.userId);
     const effReadOnly = liveSlot ? liveSlot.readOnly : pairing.readOnly;
-    const effBg = liveSlot ? liveSlot.background : pairing.background;
     const strRule = (maxLength, extra = {}) => ({ type: "string", minLength: 1, maxLength, ...extra });
     const makeTool = (action, description, properties, required, ro) => ({
       name: `agentme_browser_${action}`,
@@ -1366,7 +1380,7 @@ export class SyncHubDO {
       const action = tool.name.slice("agentme_browser_".length);
       const callerId = pairing.memberAccount
         ? pairing.memberAccount
-        : pathCaller || (effBg ? "builtin_muse" : liveSlot.hostAccount);
+        : pathCaller || liveSlot.hostAccount;
       const job = {
         id: crypto.randomUUID(),
         action,

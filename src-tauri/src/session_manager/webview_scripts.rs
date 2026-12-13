@@ -5624,8 +5624,9 @@ pub(super) const WEBVIEW_BROWSER_DIRECT_CONTROL_JS: &str = r#"(() => {
     const parseBrowserControlIntent = (raw) => {
       const t = String(raw || '').trim();
       if (!t) return null;
+      if (FORCE_PREFIX_RE.test(t)) return t.replace(FORCE_PREFIX_RE, '').trim() || t;
+      if (window.__maamBrowserAutoControl !== true) return null;
       const matched =
-        FORCE_PREFIX_RE.test(t) ||
         URL_OR_DOMAIN_RE.test(t) ||
         PAGE_WORD_RE.test(t) ||
         ACTION_UI_RE.test(t) ||
@@ -5633,8 +5634,7 @@ pub(super) const WEBVIEW_BROWSER_DIRECT_CONTROL_JS: &str = r#"(() => {
         WEB_SEARCH_RE.test(t) ||
         READ_PAGE_RE.test(t) ||
         (t.length <= 24 && SHORT_FOLLOWUP_RE.test(t));
-      if (!matched) return null;
-      return t.replace(FORCE_PREFIX_RE, '').trim() || t;
+      return matched ? t : null;
     };
     const readComposer = (el) => {
       if (!el) return '';

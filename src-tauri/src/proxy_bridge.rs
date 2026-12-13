@@ -1228,25 +1228,21 @@ async fn handle_pool_client(mut client: TcpStream, state: Arc<RwLock<PoolRouteSt
               }
             }
             if let Some(ref first_chunk) = buffered_client_chunk {
-              let mut first_resp = [0u8; 8192];
+              // A fragmented handshake needs more upstream bytes before it can answer.
+              // Once more data arrives, commit this tunnel rather than replaying a prefix.
               let probe_ok = tokio::time::timeout(connect_timeout, async {
-                remote.write_all(first_chunk).await.map_err(|e| e.to_string())?;
-                remote.read(&mut first_resp).await.map_err(|e| e.to_string())
+                remote.write_all(first_chunk).await?;
+                let mut upstream = [0u8; 1];
+                let mut downstream = [0u8; 1];
+                tokio::select! {
+                  biased;
+                  _ = client.peek(&mut upstream) => Ok(true),
+                  response = remote.peek(&mut downstream) => response.map(|n| n > 0),
+                }
               })
               .await;
               match probe_ok {
-                Ok(Ok(n)) if n > 0 => {
-                  {
-                    let mut guard = state.write().await;
-                    guard.mark_success(idx);
-                  }
-                  client
-                    .write_all(&first_resp[..n])
-                    .await
-                    .map_err(|e| e.to_string())?;
-                  let _ = tokio::io::copy_bidirectional(&mut client, &mut remote).await;
-                  return Ok(());
-                }
+                Ok(Ok(true)) => return finish_tunnel(client, remote, false, Vec::new(), &[]).await.map(|_| ()),
                 _ => {
                   let mut guard = state.write().await;
                   guard.mark_immediate_cooldown(idx);
@@ -1607,6 +1603,42 @@ mod tests {
     assert!(st.manual_pinned);
     assert!(st.candidate_indices().is_empty());
     assert!(st.last_active_url.is_none());
+  }
+
+  #[tokio::test]
+  async fn pool_forwards_fragmented_connect_before_the_first_response() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream = url::Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+    let (sent, received) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+      let (mut sock, _) = listener.accept().await.unwrap();
+      read_http_head(&mut sock).await.unwrap();
+      sock.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.unwrap();
+      let mut first = [0; 4];
+      sock.read_exact(&mut first).await.unwrap();
+      assert_eq!(&first, b"part");
+      sent.send(()).unwrap();
+      let mut rest = vec![0; 9000];
+      sock.read_exact(&mut rest).await.unwrap();
+      assert!(rest.iter().all(|b| *b == 7));
+      sock.write_all(b"done").await.unwrap();
+    });
+    let local = resolve_pool_http_proxy("acc-fragments", "pool-fragments",
+      vec![upstream, url::Url::parse("http://127.0.0.1:1").unwrap()], None, false).unwrap();
+    let state = POOL_ACCOUNT_MAP.get().unwrap().lock().unwrap()["acc-fragments"].1.clone();
+    state.write().await.pinned_index = 0;
+    let mut stream = TcpStream::connect(("127.0.0.1", local.port().unwrap())).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+      stream.write_all(b"CONNECT example.test:443 HTTP/1.1\r\n\r\n").await.unwrap();
+      read_http_head(&mut stream).await.unwrap();
+      stream.write_all(b"part").await.unwrap();
+      received.await.unwrap();
+      stream.write_all(&[7; 9000]).await.unwrap();
+      let mut reply = [0; 4];
+      stream.read_exact(&mut reply).await.unwrap();
+      assert_eq!(&reply, b"done");
+      server.await.unwrap();
+    }).await.expect("the second fragment must reach the upstream before it replies");
   }
 
   #[tokio::test]

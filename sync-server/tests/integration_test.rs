@@ -662,7 +662,7 @@ async fn default_mcp_endpoint_ignores_generated_sess_header_for_caller_identity(
     .json()
     .await
     .unwrap();
-  assert_eq!(poll["job"]["account"], json!("builtin_muse"));
+  assert_eq!(poll["job"]["account"], json!("acc-host"));
 
   http
     .post(format!("{base}/browser/device/result"))

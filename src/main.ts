@@ -770,6 +770,7 @@ let builtinBrowserUrlInput = "https://www.bing.com";
 let builtinBrowserTitle = "";
 let builtinBrowserTabs: BuiltinBrowserTabInfo[] = [];
 let builtinBrowserActiveTabId = "";
+let builtinBrowserActiveTabReady = false;
 let museBrowserSharing = false;
 let musePluginStatus: MuseBrowserPluginStatus | null = null;
 let musePluginPanelOpen = false;
@@ -850,7 +851,7 @@ function stopBuiltinBrowserTaskAction(): void {
 }
 
 function switchBuiltinBrowserTabAction(tid: string): void {
-  if (!tid || tid === builtinBrowserActiveTabId) return;
+  if (!tid || (tid === builtinBrowserActiveTabId && builtinBrowserActiveTabReady)) return;
   void invoke<BuiltinBrowserState>("builtin_browser_tabs_action", {
     action: "switch",
     tabId: tid,
@@ -905,24 +906,33 @@ function applyBuiltinBrowserState(
 ): void {
   if (!st) return;
   const urlInput = document.querySelector<HTMLInputElement>("#bb-url-input");
-  if (st.url && st.url !== "about:blank") {
-    if (!urlInput || document.activeElement !== urlInput) {
-      builtinBrowserUrlInput = st.url;
-      if (urlInput) urlInput.value = st.url;
-    }
+  builtinBrowserActiveTabReady = st.ready;
+  if (st.url && (!urlInput || document.activeElement !== urlInput || st.activeTabId !== builtinBrowserActiveTabId)) {
+    builtinBrowserUrlInput = st.url === "about:blank" ? "" : st.url;
+    if (urlInput) urlInput.value = builtinBrowserUrlInput;
   }
-  const prevTabsJson = JSON.stringify(builtinBrowserTabs);
   const nextTabs = Array.isArray(st.tabs) ? st.tabs : [];
-  const nextTabsJson = JSON.stringify(nextTabs);
+  const tabsChanged = builtinBrowserTabs.length !== nextTabs.length || nextTabs.some((tab, i) => {
+    const prev = builtinBrowserTabs[i];
+    return prev.id !== tab.id || prev.title !== tab.title || prev.url !== tab.url;
+  });
   const prevActive = builtinBrowserActiveTabId;
   const nextActive = st.activeTabId ?? "";
   const sharingChanged = museBrowserSharing !== st.museSharing;
   museBrowserSharing = st.museSharing;
-  const prevPluginJson = JSON.stringify(musePluginStatus);
+  const prevPlugin = musePluginStatus;
   const nextPlugin = st.musePluginStatus ?? null;
-  const nextPluginJson = JSON.stringify(nextPlugin);
   musePluginStatus = nextPlugin;
-  const pluginChanged = prevPluginJson !== nextPluginJson;
+  const pluginChanged = musePluginPanelOpen
+    ? JSON.stringify(prevPlugin) !== JSON.stringify(nextPlugin)
+    : prevPlugin?.running !== nextPlugin?.running ||
+      prevPlugin?.connected !== nextPlugin?.connected ||
+      prevPlugin?.nativeConnectedUuids?.length !== nextPlugin?.nativeConnectedUuids?.length ||
+      Boolean(prevPlugin?.lastError) !== Boolean(nextPlugin?.lastError);
+  if (!pluginChanged && (prevPlugin?.lastActivity !== nextPlugin?.lastActivity || prevPlugin?.lastError !== nextPlugin?.lastError)) {
+    const pill = document.getElementById("bb-muse-share");
+    if (pill) pill.title = nextPlugin?.lastError || nextPlugin?.lastActivity || t("Muse 原生浏览器插件（打开即自动连接）");
+  }
   const prevTitle = builtinBrowserTitle;
   const nextTitle = st.title ?? "";
   const prevBlocked = builtinBrowserProxyBlockedError;
@@ -945,7 +955,7 @@ function applyBuiltinBrowserState(
   if (
     allowRerender &&
     builtinBrowserOpen &&
-    (overlayChanged || prevTabsJson !== nextTabsJson || prevActive !== nextActive || prevTitle !== nextTitle)
+    (overlayChanged || tabsChanged || prevActive !== nextActive || prevTitle !== nextTitle)
   ) {
     if (overlayChanged) {
       render();
@@ -1217,7 +1227,7 @@ function syncBuiltinBrowserLayoutToBackend(immediate = false): void {
       snapshot?.activeAccount &&
       snapshot.activeAccount.providerId !== "muse"
     );
-    const key = `vis|${rect.left.toFixed(1)}|${rect.top.toFixed(1)}|${rect.width.toFixed(1)}|${rect.height.toFixed(1)}|dc:${directCtrlForActive ? 1 : 0}`;
+    const key = `vis|${rect.left.toFixed(1)}|${rect.top.toFixed(1)}|${rect.width.toFixed(1)}|${rect.height.toFixed(1)}|dc:${directCtrlForActive ? 1 : 0}|auto:${bbAutoControlEnabled ? 1 : 0}`;
     if (lastBuiltinBrowserLayoutKey === key) return;
     lastBuiltinBrowserLayoutKey = key;
     void invoke<BuiltinBrowserState>("set_builtin_browser_layout", {
@@ -1228,6 +1238,7 @@ function syncBuiltinBrowserLayoutToBackend(immediate = false): void {
       height: rect.height,
       url: null,
       directControl: directCtrlForActive,
+      autoControl: bbAutoControlEnabled,
     })
       .then((st) => {
         applyBuiltinBrowserState(st, true);
@@ -2621,7 +2632,9 @@ async function applyPoolsAccountRoutePick(
 async function testPoolsLatencies(poolIds: string[]): Promise<void> {
   if (!snapshot) return;
   const curState = snapshot;
-  const targetPoolIds = poolIds.filter((id) => !poolsTestingSet.has(id));
+  const mobile = isMobilePlatform(curState.platform);
+  const poolsById = new Map(curState.proxyPools?.map((p) => [p.id, p]));
+  const targetPoolIds = poolIds.filter((id) => !poolsTestingSet.has(id) && (!mobile || poolsById.get(id)?.proxies.length));
   if (targetPoolIds.length === 0) return;
   for (const id of targetPoolIds) {
     poolsTestingSet.add(id);
@@ -2630,12 +2643,12 @@ async function testPoolsLatencies(poolIds: string[]): Promise<void> {
   const fallbackPid = curState.selectedProviderId;
   await Promise.all(
     targetPoolIds.map(async (poolId) => {
-      const pool = (curState.proxyPools ?? []).find((p) => p.id === poolId);
+      const pool = poolsById.get(poolId);
       if (!pool) {
         poolsTestingSet.delete(poolId);
         return;
       }
-      const subNodes = (pool.subscriptionNodes ?? []).filter((n) => n.enabled);
+      const subNodes = mobile ? [] : (pool.subscriptionNodes ?? []).filter((n) => n.enabled && !n.unsupported);
       const targetProv = resolveProxyPoolTestProviderId(
         [],
         fallbackPid,
@@ -2714,6 +2727,7 @@ function renderRoutePickerPopover(): void {
     pools,
     nodeLatencyMap: poolsNodeLatencyMap,
     testingPoolIds: poolsTestingSet,
+    mobile: isMobilePlatform(snapshot.platform),
   });
   const searchEl = pop.querySelector<HTMLInputElement>("#route-picker-search-input");
   if (prevSearch && searchEl) {
@@ -2736,6 +2750,7 @@ function renderRoutePickerPopover(): void {
   pop.querySelectorAll<HTMLButtonElement>("[data-route-pick-value]").forEach((btn) => {
     btn.addEventListener("click", (ev) => {
       ev.stopPropagation();
+      if (btn.disabled) return;
       const raw = btn.dataset.routePickValue ?? "direct";
       const curPicker = activeRoutePicker;
       closeRoutePicker();
@@ -2752,6 +2767,7 @@ function renderRoutePickerPopover(): void {
         } else if (raw === "custom") {
           modal.proxyPoolIdDraft = "";
           modal.proxyPoolNodeIdDraft = "";
+          if (snapshot && isMobilePlatform(snapshot.platform)) modal.proxyViaRelayDraft = false;
           modal.customProxyMode = true;
         } else if (raw.startsWith("pool:")) {
           const rest = raw.slice("pool:".length);
@@ -2801,10 +2817,11 @@ function openRoutePickerFromTrigger(trigger: HTMLElement): void {
     anchorEl: trigger,
   };
   renderRoutePickerPopover();
+  const mobile = isMobilePlatform(snapshot.platform);
   const untestedPoolIds = (snapshot.proxyPools ?? [])
     .filter((pool) => {
       if (poolsAutoTestedOnOpen.has(pool.id) || poolsTestingSet.has(pool.id)) return false;
-      const enabledSubs = (pool.subscriptionNodes ?? []).filter((n) => n.enabled);
+      const enabledSubs = mobile ? [] : (pool.subscriptionNodes ?? []).filter((n) => n.enabled && !n.unsupported);
       const hasNodes = enabledSubs.length > 0 || pool.proxies.length > 0;
       if (!hasNodes) return false;
       return (
@@ -9049,13 +9066,14 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       if (!poolId || poolsTestingPoolId) return;
       const pool = (state.proxyPools ?? []).find((p) => p.id === poolId);
       if (!pool) return;
-      const targetProv = resolveProxyPoolTestProviderId([], provider.id, (pool.subscriptionNodes?.length ?? 0) > 0, state.providers);
+      const subNodes = isMobilePlatform(state.platform) ? [] : pool.subscriptionNodes ?? [];
+      if (subNodes.length === 0 && pool.proxies.length === 0) return;
+      const targetProv = resolveProxyPoolTestProviderId([], provider.id, subNodes.length > 0, state.providers);
       poolsTestingPoolId = poolId;
       poolsSubMessage = null;
       rerenderPreservingScroll();
       try {
         const collected: ProxyPoolNodeTestResult[] = [];
-        const subNodes = pool.subscriptionNodes ?? [];
         if (subNodes.length > 0) {
           const subRes = await invoke<ProxyPoolNodeTestResult[]>("test_proxy_pool", {
             providerId: targetProv,
@@ -14403,6 +14421,10 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     });
   });
   document.querySelector("#bb-reload-btn")?.addEventListener("click", () => {
+    if (!builtinBrowserActiveTabReady && builtinBrowserActiveTabId) {
+      switchBuiltinBrowserTabAction(builtinBrowserActiveTabId);
+      return;
+    }
     void invoke("builtin_browser_control", { action: "reload" }).catch((err) => {
       builtinBrowserStatusText = redactProxyCredentialsInText(String(err));
       builtinBrowserStatusError = true;
@@ -17664,18 +17686,18 @@ async function bootstrap(): Promise<void> {
     if (nav.title) {
       builtinBrowserTitle = nav.title;
     }
-    if (nav.url && nav.url !== "about:blank") {
+    if (nav.url) {
       const urlInput = document.querySelector<HTMLInputElement>("#bb-url-input");
       if (urlInput && document.activeElement !== urlInput) {
-        builtinBrowserUrlInput = nav.url;
-        urlInput.value = nav.url;
+        builtinBrowserUrlInput = nav.url === "about:blank" ? "" : nav.url;
+        urlInput.value = builtinBrowserUrlInput;
       }
     }
     if (builtinBrowserOpen && builtinBrowserTabs.length > 0) {
       const idx = builtinBrowserTabs.findIndex((tb) => tb.id === builtinBrowserActiveTabId);
       if (idx >= 0) {
         const curTab = builtinBrowserTabs[idx];
-        const nextUrl = nav.url && nav.url !== "about:blank" ? nav.url : curTab.url;
+        const nextUrl = nav.url || curTab.url;
         const nextTitle = nav.title || curTab.title;
         if (nextUrl !== curTab.url || nextTitle !== curTab.title) {
           builtinBrowserTabs[idx] = { ...curTab, url: nextUrl, title: nextTitle };

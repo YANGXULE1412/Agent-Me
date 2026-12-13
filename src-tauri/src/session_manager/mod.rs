@@ -292,6 +292,14 @@ struct PendingExternalAuth {
   nonce: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(desktop), allow(dead_code))]
+enum DiscardedTab {
+  Idle,
+  Restoring,
+  Failed,
+}
+
 #[cfg(desktop)]
 #[derive(Debug, Clone)]
 pub(crate) struct BuiltinBrowserTabEntry {
@@ -318,6 +326,7 @@ struct AppliedDesktopLayout {
   builtin_browser_visible: bool,
   builtin_browser_phys: Option<(i32, i32, u32, u32)>,
   builtin_browser_direct_control: bool,
+  builtin_browser_auto_control: bool,
   builtin_browser_active_label: Option<String>,
 }
 
@@ -346,6 +355,7 @@ struct WarmDesktopEntry {
   profile_verified: bool,
   is_hidden: AtomicBool,
   direct_control_active: AtomicBool,
+  auto_control_active: AtomicBool,
   memory_low: AtomicBool,
 }
 
@@ -577,6 +587,8 @@ struct InnerState {
   #[cfg(desktop)]
   builtin_browser_direct_control: bool,
   #[cfg(desktop)]
+  builtin_browser_auto_control: bool,
+  #[cfg(desktop)]
   muse_browser_share: Option<muse_browser_share::BrowserShare>,
   #[cfg(desktop)]
   muse_plugin_state: muse_browser_share::MusePluginRuntimeStatusState,
@@ -584,7 +596,7 @@ struct InnerState {
   builtin_browser_tabs: Vec<BuiltinBrowserTabEntry>,
   /// 为省内存已关闭网页的后台标签：标签、标题和地址保留，切回时重新加载。
   #[cfg(desktop)]
-  builtin_browser_discarded_tabs: HashSet<String>,
+  builtin_browser_discarded_tabs: HashMap<String, DiscardedTab>,
   /// 每个标签最近一次处于当前标签的时间，用来判断是否闲置。
   #[cfg(desktop)]
   builtin_browser_tab_last_active_ms: HashMap<String, u64>,
@@ -1122,6 +1134,8 @@ pub struct SessionManager {
   store_disk_write_lock: tokio::sync::Mutex<()>,
   store_disk_revision: AtomicU64,
   store_disk_written_revision: AtomicU64,
+  // Serialize profile deletion and incoming sync writes without holding inner across I/O.
+  profile_mutation_lock: tokio::sync::Mutex<()>,
   proxy_config_lock: tokio::sync::Mutex<()>,
   proxy_config_version: AtomicU64,
   account_edit_locks: std::sync::Mutex<HashMap<AccountKey, Arc<tokio::sync::Mutex<()>>>>,
@@ -1251,6 +1265,7 @@ impl SessionManager {
       store_disk_write_lock: tokio::sync::Mutex::new(()),
       store_disk_revision: AtomicU64::new(0),
       store_disk_written_revision: AtomicU64::new(0),
+      profile_mutation_lock: tokio::sync::Mutex::new(()),
       proxy_config_lock: tokio::sync::Mutex::new(()),
       proxy_config_version: AtomicU64::new(0),
       account_edit_locks: std::sync::Mutex::new(HashMap::new()),
@@ -1350,13 +1365,15 @@ impl SessionManager {
         #[cfg(desktop)]
         builtin_browser_direct_control: false,
         #[cfg(desktop)]
+        builtin_browser_auto_control: false,
+        #[cfg(desktop)]
         muse_browser_share: None,
         #[cfg(desktop)]
         muse_plugin_state: muse_browser_share::MusePluginRuntimeStatusState::default(),
         #[cfg(desktop)]
         builtin_browser_tabs: Vec::new(),
         #[cfg(desktop)]
-        builtin_browser_discarded_tabs: HashSet::new(),
+        builtin_browser_discarded_tabs: HashMap::new(),
         #[cfg(desktop)]
         builtin_browser_tab_last_active_ms: HashMap::new(),
         #[cfg(desktop)]
@@ -2532,6 +2549,25 @@ impl SessionManager {
     )
   }
 
+  fn check_mobile_pool_route(pool: &ProxyPool, preferred_node_id: Option<&str>) -> Result<(), String> {
+    let pinned = preferred_node_id.map(str::trim).filter(|s| !s.is_empty());
+    let requires_sidecar = match pinned {
+      Some(id) => !id.starts_with("manual:") && pool.subscription_nodes.iter().any(|n| n.id == id),
+      None => pool.proxies.is_empty() && pool.subscription_nodes.iter().any(|n| n.enabled),
+    };
+    if requires_sidecar {
+      return Err("订阅节点仅支持桌面端，请在账号设置中选择手动代理或明确选择直连".into());
+    }
+    Ok(())
+  }
+
+  fn check_mobile_relay(via_relay: bool) -> Result<(), String> {
+    if via_relay {
+      return Err("前置中转仅支持桌面端，请在账号设置中重新选择手动代理或直连".into());
+    }
+    Ok(())
+  }
+
   #[allow(clippy::too_many_arguments, clippy::type_complexity)]
   fn resolve_account_pool_route_candidates_with_pools(
     pools: &[ProxyPool],
@@ -2546,6 +2582,9 @@ impl SessionManager {
     let Some(pool) = pools.iter().find(|p| p.id == pool_id) else {
       return Ok(None);
     };
+    if cfg!(mobile) {
+      Self::check_mobile_pool_route(pool, preferred_node_id)?;
+    }
     let sb_nodes = crate::singbox_sidecar::get_pool_local_nodes(&pool.id);
     let mut candidates: Vec<(String, String, Url)> =
       Vec::with_capacity(pool.proxies.len() + sb_nodes.len());
@@ -2664,6 +2703,9 @@ impl SessionManager {
         dynamic_rotating,
       )?;
       return Ok(Some(local_url));
+    }
+    if cfg!(mobile) {
+      Self::check_mobile_relay(account.proxy_via_relay)?;
     }
     let raw_proxy = account.proxy_url.as_deref().unwrap_or_default();
     if raw_proxy.trim().is_empty() {
@@ -3280,7 +3322,7 @@ impl SessionManager {
       if !locked.conflicts.is_empty() {
         None
       } else if let Some(key) = locked.store.last_committed.clone() {
-        let in_cleanup = locked.store.pending_cleanup.contains(&key);
+        let in_cleanup = locked.store.profile_cleanup_pending(&key);
         let exists = locked
           .store
           .accounts
@@ -3700,8 +3742,7 @@ impl SessionManager {
                 uuid: a.uuid.clone(),
               };
               if !locked.warm_pool.contains_key(&k)
-                && !locked.store.pending_cleanup.contains(&k)
-                && !locked.store.pending_login_clear.contains(&k)
+                && !locked.store.profile_cleanup_pending(&k)
                 && !locked.prewarm_failed.contains(&k)
                 && !locked.keep_ready_errors.contains_key(&k)
                 && !locked.keep_ready_waiting_reasons.contains_key(&k)
@@ -3780,6 +3821,7 @@ impl SessionManager {
     };
 
     for key in keys {
+      let _profile_guard = self.profile_mutation_lock.lock().await;
       let ownership_status = {
         let mut locked = self.inner.lock().await;
         if !locked.store.pending_cleanup.contains(&key) {
@@ -3822,6 +3864,7 @@ impl SessionManager {
       locked.store.pending_login_clear.clone()
     };
     for key in login_clear_keys {
+      let _profile_guard = self.profile_mutation_lock.lock().await;
       let action = {
         let mut locked = self.inner.lock().await;
         if !locked.store.pending_login_clear.contains(&key) {
@@ -4536,18 +4579,20 @@ impl SessionManager {
     wv: &tauri::Webview,
     entry: &WarmDesktopEntry,
     enabled: bool,
+    auto: bool,
   ) {
     let prev = entry.direct_control_active.swap(enabled, Ordering::AcqRel);
-    if prev != enabled {
-      Self::sync_webview_browser_direct_control(wv, enabled);
+    let prev_auto = entry.auto_control_active.swap(auto, Ordering::AcqRel);
+    if prev != enabled || (enabled && auto != prev_auto) {
+      Self::sync_webview_browser_direct_control(wv, enabled, auto);
     }
   }
 
   #[cfg(desktop)]
-  fn sync_webview_browser_direct_control(wv: &tauri::Webview, enabled: bool) {
+  fn sync_webview_browser_direct_control(wv: &tauri::Webview, enabled: bool, auto: bool) {
     if enabled {
       let js = format!(
-        "(() => {{ if (window !== window.top) return; {};\nwindow.__maamBrowserDirectControl = true; }})();",
+        "(() => {{ if (window !== window.top) return; {};\nwindow.__maamBrowserAutoControl = {auto}; window.__maamBrowserDirectControl = true; }})();",
         webview_scripts::WEBVIEW_BROWSER_DIRECT_CONTROL_JS
       );
       let _ = wv.eval(&js);
@@ -4729,7 +4774,9 @@ impl SessionManager {
     // 当前标签的网页曾为省内存被卸载：无论是点击、关掉别的标签还是 Muse 切换让它成为当前标签，
     // 都在这里统一触发重新加载。
     if locked.builtin_browser_visible {
-      if let Some(tab) = active_bb_tab.filter(|t| locked.builtin_browser_discarded_tabs.contains(&t.id)) {
+      if let Some(tab) = active_bb_tab.filter(|t| {
+        locked.builtin_browser_discarded_tabs.get(&t.id) == Some(&DiscardedTab::Idle)
+      }) {
         if let Some(mgr) = app.try_state::<Arc<SessionManager>>() {
           let mgr = Arc::clone(&mgr);
           let app_restore = app.clone();
@@ -4756,6 +4803,7 @@ impl SessionManager {
       builtin_browser_visible: bb_phys.is_some(),
       builtin_browser_phys: bb_phys,
       builtin_browser_direct_control: direct_ctrl_active,
+      builtin_browser_auto_control: locked.builtin_browser_auto_control,
       builtin_browser_active_label: active_bb_label.clone(),
     };
     let hide_all_for_modal = locked.modal_active || right_phys <= 1 || wv_height_phys <= 1;
@@ -4815,7 +4863,7 @@ impl SessionManager {
         let is_active = Some(&entry.webview_label) == active_committed_label.as_ref();
         if let Some(wv) = app.get_webview(&entry.webview_label) {
           Self::hide_warm_entry_if_needed(&wv, entry);
-          Self::sync_entry_browser_direct_control_if_needed(&wv, entry, false);
+          Self::sync_entry_browser_direct_control_if_needed(&wv, entry, false, false);
           if is_active {
             Self::set_entry_input_frozen_if_needed(&wv, entry, locked.modal_active);
           }
@@ -4856,7 +4904,7 @@ impl SessionManager {
           if let Some(split_rect) = left_active_rect {
             Self::apply_warm_entry_bounds_if_changed(&wv, entry, split_rect);
           }
-          Self::sync_entry_browser_direct_control_if_needed(&wv, entry, false);
+          Self::sync_entry_browser_direct_control_if_needed(&wv, entry, false, false);
           Self::set_entry_low_memory_if_needed(&wv, entry, !keep_ready_bg);
           if keep_ready_bg {
             if entry.suspended.swap(false, Ordering::AcqRel) {
@@ -4889,7 +4937,7 @@ impl SessionManager {
             Self::show_warm_entry_if_needed(&acc_wv, entry);
             platform::ensure_desktop_webview_interactive(&acc_wv);
             Self::set_entry_input_frozen_if_needed(&acc_wv, entry, false);
-            Self::sync_entry_browser_direct_control_if_needed(&acc_wv, entry, direct_ctrl_active);
+            Self::sync_entry_browser_direct_control_if_needed(&acc_wv, entry, direct_ctrl_active, locked.builtin_browser_auto_control);
           }
         }
       }
@@ -4954,7 +5002,7 @@ impl SessionManager {
         #[cfg(all(not(target_os = "macos"), not(windows)))]
         Self::hide_warm_entry_if_needed(&wv, entry);
         Self::set_entry_input_frozen_if_needed(&wv, entry, false);
-        Self::sync_entry_browser_direct_control_if_needed(&wv, entry, false);
+        Self::sync_entry_browser_direct_control_if_needed(&wv, entry, false, false);
         Self::set_entry_low_memory_if_needed(&wv, entry, !keep_awake);
         if keep_awake {
           if entry.suspended.swap(false, Ordering::AcqRel) {
@@ -4988,7 +5036,7 @@ impl SessionManager {
           Self::show_warm_entry_if_needed(&acc_wv, entry);
           platform::ensure_desktop_webview_interactive(&acc_wv);
           Self::set_entry_input_frozen_if_needed(&acc_wv, entry, false);
-          Self::sync_entry_browser_direct_control_if_needed(&acc_wv, entry, false);
+          Self::sync_entry_browser_direct_control_if_needed(&acc_wv, entry, false, false);
         }
       }
     } else if let Some(mgr_wv) = app.get_webview("manager") {
@@ -5139,6 +5187,9 @@ impl SessionManager {
       let Some(pool) = store.proxy_pools.iter().find(|p| p.id == pid) else {
         return Err("所选代理池不存在".to_string());
       };
+      if cfg!(mobile) {
+        Self::check_mobile_pool_route(pool, acc.proxy_pool_node_id.as_deref())?;
+      }
       if let Some(nid) = acc
         .proxy_pool_node_id
         .as_deref()
@@ -5163,6 +5214,9 @@ impl SessionManager {
         return Err(format!("代理池「{}」暂无可用节点", pool.name));
       }
     } else if acc.proxy_via_relay {
+      if cfg!(mobile) {
+        Self::check_mobile_relay(true)?;
+      }
       if acc
         .proxy_url
         .as_deref()
@@ -5495,6 +5549,9 @@ impl SessionManager {
       .entry_url;
 
     let clean_pool_id = proxy_pool_id.map(str::trim).filter(|s| !s.is_empty());
+    if cfg!(mobile) && clean_pool_id.is_none() {
+      Self::check_mobile_relay(proxy_via_relay.unwrap_or(false))?;
+    }
     let pool_probe = if let Some(pool_id) = clean_pool_id {
       let locked = self.inner.lock().await;
       let probe_uuid = account_uuid
@@ -6182,6 +6239,9 @@ impl SessionManager {
         let was_bound = acc.proxy_pool_id.as_deref() == Some(resolved_id.as_str());
         if should_bind {
           if !was_bound {
+            if cfg!(mobile) {
+              Self::check_mobile_pool_route(&pool, None)?;
+            }
             acc.proxy_pool_id = Some(resolved_id.clone());
             acc.proxy_pool_node_id = None;
             acc.proxy_url = None;
@@ -7043,6 +7103,9 @@ impl SessionManager {
       .any(|l| !l.trim().is_empty() && !l.trim().starts_with('#'));
     let sub_nodes = subscription_nodes.unwrap_or_default();
     let has_active_sub = sub_nodes.iter().any(|n| n.enabled);
+    if cfg!(mobile) && has_active_sub {
+      return Err("订阅节点仅支持桌面端，请在账号设置中选择手动代理或明确选择直连".into());
+    }
     if !has_nonempty_manual && !has_active_sub {
       return Err("请至少输入一条有效代理地址或勾选至少 1 个订阅节点".to_string());
     }
@@ -7594,7 +7657,7 @@ impl SessionManager {
     if !locked.conflicts.is_empty() {
       return Err("存在 UUID 归属冲突，请先完成归属裁决".to_string());
     }
-    if locked.store.pending_cleanup.contains(&key)
+    if locked.store.profile_cleanup_pending(&key)
       || !locked.store.accounts.iter().any(|account| {
         account.provider_id == key.provider_id && account.uuid == key.uuid
       })
@@ -8297,6 +8360,7 @@ impl SessionManager {
       return Err("未找到可用的站点 Cookie".to_string());
     }
 
+    let profile_guard = self.profile_mutation_lock.lock().await;
     let (app_data_dir_for_vault, _spec, url, proxy_raw, profile_dir) = {
       let locked = self.inner.lock().await;
       if !locked.conflicts.is_empty() {
@@ -8331,8 +8395,37 @@ impl SessionManager {
     let win_cold_summary = self
       .write_imported_cookies_to_store(app, &key, &url, &proxy_raw, &profile_dir, &specs)
       .await?;
-    let _ = crate::cookie_vault::upsert_account_cookies(&app_data_dir_for_vault, &key, specs.clone());
+    let _ = crate::cookie_vault::upsert_account_cookies(&app_data_dir_for_vault, &key, specs);
     Self::invalidate_account_cookie_cache(&key);
+
+    let cleanup_rev = {
+      let mut locked = self.inner.lock().await;
+      locked.account_page_errors.remove(&key);
+      if let Some(hint) = cookie_hint {
+        locked.cookie_identity_hints.insert(key.clone(), hint);
+      }
+      if let Some(target) = locked.store.accounts.iter_mut()
+        .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
+      {
+        target.auth_state = AuthState::Unknown;
+        target.auth_updated_at_ms = now_ms();
+        target.cookie_expires_at_ms = None;
+        target.cookie_session_only = false;
+      }
+      let had_pending = locked.store.pending_login_clear.contains(&key);
+      locked.store.pending_login_clear.retain(|k| k != &key);
+      self.mark_store_dirty();
+      if had_pending {
+        Some(self.bump_store_disk_revision())
+      } else {
+        self.schedule_debounced_store_save();
+        None
+      }
+    };
+    if let Some(rev) = cleanup_rev {
+      self.persist_store_serialized(rev).await?;
+    }
+    drop(profile_guard);
 
     #[cfg(desktop)]
     {
@@ -8341,26 +8434,8 @@ impl SessionManager {
         if provider_id.is_hark() && locked.hark_browser_waiting_uuid.as_deref() == Some(uuid.as_str()) {
           locked.hark_browser_waiting_uuid = None;
         }
-        locked.account_page_errors.remove(&key);
         locked.prewarm_failed.remove(&key);
         locked.cookie_checked_at.remove(&key);
-        if let Some(hint) = cookie_hint {
-          locked.cookie_identity_hints.insert(key.clone(), hint);
-        }
-        if let Some(target) = locked
-          .store
-          .accounts
-          .iter_mut()
-          .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
-        {
-          target.auth_state = AuthState::Unknown;
-          target.auth_updated_at_ms = now_ms();
-          target.cookie_expires_at_ms = None;
-          target.cookie_session_only = false;
-        }
-        locked.store.pending_login_clear.retain(|k| k != &key);
-        self.schedule_debounced_store_save();
-        self.mark_store_dirty();
         let active = locked
           .active_slot
           .as_ref()
@@ -8415,22 +8490,6 @@ impl SessionManager {
       }
       let snap = {
         let mut locked = self.inner.lock().await;
-        locked.account_page_errors.remove(&key);
-        if let Some(hint) = cookie_hint {
-          locked.cookie_identity_hints.insert(key.clone(), hint);
-        }
-        if let Some(target) = locked
-          .store
-          .accounts
-          .iter_mut()
-          .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
-        {
-          target.auth_state = AuthState::Unknown;
-          target.auth_updated_at_ms = now_ms();
-        }
-        locked.store.pending_login_clear.retain(|k| k != &key);
-        self.schedule_debounced_store_save();
-        self.mark_store_dirty();
         locked.notice = Some(format!("已通过 {notice_source} 更新账号登录态，点击账号即可进入"));
         Self::snapshot_from_locked(&locked)
       };
@@ -8441,7 +8500,7 @@ impl SessionManager {
 
     #[cfg(not(any(desktop, mobile)))]
     {
-      let _ = (win_cold_summary, cookie_hint, notice_source);
+      let _ = (win_cold_summary, notice_source);
       Err("当前平台不支持导入 Cookie".to_string())
     }
   }
@@ -8465,6 +8524,7 @@ impl SessionManager {
       self.cancel_pending_dot_oauth_for_uuid(&uuid);
     }
 
+    let profile_guard = self.profile_mutation_lock.lock().await;
     let (closed_desktop_view, removed_via_relay, profile_dir_for_dot) = {
       let mut locked = self.inner.lock().await;
       if !locked.conflicts.is_empty() {
@@ -8591,6 +8651,7 @@ impl SessionManager {
       self.schedule_debounced_store_save();
     }
 
+    drop(profile_guard);
     if removed_via_relay {
       let _ = self.sync_singbox_runtime(app).await;
     }
@@ -9664,6 +9725,7 @@ impl SessionManager {
       self.cancel_pending_dot_oauth_for_uuid(&uuid);
     }
 
+    let profile_guard = self.profile_mutation_lock.lock().await;
     let (was_active, closed_desktop_view, dot_profile_dir) = {
       let mut locked = self.inner.lock().await;
       if !locked.conflicts.is_empty() {
@@ -9778,6 +9840,7 @@ impl SessionManager {
           self.bump_store_disk_revision()
         };
         self.persist_store_serialized(save_rev).await?;
+        drop(profile_guard);
         let snap = self.get_snapshot().await;
         if was_active {
           return self.switch_account_internal(app, key, false).await;

@@ -18,8 +18,6 @@ const ENDED: &str = "当前标签页的共享已结束";
 
 #[derive(Default)]
 pub(super) struct MusePluginRuntimeStatusState {
-  pub running: bool,
-  pub connected: bool,
   pub last_activity: Option<String>,
   pub last_error: Option<String>,
   pub caller_tabs: HashMap<String, Vec<String>>,
@@ -28,6 +26,12 @@ pub(super) struct MusePluginRuntimeStatusState {
   pub observations: HashMap<String, (String, String)>,
   pub native_bridges: HashMap<String, watch::Sender<bool>>,
   pub native_connected_uuids: HashSet<String>,
+}
+
+impl MusePluginRuntimeStatusState {
+  fn is_current_bridge(&self, account: &str, receiver: &watch::Receiver<bool>) -> bool {
+    self.native_bridges.get(account).is_some_and(|tx| receiver.same_channel(&tx.subscribe()))
+  }
 }
 
 pub(super) struct BrowserShare {
@@ -267,13 +271,13 @@ struct Job {
   account: Option<String>,
 }
 
-fn extract_poll_jobs(reply: &Value) -> Result<Vec<Value>, String> {
+fn extract_poll_jobs(reply: &Value) -> Result<Vec<&Value>, String> {
   if let Some(arr) = reply.get("jobs").and_then(Value::as_array) {
-    return Ok(arr.iter().filter(|v| !v.is_null()).cloned().collect());
+    return Ok(arr.iter().filter(|v| !v.is_null()).collect());
   }
   match reply.get("job") {
     Some(j) if j.is_null() => Ok(Vec::new()),
-    Some(j) => Ok(vec![j.clone()]),
+    Some(j) => Ok(vec![j]),
     None => Err("中转响应缺少指令".into()),
   }
 }
@@ -423,8 +427,8 @@ impl SessionManager {
     let native_active = cfg.enabled && !rt.native_bridges.is_empty();
     MuseBrowserPluginStatus {
       enabled: cfg.enabled,
-      running: rt.running || native_active || Self::muse_persistent_background_sharing(locked),
-      connected: rt.connected || !native_connected_uuids.is_empty() || Self::muse_share_connected(locked),
+      running: native_active || Self::muse_persistent_background_sharing(locked),
+      connected: (native_active && !native_connected_uuids.is_empty()) || Self::muse_share_connected(locked),
       read_only: cfg.read_only,
       allow_all_muse_background: cfg.allow_all_muse_background,
       relay_mode: "native_muse".to_string(),
@@ -450,6 +454,9 @@ impl SessionManager {
     state: &mut InnerState,
     migrations: &[(String, String)],
   ) {
+    state.muse_plugin_state.observations.retain(|_, (id, _)| {
+      !migrations.iter().any(|(migrated_id, _)| migrated_id == id)
+    });
     if let Some(share) = state.muse_browser_share.as_mut() {
       for (tab_id, new_label) in migrations {
         if share.tabs.contains_key(tab_id) {
@@ -567,7 +574,7 @@ impl SessionManager {
       .map(|list| list.iter().map(String::as_str).collect())
       .unwrap_or_default();
 
-    let mut candidate_tabs: Vec<(u64, String)> = Vec::new();
+    let mut oldest: Option<(u64, &str)> = None;
     for tab in &locked.builtin_browser_tabs {
       if Some(tab.id.as_str()) == active_tab_id || req_tabs.contains(tab.id.as_str()) {
         continue;
@@ -578,11 +585,12 @@ impl SessionManager {
         .any(|(caller, list)| caller != requester_caller && list.iter().any(|id| id == &tab.id));
       if owned_by_other {
         let last_used = rt.tab_last_used_ms.get(&tab.id).copied().unwrap_or(0);
-        candidate_tabs.push((last_used, tab.id.clone()));
+        if oldest.is_none_or(|(ts, _)| last_used < ts) {
+          oldest = Some((last_used, &tab.id));
+        }
       }
     }
-    candidate_tabs.sort_by_key(|(ts, _)| *ts);
-    candidate_tabs.into_iter().next().map(|(_, id)| id)
+    oldest.map(|(_, id)| id.to_owned())
   }
 
   async fn read_tab_for_muse_plugin(
@@ -621,7 +629,7 @@ impl SessionManager {
     result["tab"] = json!(tab_id);
     if let Some(title) = result["title"].as_str() {
       if let Ok(u) = view.url() {
-        self.update_builtin_browser_tab_meta(app, tab_id, u.as_str(), title);
+        self.update_builtin_browser_tab_meta(app, tab_id, view.label(), u.as_str(), title);
       }
     }
     let text = result.to_string();
@@ -630,6 +638,9 @@ impl SessionManager {
     }
     {
       let mut locked = self.inner.lock().await;
+      if !locked.builtin_browser_tabs.iter().any(|t| t.id == tab_id && t.label == view.label()) {
+        return Err(ENDED.to_string());
+      }
       locked
         .muse_plugin_state
         .observations
@@ -690,11 +701,15 @@ impl SessionManager {
     &self,
     app: &AppHandle,
     account_uuid: &str,
+    receiver: &watch::Receiver<bool>,
     connected: bool,
     err: Option<String>,
   ) {
     let bb = {
       let mut locked = self.inner.lock().await;
+      if !locked.muse_plugin_state.is_current_bridge(account_uuid, receiver) {
+        return;
+      }
       if connected {
         locked
           .muse_plugin_state
@@ -710,11 +725,6 @@ impl SessionManager {
           locked.muse_plugin_state.last_error = Some(e);
         }
       }
-      let mode = normalize_muse_plugin_relay_mode(&locked.store.settings.muse_browser_plugin.relay_mode);
-      if mode == "native_muse" {
-        locked.muse_plugin_state.running = !locked.muse_plugin_state.native_bridges.is_empty();
-        locked.muse_plugin_state.connected = !locked.muse_plugin_state.native_connected_uuids.is_empty();
-      }
       Self::builtin_browser_state_from_locked(&locked)
     };
     Self::emit_to_shell(app, "builtin-browser-state", &bb);
@@ -723,6 +733,9 @@ impl SessionManager {
   pub(crate) async fn record_native_muse_activity(&self, app: &AppHandle, text: String) {
     let bb = {
       let mut locked = self.inner.lock().await;
+      if locked.muse_plugin_state.last_activity.as_deref() == Some(text.as_str()) {
+        return;
+      }
       locked.muse_plugin_state.last_activity = Some(text);
       Self::builtin_browser_state_from_locked(&locked)
     };
@@ -739,25 +752,22 @@ impl SessionManager {
     })
   }
 
-  pub(crate) async fn cleanup_closed_native_bridge(&self, account_uuid: &str) {
-    let mut locked = self.inner.lock().await;
-    let should_remove = locked
-      .muse_plugin_state
-      .native_bridges
-      .get(account_uuid)
-      .is_some_and(|tx| tx.is_closed());
-    if should_remove {
+  pub(crate) async fn cleanup_closed_native_bridge(
+    &self,
+    app: &AppHandle,
+    account_uuid: &str,
+    receiver: &watch::Receiver<bool>,
+  ) {
+    let bb = {
+      let mut locked = self.inner.lock().await;
+      if !locked.muse_plugin_state.is_current_bridge(account_uuid, receiver) {
+        return;
+      }
       locked.muse_plugin_state.native_bridges.remove(account_uuid);
-    }
-    locked
-      .muse_plugin_state
-      .native_connected_uuids
-      .remove(account_uuid);
-    let mode = normalize_muse_plugin_relay_mode(&locked.store.settings.muse_browser_plugin.relay_mode);
-    if mode == "native_muse" {
-      locked.muse_plugin_state.running = !locked.muse_plugin_state.native_bridges.is_empty();
-      locked.muse_plugin_state.connected = !locked.muse_plugin_state.native_connected_uuids.is_empty();
-    }
+      locked.muse_plugin_state.native_connected_uuids.remove(account_uuid);
+      Self::builtin_browser_state_from_locked(&locked)
+    };
+    Self::emit_to_shell(app, "builtin-browser-state", &bb);
   }
 
   pub(crate) async fn native_muse_account_creds(
@@ -862,8 +872,6 @@ impl SessionManager {
         self.bump_store_disk_revision();
         self.schedule_debounced_store_save();
       }
-      locked.muse_plugin_state.running = false;
-      locked.muse_plugin_state.connected = false;
       locked.muse_plugin_state.last_error = None;
       locked.store.settings.muse_browser_plugin.enabled
     };
@@ -911,8 +919,6 @@ impl SessionManager {
         }
       }
       if enabled {
-        locked.muse_plugin_state.running = !locked.muse_plugin_state.native_bridges.is_empty();
-        locked.muse_plugin_state.connected = !locked.muse_plugin_state.native_connected_uuids.is_empty();
         if locked.muse_plugin_state.native_bridges.is_empty() {
           locked.muse_plugin_state.last_activity = Some("请先登录至少一个 Muse 账号，登录后将自动直连浏览器通道".to_string());
         } else if locked.muse_plugin_state.last_activity.is_none() {
@@ -1120,13 +1126,13 @@ impl SessionManager {
   ) -> Result<(), String> {
     let mut observations = HashMap::new();
     loop {
-      let reply = relay.post("device/poll", json!({"lease": id})).await?;
+      let reply = relay.post("device/poll", json!({"lease": id, "jobsOnly": true})).await?;
       let raw_jobs = extract_poll_jobs(&reply)?;
       if raw_jobs.is_empty() {
         continue;
       }
       for raw_job in raw_jobs {
-        let Ok(job) = serde_json::from_value::<Job>(raw_job.clone()) else {
+        let Ok(job) = Job::deserialize(raw_job) else {
           if let Some(job_id) = raw_job.get("id").and_then(Value::as_str) {
             let _ = relay
               .post(
@@ -1608,6 +1614,29 @@ mod tests {
   }
 
   #[tokio::test]
+  async fn tab_rebuild_and_removal_clear_observations_and_usage_records() {
+    let (manager, _, _rx) = fixture(true).await;
+    let mut state = manager.inner.lock().await;
+    let tab = "tab_1".to_owned();
+    state.muse_plugin_state.observations.insert("caller".into(), (tab.clone(), "old".into()));
+    SessionManager::migrate_muse_tab_labels_locked(&mut state, &[(tab.clone(), "new".into())]);
+    assert!(state.muse_plugin_state.observations.is_empty());
+    assert_eq!(state.muse_browser_share.as_ref().unwrap().tabs[&tab], "new");
+    state.builtin_browser_tab_last_active_ms.insert(tab.clone(), 1);
+    state.builtin_browser_discarded_tabs.insert(tab.clone(), super::super::DiscardedTab::Failed);
+    assert!(!SessionManager::builtin_browser_state_from_locked(&state).ready);
+    state.muse_plugin_state.caller_tabs.insert("caller".into(), vec![tab.clone()]);
+    state.muse_plugin_state.caller_active_tab.insert("caller".into(), tab.clone());
+    state.muse_plugin_state.observations.insert("caller".into(), (tab.clone(), "updated".into()));
+    SessionManager::forget_plugin_tab_locked(&mut state, &tab);
+    assert!(state.muse_plugin_state.caller_tabs.is_empty());
+    assert!(state.muse_plugin_state.caller_active_tab.is_empty());
+    assert!(state.muse_plugin_state.observations.is_empty());
+    assert!(state.builtin_browser_discarded_tabs.is_empty());
+    assert!(state.builtin_browser_tab_last_active_ms.is_empty());
+  }
+
+  #[tokio::test]
   async fn persistent_background_never_enrolls_private_user_tab_and_active_tab_sharing_is_scoped() {
     let (manager, id, _) = fixture_with_opts(true, true, true, true).await;
     let mut state = manager.inner.lock().await;
@@ -1624,6 +1653,18 @@ mod tests {
     assert!(SessionManager::validate_muse_tab_change(&state, &id, "builtin_muse", Some("private_tab")).is_err());
     SessionManager::set_muse_active_tab(&mut state, &id, "private_tab");
     assert!(!state.muse_browser_share.as_ref().unwrap().tabs.contains_key("private_tab"));
+  }
+
+  #[test]
+  fn old_bridge_cannot_change_status_after_reconnect() {
+    let mut state = MusePluginRuntimeStatusState::default();
+    let (old, old_rx) = watch::channel(false);
+    state.native_bridges.insert("account".into(), old);
+    assert!(state.is_current_bridge("account", &old_rx));
+    let (new, new_rx) = watch::channel(false);
+    state.native_bridges.insert("account".into(), new);
+    assert!(!state.is_current_bridge("account", &old_rx));
+    assert!(state.is_current_bridge("account", &new_rx));
   }
 
   #[test]

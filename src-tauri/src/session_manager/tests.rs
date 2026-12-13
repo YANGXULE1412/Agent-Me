@@ -1117,6 +1117,7 @@
         profile_verified: true,
         is_hidden: AtomicBool::new(false),
         direct_control_active: AtomicBool::new(false),
+        auto_control_active: AtomicBool::new(false),
         memory_low: AtomicBool::new(false),
       },
     );
@@ -1270,6 +1271,7 @@
         profile_verified: true,
         is_hidden: AtomicBool::new(false),
         direct_control_active: AtomicBool::new(false),
+        auto_control_active: AtomicBool::new(false),
         memory_low: AtomicBool::new(false),
       },
     );
@@ -1492,6 +1494,7 @@
         profile_verified: true,
         is_hidden: AtomicBool::new(false),
         direct_control_active: AtomicBool::new(false),
+        auto_control_active: AtomicBool::new(false),
         memory_low: AtomicBool::new(false),
       },
     );
@@ -2814,6 +2817,25 @@
   }
 
   #[test]
+  fn stale_or_equal_transport_cannot_override_newer_tcp_node() {
+    let mut current: ProxyPool = serde_json::from_value(serde_json::json!({
+      "id":"example", "name":"example", "updatedAtMs":42,
+      "subscriptionNodes":[{"id":"one", "name":"example", "server":"example.test",
+        "protocol":"vless", "port":443, "outbound":{}}]
+    })).unwrap();
+    let mut other = current.clone();
+    other.subscription_nodes[0].outbound = serde_json::json!({"transport":{"type":"ws"}});
+    for ts in [0, 40, 42] {
+      other.updated_at_ms = ts;
+      assert!(!SessionManager::merge_synced_pool(&mut current, other.clone()));
+      assert!(current.subscription_nodes[0].outbound.get("transport").is_none());
+    }
+    other.updated_at_ms = 43;
+    assert!(SessionManager::merge_synced_pool(&mut current, other.clone()));
+    assert_eq!(current, other);
+  }
+
+  #[test]
   fn single_node_pool_auto_vs_pinned_triggers_same_proxy_isolation() {
     let pool = crate::storage::ProxyPool {
       id: "pool-1".to_string(),
@@ -3125,6 +3147,23 @@
   }
 
   #[test]
+  fn mobile_routes_reject_desktop_only_nodes_without_discarding_bindings() {
+    let mut pool: ProxyPool = serde_json::from_value(serde_json::json!({
+      "id":"pool", "name":"pool", "subscriptionNodes":[{
+        "id":"sub","name":"sub","server":"example.test","protocol":"test","port":443,"outbound":{}
+      }]
+    })).unwrap();
+    assert!(SessionManager::check_mobile_pool_route(&pool, None).is_err());
+    pool.proxies.push("http://127.0.0.1:7890".into());
+    assert!(SessionManager::check_mobile_pool_route(&pool, Some("sub")).is_err());
+    assert!(SessionManager::check_mobile_pool_route(&pool, Some("manual:http://127.0.0.1:7890")).is_ok());
+    assert!(SessionManager::check_mobile_pool_route(&pool, None).is_ok());
+    assert!(SessionManager::check_mobile_relay(true).is_err());
+    assert!(SessionManager::check_mobile_relay(false).is_ok());
+    assert_eq!(pool.subscription_nodes.len(), 1);
+  }
+
+  #[test]
   fn strict_proxy_resolution_refuses_relay_account_when_relay_disabled_and_redacts_creds() {
     let masked = crate::session_manager::redact_proxy_credentials_in_text(
       "connect failed via http://alice:secret123@proxy.example.com:8080 timeout",
@@ -3296,6 +3335,23 @@
     );
   }
 
+  #[test]
+  fn login_import_only_cancels_cleanup_of_successfully_written_profiles() {
+    let key = |id: &str| AccountKey { provider_id: ProviderId::muse(), uuid: id.to_owned() };
+    let mut store = AccountsStoreFile {
+      pending_login_clear: vec![key("empty"), key("written"), key("failed")],
+      pending_cleanup: vec![key("deleted")],
+      ..Default::default()
+    };
+    assert!(!store.finish_imported_logins(&HashSet::new()));
+    let written = HashSet::from([key("written")]);
+    assert!(store.finish_imported_logins(&written));
+    assert!(!store.finish_imported_logins(&written));
+    assert_eq!(store.pending_login_clear, vec![key("empty"), key("failed")]);
+    assert!(store.profile_cleanup_pending(&key("deleted")));
+    assert!(!store.profile_cleanup_pending(&key("written")));
+  }
+
   #[tokio::test]
   async fn pending_login_clear_persists_across_store_reload() {
     let temp_dir = std::env::temp_dir().join(format!("maam-login-clr-{}", Uuid::new_v4()));
@@ -3314,6 +3370,8 @@
         "Retained",
       ));
       locked.store.pending_login_clear.push(key.clone());
+      assert!(locked.store.profile_cleanup_pending(&key));
+      assert!(!SessionManager::is_view_instance_valid(&locked, &key, 0));
       mgr.bump_store_disk_revision()
     };
     mgr.persist_store_serialized(rev).await.unwrap();
@@ -3348,7 +3406,7 @@
     last.insert("t4".to_string(), now - idle - 1);
     last.insert("t5".to_string(), now - idle - 1);
     let protected: HashSet<String> = ["t5".to_string()].into_iter().collect();
-    let discarded = HashSet::new();
+    let discarded = HashMap::new();
 
     let picked = SessionManager::pick_discardable_builtin_tabs(
       &tabs, Some("t1"), &discarded, &protected, &last, now, Some(idle),
@@ -3357,12 +3415,30 @@
     assert_eq!(picked, vec![("t2".to_string(), "lbl_t2".to_string())]);
   }
 
+  #[cfg(desktop)]
+  #[test]
+  fn repeated_page_reads_do_not_request_ui_updates_and_blank_resets_the_title() {
+    let mut tab = BuiltinBrowserTabEntry {
+      id: "t1".into(), label: "label".into(), url: "https://example.test/".into(), title: "Test".into(),
+    };
+    assert!(!SessionManager::apply_tab_meta(&mut tab, "retired", "about:blank", "Old title"));
+    assert_eq!(tab.url, "https://example.test/");
+    assert_eq!(tab.title, "Test");
+    for _ in 0..10_000 {
+      assert!(!SessionManager::apply_tab_meta(&mut tab, "label", "https://example.test/", "Test"));
+    }
+    assert!(SessionManager::apply_tab_meta(&mut tab, "label", "https://example.test/", "New title"));
+    assert!(SessionManager::apply_tab_meta(&mut tab, "label", "about:blank", ""));
+    assert_eq!(tab.title, "新标签页");
+    assert_eq!(tab.url, "about:blank");
+  }
+
   #[test]
   fn memory_pressure_discards_all_background_tabs_regardless_of_idle_time() {
     let tabs = bb_tabs(&[("t1", "https://a.example.com/"), ("t2", "https://b.example.com/"), ("t3", "https://c.example.com/")]);
     let now = 10_000_000u64;
     let last: HashMap<String, u64> = tabs.iter().map(|(id, _, _)| (id.clone(), now)).collect();
-    let discarded: HashSet<String> = ["t3".to_string()].into_iter().collect();
+    let discarded = HashMap::from([("t3".to_string(), DiscardedTab::Restoring)]);
     let picked = SessionManager::pick_discardable_builtin_tabs(
       &tabs, Some("t1"), &discarded, &HashSet::new(), &last, now, None,
     );
@@ -3374,7 +3450,7 @@
   fn tabs_without_activity_record_are_not_discarded_on_idle_check() {
     let tabs = bb_tabs(&[("t1", "https://a.example.com/"), ("t2", "https://b.example.com/")]);
     let picked = SessionManager::pick_discardable_builtin_tabs(
-      &tabs, Some("t1"), &HashSet::new(), &HashSet::new(), &HashMap::new(), 10_000_000, Some(1_000),
+      &tabs, Some("t1"), &HashMap::new(), &HashSet::new(), &HashMap::new(), 10_000_000, Some(1_000),
     );
     assert!(picked.is_empty());
   }
