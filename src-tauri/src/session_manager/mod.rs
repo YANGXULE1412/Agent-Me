@@ -367,6 +367,7 @@ struct WarmDesktopEntry {
   captured_identity_hint: Option<String>,
   watcher_running: bool,
   probe_notify: Arc<tokio::sync::Notify>,
+  identity_probe: Arc<Mutex<()>>,
   last_used_ms: u64,
   warmed_at_ms: u64,
   reply_pending_until_ms: u64,

@@ -1105,6 +1105,57 @@
 
   #[cfg(desktop)]
   #[test]
+  fn timed_out_identity_probe_does_not_queue_more_work_for_the_same_page() {
+    let page = Arc::new(Mutex::new(()));
+    let gate = Arc::downgrade(&page);
+    let begin = || SessionManager::identity_probe_channel(&gate);
+    let (rx, finish) = begin().unwrap();
+    drop(rx);
+    assert!(begin().is_none(), "timeout must not release the running script");
+    let next_page = Arc::new(Mutex::new(()));
+    let (mut next_rx, next_finish) = SessionManager::identity_probe_channel(&Arc::downgrade(&next_page)).unwrap();
+    finish(String::new());
+    assert!(next_page.try_lock().is_err(), "late completion belongs to the old page");
+    next_finish("ok".into());
+    assert_eq!(next_rx.try_recv().unwrap(), "ok");
+    assert!(next_page.try_lock().is_ok());
+    let (_, cancelled) = begin().unwrap();
+    drop(cancelled);
+    assert!(begin().is_some(), "dispatch failure must release the permit");
+    drop(page);
+    assert!(begin().is_none(), "a scheduled refresh cannot probe a replaced document");
+  }
+
+  #[cfg(desktop)]
+  #[test]
+  fn muse_identity_probe_stays_responsive_around_inline_media() {
+    run_desktop_identity_probe(r#"
+      const assert = require('node:assert/strict');
+      const vm = require('node:vm');
+      const probe = new vm.Script(require('node:fs').readFileSync(0, 'utf8'));
+      const storage = {length:0, getItem:()=>null};
+      const media = 'data:image/png;base64,' + 'A'.repeat(120000);
+      const sample = JSON.stringify({picture:media, label:'support@site.test,user+7@host.test'});
+      const read = (chunks, scripts, body = '', host = 'muse.ai') => {
+        const location = {hostname:host, pathname:'/chat'};
+        const document = {readyState:'complete', body:{innerText:body}, images:[],
+          querySelector:()=>null, querySelectorAll:s=>s==='script[type="application/json"]'?scripts:[]};
+        const window = {document, location, __maamAuthCheck:{status:'ok'}, __next_f:chunks};
+        const env = {window, self:window, document, location, localStorage:storage, sessionStorage:storage,
+          getComputedStyle:()=>({}), URL};
+        return JSON.parse(probe.runInNewContext(env, {timeout:1200}));
+      };
+      assert.equal(read([[1,sample]], []).email, 'user+7@host.test');
+      assert.equal(read([], [{textContent:sample}]).email, 'user+7@host.test');
+      assert.equal(read([], [], sample).email, 'user+7@host.test');
+      assert.equal(read([], [], sample, 'accountscenter.meta.com').email, 'user+7@host.test');
+      assert.equal(read([[1,media+' @unassigned']], []).email, '');
+      assert.equal(read([[1,'person@site.test']], []).email, 'person@site.test');
+    "#);
+  }
+
+  #[cfg(desktop)]
+  #[test]
   fn visible_muse_agent_name_beats_cache_and_ignores_chat_and_hidden_headers() {
     run_desktop_identity_probe(r#"
       const assert = require('node:assert/strict');
@@ -1578,6 +1629,7 @@
         captured_identity_hint: None,
         watcher_running: false,
         probe_notify: Arc::new(tokio::sync::Notify::new()),
+        identity_probe: Arc::default(),
         last_used_ms: 1,
         warmed_at_ms: 1,
         reply_pending_until_ms: 0,
@@ -1745,6 +1797,7 @@
         captured_identity_hint: None,
         watcher_running: false,
         probe_notify: Arc::new(tokio::sync::Notify::new()),
+        identity_probe: Arc::default(),
         last_used_ms: 1,
         warmed_at_ms: 1,
         reply_pending_until_ms: 0,
@@ -1971,6 +2024,7 @@
         captured_identity_hint: None,
         watcher_running: false,
         probe_notify: Arc::new(tokio::sync::Notify::new()),
+        identity_probe: Arc::default(),
         last_used_ms: 1,
         warmed_at_ms: 1,
         reply_pending_until_ms: 0,

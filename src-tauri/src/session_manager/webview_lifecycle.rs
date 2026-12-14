@@ -423,16 +423,19 @@ impl SessionManager {
           .warm_pool
           .iter()
           .filter(|(k, _)| force || !isolate_same_proxy || active_key.as_ref() == Some(*k))
-          .map(|(k, v)| (k.clone(), v.webview_label.clone(), v.view_instance_id))
+          .map(|(k, v)| (k.clone(), v.webview_label.clone(), v.view_instance_id, Arc::downgrade(&v.identity_probe)))
           .collect::<Vec<_>>()
       };
 
       #[cfg(target_os = "macos")]
-      let warm_set: HashSet<AccountKey> = warm_targets.iter().map(|(k, _, _)| k.clone()).collect();
+      let warm_set: HashSet<AccountKey> = warm_targets.iter().map(|(k, ..)| k.clone()).collect();
 
-      for (idx, (key, wv_label, vid)) in warm_targets.into_iter().enumerate() {
+      for (idx, (key, wv_label, vid, probe_gate)) in warm_targets.into_iter().enumerate() {
         if idx > 0 {
           tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+        if probe_gate.upgrade().is_none() {
+          continue;
         }
         if let Some(wv) = app.get_webview(&wv_label) {
           let _ = wv.eval(r#"(() => {
@@ -450,7 +453,7 @@ impl SessionManager {
           let app_handle = app.clone();
           tauri::async_runtime::spawn(async move {
             tokio::time::sleep(std::time::Duration::from_millis(350)).await;
-            if let Some(probe) = Self::eval_identity_probe(&wv).await {
+            if let Some(probe) = Self::eval_identity_probe(&wv, probe_gate).await {
               if probe.is_auth {
                 let resolved_identity = if !probe.email.is_empty() {
                   Some(probe.email)
@@ -1813,6 +1816,7 @@ impl SessionManager {
             }
             entry.paint_ready = false;
             entry.input_ready = false;
+            entry.identity_probe = Arc::default();
             // Only a new, verified foreground view can be shown before all subresources
             // finish. Windows proxy views still require the native navigation result.
             if !handle_page_load || started_gen != 1 || !entry.profile_verified
@@ -2411,6 +2415,7 @@ impl SessionManager {
           captured_identity_hint: None,
           watcher_running: false,
           probe_notify: Arc::new(tokio::sync::Notify::new()),
+          identity_probe: Arc::default(),
           last_used_ms: now_ms(),
           warmed_at_ms: now_ms(),
           reply_pending_until_ms: 0,
@@ -3234,6 +3239,7 @@ impl SessionManager {
           captured_identity_hint: None,
           watcher_running: false,
           probe_notify: Arc::new(tokio::sync::Notify::new()),
+          identity_probe: Arc::default(),
           last_used_ms: 0,
           warmed_at_ms: now_ms(),
           reply_pending_until_ms: 0,
@@ -4521,11 +4527,12 @@ impl SessionManager {
       }
       let mut resolved_email: Option<String> = None;
       let mut fallback_display_name: Option<String> = None;
+      let mut temp_probe = Arc::default();
       for attempt in 0..16 {
-        if attempt == 5 {
-          let _ = temp_wv.navigate(personal_url.clone());
-        } else if attempt == 10 {
-          let _ = temp_wv.navigate(meta_home_url.clone());
+        if (attempt == 5 && temp_wv.navigate(personal_url.clone()).is_ok())
+          || (attempt == 10 && temp_wv.navigate(meta_home_url.clone()).is_ok())
+        {
+          temp_probe = Arc::default();
         }
         tokio::time::sleep(std::time::Duration::from_millis(if attempt == 0 { 900 } else { 650 }))
           .await;
@@ -4541,7 +4548,7 @@ impl SessionManager {
         if !still_needed {
           break;
         }
-        let Some(probe) = Self::eval_identity_probe(&temp_wv).await else {
+        let Some(probe) = Self::eval_identity_probe(&temp_wv, Arc::downgrade(&temp_probe)).await else {
           continue;
         };
         if probe.logged_out {
@@ -4617,6 +4624,7 @@ impl SessionManager {
       let mut stale_session_reset_done = false;
       let mut has_confirmed_auth = false;
       let mut meta_center_probed = false;
+      let mut popup_probe = (String::new(), Arc::default());
       let mut next_delay_ms: Option<u64> = None;
       loop {
         if let Some(delay_ms) = next_delay_ms.take() {
@@ -4647,7 +4655,7 @@ impl SessionManager {
               .is_some_and(|s| s.account_key == key);
             locked.warm_pool.get(&key).and_then(|e| {
               if e.view_instance_id == view_instance_id && e.alive_flag.load(Ordering::SeqCst) {
-                Some((e.webview_label.clone(), e.popup_label.clone(), active_now))
+                Some((e.webview_label.clone(), e.popup_label.clone(), active_now, Arc::downgrade(&e.identity_probe)))
               } else {
                 None
               }
@@ -4655,7 +4663,7 @@ impl SessionManager {
           }
         };
 
-        let Some((wv_label, popup_label, is_active_slot)) = watcher_target else {
+        let Some((wv_label, popup_label, is_active_slot, probe_gate)) = watcher_target else {
           let mut locked = mgr.inner.lock().await;
           if let Some(entry) = locked.warm_pool.get_mut(&key) {
             if entry.view_instance_id == view_instance_id {
@@ -4667,7 +4675,10 @@ impl SessionManager {
 
         if let Some(p_label) = popup_label {
           if let Some(p_wv) = app.get_webview(&p_label) {
-            if let Some(probe) = Self::eval_identity_probe(&p_wv).await {
+            if popup_probe.0 != p_label {
+              popup_probe = (p_label.clone(), Arc::default());
+            }
+            if let Some(probe) = Self::eval_identity_probe(&p_wv, Arc::downgrade(&popup_probe.1)).await {
               let popup_hint = if !probe.email.is_empty() {
                 Some(probe.email)
               } else if !probe.typed.is_empty() {
@@ -4678,7 +4689,7 @@ impl SessionManager {
               if let Some(hint_val) = popup_hint {
                 let mut locked = mgr.inner.lock().await;
                 if let Some(entry) = locked.warm_pool.get_mut(&key) {
-                  if entry.view_instance_id == view_instance_id {
+                  if entry.view_instance_id == view_instance_id && entry.popup_label.as_ref() == Some(&p_label) {
                     entry.captured_identity_hint = Some(hint_val);
                   }
                 }
@@ -4696,7 +4707,7 @@ impl SessionManager {
           }
           break;
         };
-        let Some(probe) = Self::eval_identity_probe(&main_wv).await else {
+        let Some(probe) = Self::eval_identity_probe(&main_wv, probe_gate).await else {
           next_delay_ms = Some(if tick_count < 6 { 800 } else { 6500 });
           continue;
         };
@@ -4932,22 +4943,35 @@ impl SessionManager {
   }
 
   #[cfg(desktop)]
-  pub(super) async fn eval_identity_probe(webview: &tauri::Webview) -> Option<DesktopProbeResult> {
-    let (tx, rx) = tokio::sync::oneshot::channel::<String>();
-    let tx_cell = Arc::new(std::sync::Mutex::new(Some(tx)));
-    let tx_inner = Arc::clone(&tx_cell);
-    webview
-      .eval_with_callback(IDENTITY_PROBE_JS, move |raw| {
-        if let Some(sender) = tx_inner.lock().unwrap_or_else(|e| e.into_inner()).take() {
-          let _ = sender.send(raw);
-        }
-      })
-      .ok()?;
+  pub(super) fn identity_probe_channel(
+    gate: &std::sync::Weak<Mutex<()>>,
+  ) -> Option<(tokio::sync::oneshot::Receiver<String>, impl Fn(String) + Send + 'static)> {
+    // Dropping the receiver on timeout doesn't cancel WebKit's queued script.
+    // Keep the permit with its callback so a watcher and a refresh cannot pile up.
+    let permit = gate.upgrade()?.try_lock_owned().ok()?;
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let pending = std::sync::Mutex::new(Some((tx, permit)));
+    Some((rx, move |raw| {
+      if let Some((sender, permit)) = pending.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        drop(permit);
+        let _ = sender.send(raw);
+      }
+    }))
+  }
+
+  #[cfg(desktop)]
+  async fn eval_identity_probe(
+    webview: &tauri::Webview,
+    gate: std::sync::Weak<Mutex<()>>,
+  ) -> Option<DesktopProbeResult> {
+    let (rx, callback) = Self::identity_probe_channel(&gate)?;
+    webview.eval_with_callback(IDENTITY_PROBE_JS, callback).ok()?;
 
     let raw = tokio::time::timeout(std::time::Duration::from_millis(1200), rx)
       .await
       .ok()?
       .ok()?;
+    gate.upgrade()?;
 
     let inner_json = serde_json::from_str::<String>(&raw).ok()?;
     let val = serde_json::from_str::<serde_json::Value>(&inner_json).ok()?;

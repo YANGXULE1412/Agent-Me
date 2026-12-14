@@ -401,8 +401,8 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
   private var consecutiveLoggedOutCount = 0
   private var capturedTypedIdentity: String = ""
   private var probeTimer: Timer?
-  private var probeGeneration: UInt64 = 0
-  private var probeBusyUntil: TimeInterval = 0
+  private var mainProbe: UUID?
+  private var popupProbe: UUID?
   private var nextRoutineProbe: TimeInterval = 0
   private var memoryWarningUntil: TimeInterval = 0
   private var staleResetDone = false
@@ -579,8 +579,7 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
       persistLegacyCookiesIfNeeded()
     }
     currentSpec = spec
-    probeGeneration &+= 1
-    probeBusyUntil = 0
+    mainProbe = nil
     nextRoutineProbe = 0
     committedSent = false
     consecutiveLoggedOutCount = 0
@@ -756,6 +755,7 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
   }
 
   private func closePopupWebView() {
+    popupProbe = nil
     popupWebView?.stopLoading()
     popupWebView?.removeFromSuperview()
     popupWebView = nil
@@ -816,10 +816,10 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
   }
 
   func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+    if webView === popupWebView { popupProbe = nil }
     guard webView === mainWebView else { return }
     // A callback from the previous document cannot confirm this navigation.
-    probeGeneration &+= 1
-    probeBusyUntil = 0
+    mainProbe = nil
     nextRoutineProbe = 0
     guard let url = webView.url, url.absoluteString != "about:blank" else { return }
     if !committedSent && AccountSessionCoordinator.shared.hostMatchesAllowed(url, allowedHosts: currentSpec.allowedHosts) {
@@ -958,17 +958,17 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
     let spec = currentSpec
     let now = ProcessInfo.processInfo.systemUptime
     guard let main = mainWebView, UIApplication.shared.applicationState == .active,
-          AccountSessionCoordinator.shared.isCurrent(spec.switchSeq, spec.viewInstanceId),
-          now >= probeBusyUntil else { return }
+          AccountSessionCoordinator.shared.isCurrent(spec.switchSeq, spec.viewInstanceId) else { return }
     if routine && popupWebView == nil && now < nextRoutineProbe { return }
-    probeGeneration &+= 1
-    let generation = probeGeneration
-    probeBusyUntil = now + 5
-    nextRoutineProbe = 0
-    if let popup = popupWebView, !popupContainer.isHidden {
+    // Timer expiry does not cancel a WebKit evaluation. Each document can have one pending request.
+    if let popup = popupWebView, !popupContainer.isHidden, popupProbe == nil {
+      let request = UUID()
+      popupProbe = request
       popup.evaluateJavaScript(Self.identityProbeJs) { [weak self, weak popup] result, _ in
-        guard let self = self, let popup = popup, self.popupWebView === popup,
-              self.probeGeneration == generation,
+        guard let self = self, self.popupProbe == request else { return }
+        self.popupProbe = nil
+        guard let popup = popup, self.popupWebView === popup,
+              AccountSessionCoordinator.shared.isCurrent(spec.switchSeq, spec.viewInstanceId),
               let jsonStr = result as? String,
               let data = jsonStr.data(using: .utf8),
               let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
@@ -984,9 +984,13 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
       }
     }
 
+    guard mainProbe == nil else { return }
+    let request = UUID()
+    mainProbe = request
+    nextRoutineProbe = 0
     main.evaluateJavaScript(Self.identityProbeJs) { [weak self] result, _ in
-      guard let self = self, self.probeGeneration == generation else { return }
-      self.probeBusyUntil = 0
+      guard let self = self, self.mainProbe == request else { return }
+      self.mainProbe = nil
       guard AccountSessionCoordinator.shared.isCurrent(spec.switchSeq, spec.viewInstanceId),
             let jsonStr = result as? String,
             let data = jsonStr.data(using: .utf8),
@@ -1364,10 +1368,18 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
     const bodyText = (document.body && document.body.innerText) || '';
     const bad = /^(support|privacy|help|legal|press|noreply|no-reply|info|security|contact|abuse|feedback|sales|terms|hello|team|admin)@/i;
     const providerMail = /@(?:[a-z0-9-]+\.)?(?:muse\.ai|hark\.com|cue\.im|manus\.im|meta\.com|facebook\.com)$/i;
-    const re = /[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g;
+    const appendRawEmails = (raw, out) => {
+      if (typeof raw !== 'string' || !raw.includes('@')) return;
+      // Start at a token boundary so long inline media is scanned only once.
+      const address = /(?:^|[^a-zA-Z0-9._%+-])([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})/g;
+      let match;
+      while ((match = address.exec(raw)) !== null) out.push(match[1]);
+    };
     if (isExtLogin) {
       if (isMetaCenter && document.readyState !== 'loading') {
-        const cands = (bodyText.match(re) || []).map((s) => s.toLowerCase()).filter((s) => !bad.test(s) && !s.endsWith('@example.com'));
+        const matches = [];
+        appendRawEmails(bodyText, matches);
+        const cands = matches.map((s) => s.toLowerCase()).filter((s) => !bad.test(s) && !s.endsWith('@example.com'));
         const metaEmail = cands.find((e) => !providerMail.test(e)) || cands[0] || '';
         return JSON.stringify({ auth: false, loggedOut: false, staleSession: false, typed, email: metaEmail, avatar: '', quotaText: '', quotaPct: null, quotaDetail: null });
       }
@@ -1432,8 +1444,7 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
     let quotaPct = detail && typeof detail.planUsedPercent === 'number' ? Math.max(0, 100 - detail.planUsedPercent) : (window.__maamQuota ? window.__maamQuota.pct : null);
     const cands = [];
     if (window.__maamApiEmail) cands.push(window.__maamApiEmail);
-    const bm = bodyText.match(re);
-    if (bm) cands.push(...bm);
+    appendRawEmails(bodyText, cands);
     const clean = cands.map((x) => String(x).toLowerCase()).filter((x) => !bad.test(x) && !x.endsWith('@example.com'));
     const foundEmail = clean.find((e) => !providerMail.test(e)) || clean[0] || '';
     return JSON.stringify({ auth: true, loggedOut: false, staleSession: false, typed, email: foundEmail, avatar: '', quotaText, quotaPct, quotaDetail: detail });

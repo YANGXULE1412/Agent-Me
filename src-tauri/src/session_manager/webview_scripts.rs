@@ -2191,6 +2191,14 @@ pub(super) const IDENTITY_PROBE_JS: &str = r#"(() => {
       const r = el.getBoundingClientRect();
       return r.width > 120 && r.height > 20;
     });
+    const appendRawEmails = (raw, out) => {
+      if (typeof raw !== 'string' || !raw.includes('@')) return;
+      // Start only at a token boundary. Retrying from every offset in inline
+      // media blocks the WebView's main thread even after the native timeout.
+      const address = /(?:^|[^a-zA-Z0-9._%+-])([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})/g;
+      let match;
+      while ((match = address.exec(raw)) !== null) out.push(match[1]);
+    };
     if (isExternalLoginHost) {
       if (/^\/(login|signin|signup|auth)\b/.test(path) || hasVisibleLoginInput()) {
         return makeLoggedOut(false);
@@ -2199,13 +2207,8 @@ pub(super) const IDENTITY_PROBE_JS: &str = r#"(() => {
         const metaBodyText = (document.body && document.body.innerText) || '';
         const badMeta = /^(support|privacy|help|legal|press|noreply|no-reply|info|security|contact|abuse|feedback|sales|terms|hello|team|admin|postmaster|notifications)@/i;
         const providerMeta = /@(?:[a-z0-9-]+\.)?(?:muse\.ai|hark\.com|meta\.com|facebook\.com)$/i;
-        const metaEmailRe = /[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g;
         const metaCands = [];
-        const pushMetaRaw = (raw) => {
-          if (typeof raw !== 'string' || !raw.includes('@')) return;
-          const m = raw.match(metaEmailRe);
-          if (m) metaCands.push(...m);
-        };
+        const pushMetaRaw = raw => appendRawEmails(raw, metaCands);
         document.querySelectorAll('[data-email],[aria-label*="@"],[title*="@"],a[href^="mailto:"]').forEach((el) => {
           const raw = (el.getAttribute('data-email') || el.getAttribute('aria-label') || el.getAttribute('title') || el.getAttribute('href') || '').replace(/^mailto:/i, '');
           pushMetaRaw(raw);
@@ -2681,13 +2684,8 @@ pub(super) const IDENTITY_PROBE_JS: &str = r#"(() => {
 
     const bad = /^(support|privacy|help|legal|press|noreply|no-reply|info|security|contact|abuse|feedback|sales|terms|hello|team|admin|postmaster|notifications)@/i;
     const providerMail = /@(?:[a-z0-9-]+\.)?(?:muse\.ai|hark\.com|cue\.im|manus\.im|meta\.com|facebook\.com)$/i;
-    const re = /[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g;
     const candidates = [];
-    const pushRawEmails = (raw) => {
-      if (typeof raw !== 'string' || !raw.includes('@')) return;
-      const m = raw.match(re);
-      if (m) candidates.push(...m);
-    };
+    const pushRawEmails = raw => appendRawEmails(raw, candidates);
     if (window.__maamApiEmail) candidates.push(window.__maamApiEmail);
 
     try {
@@ -2710,10 +2708,7 @@ pub(super) const IDENTITY_PROBE_JS: &str = r#"(() => {
             if (chunkStr.includes('@') && chunkStr.length < 180000) {
               let km;
               while ((km = keyedEmailRe.exec(chunkStr)) !== null) nfEmails.push(km[1]);
-              if (nfEmails.length === 0) {
-                const gm = chunkStr.match(re);
-                if (gm) nfEmails.push(...gm);
-              }
+              if (nfEmails.length === 0) appendRawEmails(chunkStr, nfEmails);
             }
             if (/hatch|companion|character|agent|museName|muse_name/i.test(chunkStr) && chunkStr.length < 180000) {
               let am;
@@ -2768,10 +2763,7 @@ pub(super) const IDENTITY_PROBE_JS: &str = r#"(() => {
               let km;
               while ((km = keyedEmailRe.exec(raw)) !== null) metaEmails.push(km[1]);
               keyedEmailRe.lastIndex = 0;
-              if (metaEmails.length === 0) {
-                const gm = raw.match(re);
-                if (gm) metaEmails.push(...gm);
-              }
+              if (metaEmails.length === 0) appendRawEmails(raw, metaEmails);
             }
             if (!metaName && /contact_point|viewer|account_center|user_id|actor_id|identity/i.test(raw)) {
               const nm = keyedNameRe.exec(raw);

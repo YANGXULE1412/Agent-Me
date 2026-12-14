@@ -21,7 +21,6 @@ import android.os.Environment
 import android.os.Handler
 import android.os.Looper
 import android.os.Message
-import android.os.SystemClock
 import android.provider.MediaStore
 import android.text.TextUtils
 import android.util.Base64
@@ -74,6 +73,7 @@ import java.net.Proxy
 import java.net.URL
 import java.net.URLDecoder
 import java.util.UUID
+import java.util.WeakHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicLong
 
@@ -109,6 +109,8 @@ class AccountWebActivity : AppCompatActivity() {
     private var pendingWebPermissionAllowedResources: Array<String>? = null
     private val uiHandler = Handler(Looper.getMainLooper())
     private var identityProbeRunnable: Runnable? = null
+    private val pendingIdentityProbes = WeakHashMap<WebView, Any>()
+    private var refreshAfterProbe = false
     private var probeAwaitingConfirm: Boolean = false
     private val downloadExecutor = Executors.newSingleThreadExecutor()
     private val activeSessionGeneration = AtomicLong(1L)
@@ -823,26 +825,29 @@ class AccountWebActivity : AppCompatActivity() {
                   return JSON.stringify({ auth: true, loggedOut: false, typed: dbState.name || typed, email: '', avatar: dbState.avatar || '', quotaText: '', quotaPct: null, quotaDetail: '' });
                 }
                 const bad = /^(support|privacy|help|legal|press|noreply|no-reply|info|security|contact|abuse|feedback|sales|terms)@/i;
-                const re = /[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g;
+                const appendRawEmails = (raw, out) => {
+                  if (typeof raw !== 'string' || !raw.includes('@')) return;
+                  // Start at a token boundary so long inline media is scanned only once.
+                  const address = /(?:^|[^a-zA-Z0-9._%+-])([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})/g;
+                  let match;
+                  while ((match = address.exec(raw)) !== null) out.push(match[1]);
+                };
                 const candidates = [];
                 if (window.__maamApiEmail) candidates.push(window.__maamApiEmail);
                 document.querySelectorAll('[data-email],[aria-label*="@"],[title*="@"],a[href^="mailto:"]').forEach((el) => {
                   const raw = (el.getAttribute('data-email') || el.getAttribute('aria-label') || el.getAttribute('title') || el.getAttribute('href') || '').replace(/^mailto:/i, '');
-                  const m = raw.match(re);
-                  if (m) candidates.push(...m);
+                  appendRawEmails(raw, candidates);
                 });
                 try {
                   for (let i = 0; i < localStorage.length; i++) {
                     const k = localStorage.key(i);
                     const val = k ? localStorage.getItem(k) : '';
                     if (val && val.includes('@') && val.length < 4000) {
-                      const m = val.match(re);
-                      if (m) candidates.push(...m);
+                      appendRawEmails(val, candidates);
                     }
                   }
                 } catch (_) {}
-                const textMatches = bodyText.match(re);
-                if (textMatches) candidates.push(...textMatches);
+                appendRawEmails(bodyText, candidates);
                 const extractAvatar = () => {
                   const list = document.querySelectorAll('[data-hatch-media-owner="avatar-layer"], [data-hatch-avatar-host] img, [data-hatch-avatar-host] video, [class*="hatch-avatar"] img, [class*="avatar" i] img');
                   for (const el of list) {
@@ -1534,6 +1539,8 @@ class AccountWebActivity : AppCompatActivity() {
             created.webViewClient = object : WebViewClient() {
                 override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {
                     if (view !== mainWebView || currentSpec !== spec) return
+                    pendingIdentityProbes.remove(view)
+                    refreshAfterProbe = false
                     mainLoadFailed = false
                     committedAuthority = null
                     spec.timezoneInitScript?.takeIf { it.isNotBlank() }?.let { tzScript ->
@@ -1605,6 +1612,10 @@ class AccountWebActivity : AppCompatActivity() {
                         lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) &&
                         !probeAwaitingConfirm
                     ) {
+                        if (pendingIdentityProbes.containsKey(view)) {
+                            refreshAfterProbe = true
+                            return
+                        }
                         uiHandler.removeCallbacks(runnable)
                         uiHandler.post(runnable)
                     }
@@ -1911,6 +1922,7 @@ class AccountWebActivity : AppCompatActivity() {
                 if (view !== popupWebView || !AccountSessionCoordinator.isCurrent(spec.switchSeq, spec.viewInstanceId)) {
                     return
                 }
+                pendingIdentityProbes.remove(view)
                 spec.timezoneInitScript?.takeIf { it.isNotBlank() }?.let { tzScript ->
                     view.evaluateJavascript(tzScript, null)
                 }
@@ -2006,6 +2018,7 @@ class AccountWebActivity : AppCompatActivity() {
     private fun stopIdentityProbeLoop() {
         identityProbeRunnable?.let { uiHandler.removeCallbacks(it) }
         identityProbeRunnable = null
+        refreshAfterProbe = false
         probeAwaitingConfirm = false
     }
 
@@ -2027,49 +2040,50 @@ class AccountWebActivity : AppCompatActivity() {
         return "window.__maamIsCustom = true; window.__maamCustomHost = ${JSONObject.quote(customHost)};\n$IDENTITY_PROBE_SCRIPT"
     }
 
+    private fun evaluateIdentityProbe(view: WebView?, script: String, complete: (String?) -> Unit) {
+        // A timer tick or a resume does not cancel JavaScript already running in this document.
+        if (view == null || pendingIdentityProbes.containsKey(view)) return
+        val request = Any()
+        pendingIdentityProbes[view] = request
+        view.evaluateJavascript(script) { raw ->
+            if (pendingIdentityProbes[view] !== request) return@evaluateJavascript
+            pendingIdentityProbes.remove(view)
+            complete(raw)
+        }
+    }
+
     private fun startIdentityProbeLoop(spec: AndroidAccountSessionSpec) {
         stopIdentityProbeLoop()
         val probeScript = buildProbeScript(spec)
         var consecutiveLoggedOut = 0
         var loggedOutReported = false
         val task = object : Runnable {
-            private var probeSeq = 0L
-            private var busyUntil = 0L
-            private var refreshQueued = false
-
             override fun run() {
+                if (identityProbeRunnable !== this) return
                 if (!AccountSessionCoordinator.isCurrent(spec.switchSeq, spec.viewInstanceId)) {
                     stopIdentityProbeLoop()
                     return
                 }
-                val now = SystemClock.elapsedRealtime()
-                if (now < busyUntil) {
-                    // onPageFinished requested a check while the prior document was still being read.
-                    refreshQueued = true
-                    uiHandler.postDelayed(this, busyUntil - now)
-                    return
-                }
-                refreshQueued = false
-                val seq = ++probeSeq
-                busyUntil = now + 4500L
                 val popup = popupWebView
-                popup?.evaluateJavascript(probeScript) { raw ->
-                    if (seq != probeSeq || identityProbeRunnable !== this || popup !== popupWebView ||
-                        !AccountSessionCoordinator.isCurrent(spec.switchSeq, spec.viewInstanceId)) return@evaluateJavascript
+                evaluateIdentityProbe(popup, probeScript) { raw ->
+                    if (identityProbeRunnable !== this || popup !== popupWebView ||
+                        !AccountSessionCoordinator.isCurrent(spec.switchSeq, spec.viewInstanceId)) return@evaluateIdentityProbe
                     parseProbeOutput(raw)?.let { parsed ->
                         if (parsed.typed.isNotEmpty()) {
                             capturedIdentityHint = parsed.typed
                         }
                     }
                 }
-                mainWebView?.evaluateJavascript(probeScript) { raw ->
-                    if (seq != probeSeq || identityProbeRunnable !== this ||
-                        !AccountSessionCoordinator.isCurrent(spec.switchSeq, spec.viewInstanceId)) return@evaluateJavascript
-                    busyUntil = 0L
-                    if (refreshQueued) {
-                        uiHandler.removeCallbacks(this)
-                        uiHandler.post(this)
-                        return@evaluateJavascript
+                val main = mainWebView
+                evaluateIdentityProbe(main, probeScript) { raw ->
+                    if (main !== mainWebView ||
+                        !AccountSessionCoordinator.isCurrent(spec.switchSeq, spec.viewInstanceId)) return@evaluateIdentityProbe
+                    if (identityProbeRunnable !== this || refreshAfterProbe) {
+                        val active = identityProbeRunnable ?: return@evaluateIdentityProbe
+                        refreshAfterProbe = false
+                        uiHandler.removeCallbacks(active)
+                        uiHandler.post(active)
+                        return@evaluateIdentityProbe
                     }
                     val parsed = parseProbeOutput(raw)
                     if (parsed != null) {
