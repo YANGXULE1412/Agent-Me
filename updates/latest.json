@@ -1,20 +1,20 @@
 {
   "version": "0.8.15",
-  "notes": "- v0.8.15 修复部分 Muse 账号网页卡死，避免长内容和重复检测阻塞输入与切页\n- chore(release): sync updates/latest.json for v0.8.14",
-  "pub_date": "2026-12-14T02:57:44Z",
+  "notes": "- v0.8.15 桌面修复版：修复 Muse 改名后侧栏仍显示旧名，保留手动备注\n- chore(release): sync updates/latest.json for v0.8.15\n- v0.8.15 修复部分 Muse 账号网页卡死，避免长内容和重复检测阻塞输入与切页\n- chore(release): sync updates/latest.json for v0.8.14",
+  "pub_date": "2026-12-15T02:29:35Z",
   "release_page_url": "https://github.com/YANGXULE1412/Agent-Me/releases/tag/v0.8.15",
   "platforms": {
     "macos": {
       "url": "https://github.com/YANGXULE1412/Agent-Me/releases/download/v0.8.15/agent-me-macos-universal.app.tar.gz",
-      "sha256": "f5f8da1fde92843a0b865b17eb2535a88e26f04eafbeb25f3b4a44c35c20a7e0",
+      "sha256": "1ccf21f114c6b424ca31d4744931cc7bdd7e2d77e7453c71b8052a8ad6217931",
       "filename": "agent-me-macos-universal.app.tar.gz",
-      "size": 79850910
+      "size": 79853537
     },
     "windows": {
       "url": "https://github.com/YANGXULE1412/Agent-Me/releases/download/v0.8.15/agent-me-windows-x64-setup.exe",
-      "sha256": "fd8e4c4143b6599ea6f7c77f86eea50a7fe8e23f557823cd54ae5c542a4f2129",
+      "sha256": "377bbddee517d833e433b80310618c0e9970a55a4ada56dc0c7e8f8addca6e8c",
       "filename": "agent-me-windows-x64-setup.exe",
-      "size": 30151853
+      "size": 30158130
     },
     "android": {
       "url": "https://github.com/YANGXULE1412/Agent-Me/releases/download/v0.8.15/agent-me-android-universal-release.apk",
