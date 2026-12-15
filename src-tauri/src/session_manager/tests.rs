@@ -1173,12 +1173,13 @@
       const message = el('聊天里的文字',rect(414,72,52,20));
       message.closest = s=>s.includes('data-message-id') ? {} : null;
       card.querySelectorAll = ()=>[avatar, message, name];
-      let direct = [hidden, message, name], anchors = [], media = [], dialog = false;
+      let direct = [hidden, message, name], anchors = [], media = [], dialogs = [];
+      const dialog = {isConnected:true, hidden:false, getBoundingClientRect:()=>rect(300,0,400,600)};
       const document = {
         title:'出行清单 - Muse', readyState:'complete', body:{innerText:''}, images:[],
-        querySelector: s=>s.includes('aria-modal') && dialog ? {} : document.querySelectorAll(s)[0] || null,
+        querySelector: s=>document.querySelectorAll(s)[0] || null,
         querySelectorAll: s=>s.includes('hatch-name') ? direct : s.startsWith('[data-hatch-avatar-host],') ? anchors :
-          s === 'img, video, canvas' ? media : [],
+          s === 'img, video, canvas' ? media : s.includes('aria-modal') ? dialogs : [],
       };
       const window = {document, location, innerWidth:880, innerHeight:680, __maamAuthCheck:{status:'ok'},
         __maamAgentName:'缓存旧名', __maamApiName:'账号姓名'};
@@ -1189,14 +1190,19 @@
       anchors = [hidden,avatar];
       name.innerText = name.textContent = '小蓝';
       assert.equal(read(), '小蓝');
-      dialog = true;
+      dialogs = [dialog];
       assert.equal(read(), '');
-      dialog = false;
+      dialogs = [];
       location.pathname = '/settings';
       assert.equal(read(), '');
       location.pathname = '/chat';
       anchors = [];
       assert.equal(read(), '小蓝');
+      media = [avatar];
+      name.innerText = name.textContent = '配图标题';
+      assert.equal(read(), '小蓝', 'unmarked media cannot displace an explicit header');
+      name.innerText = name.textContent = '小蓝';
+      media = [];
       window.__maamAgentName = '';
       assert.equal(read(), '');
       direct = [hidden, message];
@@ -1206,6 +1212,52 @@
       assert.equal(read(), '接口昵称');
       avatar.closest = s=>s.startsWith('header,') ? card : null;
       assert.equal(read(), '小蓝');
+
+      // Muse may use an unmarked container for the avatar and nickname.
+      avatar.closest = () => null;
+      window.__maamAgentName = '';
+      name.innerText = name.textContent = '山雀';
+      assert.equal(read(), '山雀');
+      name.innerText = name.textContent = '青鸟';
+      assert.equal(read(), '青鸟', 'an earlier DOM match must not suppress its own source');
+      dialog.hidden = true;
+      dialogs = [dialog];
+      name.innerText = name.textContent = '北风';
+      assert.equal(read(), '北风', 'a closed dialog may remain mounted');
+      dialogs.push({...dialog, hidden:false});
+      assert.equal(read(), '', 'a second, visible dialog still blocks detection');
+      dialogs = [];
+      media = [];
+      assert.equal(read(), '北风', 'keep the last verified name while the header remounts');
+      anchors = [avatar];
+      card.querySelectorAll = () => [avatar, message];
+      avatar.getAttribute = k=>k === 'aria-label' ? '白露' : null;
+      assert.equal(read(), '白露', 'a visible avatar can provide the renamed label');
+      anchors = [];
+      media = [avatar];
+      card.querySelectorAll = () => [avatar, message, name];
+      window.__maamAgentName = '接口新名';
+      assert.equal(read(), '接口新名', 'unrelated media cannot replace a new API name');
+      name.innerText = name.textContent = '接口新名';
+      assert.equal(read(), '接口新名');
+      name.innerText = name.textContent = '暮云';
+      assert.equal(read(), '暮云', 'follow a header first confirmed by a matching API name');
+      name.children = [{tagName:'svg'}];
+      name.innerText = name.textContent = '月光';
+      assert.equal(read(), '月光', 'a decorative icon may accompany the visible nickname');
+
+      media = [];
+      anchors = [avatar];
+      avatar.getAttribute = () => null;
+      const action = el('发礼物', rect(410,74,60,26));
+      action.closest = s=>s === 'button' ? {} : null;
+      card.querySelectorAll = () => [avatar, action];
+      assert.equal(read(), '月光', 'another action beneath the avatar is not an identity');
+      avatar.closest = s=>s === 'button' ? {getAttribute:()=> '更换头像'} : null;
+      assert.equal(read(), '月光', 'an avatar control label cannot replace the cached nickname');
+      delete window.__maamAgentName;
+      delete window.__maamAgentHeader;
+      assert.equal(read(), '', 'a control label must not become the initial nickname');
     "#);
   }
 

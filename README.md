@@ -104,7 +104,7 @@ cargo test --manifest-path src-tauri/Cargo.toml --locked --offline --lib --relea
 
 Muse 插件在线数是所有账号的汇总。若当前账号报错，查看右栏对应行，代理隧道故障时先核对该账号的节点或系统代理。可单独重连失败账号。批量修改代理池后，`session_manager/mod.rs` 的 `pool_route_changed` 判断固定节点是否受影响，`session_manager/muse_browser_share.rs` 的 `prepare_muse_restarts` 只替换已登录账号的现有通道。运行 `node scripts/test-account-switch.mjs` 验证多账号提示和过期检测结果。
 
-桌面侧栏昵称不更新时，检查 `webview_scripts.rs` 的 `extractAgentName`、`webview_lifecycle.rs` 的 `apply_detected_agent_name_locked` 和 `sidebarAccountName`。可见的 Muse 对话页昵称优先于缓存，保留用户备注。复测宽窗口、首次取名、改名和设置弹窗。
+桌面侧栏昵称不更新时，检查 `webview_scripts.rs` 的 `extractAgentName`、`webview_lifecycle.rs` 的 `apply_detected_agent_name_locked` 和 `sidebarAccountName`。Windows 和 macOS 共用检测脚本。网页标题缓存与接口返回的名称分开保存，首次通过头像位置识别后仍需跟踪同一布局下的改名。弹窗隐藏后恢复检测，保留用户备注。运行 `cargo test --manifest-path src-tauri/Cargo.toml --locked --offline --lib agent_name`，复测首次取名、连续改名、关闭资料弹窗和切号。
 
 若左栏可切号但个别 Muse 网页无法输入或关闭资料页，先区分整页无响应和图片加载慢。检查 `webview_scripts.rs` 的 `appendRawEmails` 和 `webview_lifecycle.rs` 的 `identity_probe_channel`。长段内嵌图片数据曾导致网页主线程长时间忙于文本匹配。原生端等待超时后，脚本可能还在执行，同一页面需等回调完成或释放后再检测。运行 `cargo test --manifest-path src-tauri/Cargo.toml --locked --offline --lib identity_probe` 覆盖长文本、超时、切页和迟到的回调。手动重载网页前先保留未发送的草稿。
 

@@ -2835,11 +2835,18 @@ pub(super) const IDENTITY_PROBE_JS: &str = r#"(() => {
         return clean;
       };
       const apiCand = isValidAgent(window.__maamAgentName || '');
+      // Keep a DOM result separate from the API. Treating it as an API name
+      // would make the next probe skip the very same unmarked avatar.
+      const header = window.__maamAgentHeader;
+      const lastName = header && (header.api === apiCand || header.name === apiCand)
+        ? isValidAgent(header.name) : '';
+      if (header && !lastName) delete window.__maamAgentHeader;
+      const unconfirmedApi = lastName ? '' : apiCand;
       const isMuse = host === 'muse.ai' || host.endsWith('.muse.ai');
       const anchors = '[data-hatch-avatar-host], [data-hatch-media-owner="avatar-layer"], [data-hatch-avatar-media-static], [class*="hatch-avatar" i]';
-      if (!isMuse && (apiCand || !document.querySelector(anchors))) return apiCand;
+      if (!isMuse && (lastName || apiCand || !document.querySelector(anchors))) return lastName || apiCand;
       if (/\/(settings|account|profile|billing|usage|plans?|subscription|integrations?|connections?|extensions?|help|about|privacy|terms|details?)\b/i.test(location.pathname) ||
-          document.querySelector('dialog[open], [role="dialog"][aria-modal="true"], [data-state="open"][role="dialog"]')) return '';
+          Array.from(document.querySelectorAll('dialog[open], [role="dialog"][aria-modal="true"], [data-state="open"][role="dialog"]')).some(isElVisible)) return '';
 
       const ignore = 'nav, article, [role="log"], [data-message-id], [data-message-author-role], [data-testid*="message" i], [data-testid*="task" i], [hidden], [data-hatch-avatar-host-hidden="true"]';
       const visibleRect = el => {
@@ -2859,9 +2866,8 @@ pub(super) const IDENTITY_PROBE_JS: &str = r#"(() => {
         }
         return isValidAgent(el.innerText || el.textContent || '');
       };
-      const remember = name => {
-        // A later probe may see the header temporarily unmounted during navigation.
-        window.__maamAgentName = name;
+      const remember = (name, unmarked = false) => {
+        window.__maamAgentHeader = { name, api: apiCand, unmarked };
         return name;
       };
       const names = '[data-testid*="hatch-name" i], [data-testid*="companion-name" i], [data-testid*="agent-name" i], [data-testid*="muse-name" i], [class*="hatch-name" i], [class*="companion-name" i]';
@@ -2885,7 +2891,8 @@ pub(super) const IDENTITY_PROBE_JS: &str = r#"(() => {
             seen.add(node);
             if (node === avatar || node.contains(avatar) || avatar.contains(node)) continue;
             const heading = /^H[1-4]$/.test(node.tagName);
-            if (!heading && node.children?.length) continue;
+            if (!heading && node.children?.length &&
+                !(isMuse && node.children.length === 1 && node.children[0].tagName?.toLowerCase() === 'svg')) continue;
             const nodeButton = node.closest?.('button');
             if (nodeButton && nodeButton !== button) continue;
             const sr = visibleRect(node);
@@ -2903,25 +2910,39 @@ pub(super) const IDENTITY_PROBE_JS: &str = r#"(() => {
         }
         return best;
       };
-      let aria = '';
+      const avatarLabel = el => {
+        const label = isValidAgent(el?.getAttribute?.('aria-label') || '');
+        if (/^(?:(?:编辑|更换|修改|查看|上传|设置|打开)(?:头像|形象|资料|昵称)|(?:edit|change|view|upload|set|open) (?:avatar|profile|photo|nickname))$/i.test(label)) return '';
+        return label;
+      };
+      let aria = '', buttonLabel = '';
       for (const anchor of document.querySelectorAll(anchors)) {
         const r = visibleRect(anchor);
         if (!r) continue;
         const name = besideAvatar(anchor, r, false);
         if (name) return remember(name);
-        aria ||= isValidAgent(anchor.getAttribute?.('aria-label') || anchor.closest?.('button')?.getAttribute('aria-label') || '');
+        const button = anchor.closest?.('button');
+        if (anchor !== button) aria ||= avatarLabel(anchor);
+        // A wrapping button may describe an action while the name is unmounted.
+        buttonLabel ||= avatarLabel(button);
       }
       if (isMuse) {
+        // Only follow an unmarked avatar once it supplied or confirmed the name.
+        // A caption must not displace an explicit header while it is unmounted.
+        const preferred = unconfirmedApi || aria || (header?.unmarked ? '' : lastName);
         for (const media of document.querySelectorAll('img, video, canvas')) {
-          if ((apiCand || aria) && !media.closest?.('header, [role="banner"], [class*="avatar" i], [data-testid*="avatar" i]')) continue;
           const r = visibleRect(media);
           if (!r || r.top > 120 || r.width < 28 || r.width > 120 || r.height < 28 || r.height > 120) continue;
           if (window.innerWidth && Math.abs(r.left + r.width / 2 - window.innerWidth / 2) > window.innerWidth * 0.2) continue;
           const name = besideAvatar(media, r, true);
-          if (name) return remember(name);
+          if (!name) continue;
+          const marked = media.closest?.('header, [role="banner"], [class*="avatar" i], [data-testid*="avatar" i]');
+          if (!marked && preferred && name !== preferred) continue;
+          return remember(name, !marked);
         }
       }
-      return apiCand || aria;
+      if (aria && (!unconfirmedApi || aria === apiCand)) return remember(aria);
+      return lastName || apiCand || buttonLabel;
     };
     const agentName = extractAgentName();
     return JSON.stringify({
