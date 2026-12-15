@@ -305,6 +305,19 @@
 
   #[cfg(desktop)]
   #[test]
+  fn windows_account_child_starts_outside_the_stage_at_all_scales() {
+    for scale in [1.0, 1.25, 1.5, 1.75, 2.0] {
+      for width in [2, 347, 886, 1801, 3840] {
+        let pos = SessionManager::initial_account_child_position(354, 52, width, scale, true);
+        assert!(pos.to_physical::<i32>(scale).x + (width as i32) < 0);
+        let normal = SessionManager::initial_account_child_position(354, 52, width, scale, false);
+        assert_eq!(normal.to_physical::<i32>(scale), tauri::PhysicalPosition::new(354, 52));
+      }
+    }
+  }
+
+  #[cfg(desktop)]
+  #[test]
   fn warm_history_prefers_recent_frequent_accounts_and_respects_caps() {
     let mut history = WarmHistory::default();
     let frequent = make_test_account(ProviderId::muse(), "a", "A");
@@ -1258,6 +1271,35 @@
       delete window.__maamAgentName;
       delete window.__maamAgentHeader;
       assert.equal(read(), '', 'a control label must not become the initial nickname');
+
+      avatar.closest = () => null;
+      window.__maamAgentName = '(1) 聊天';
+      const unread = el('（12）聊天', rect(400,72,80,20));
+      unread.tagName = 'H1';
+      card.querySelectorAll = () => [avatar, unread, name];
+      assert.equal(read(), '月光', 'the unread heading is not the nickname');
+      delete window.__maamAgentHeader;
+      card.querySelectorAll = () => [avatar, unread];
+      assert.equal(read(), '', 'discard a cached unread title too');
+
+      // The floating name and the avatar can be mounted in separate containers.
+      window.__maamAgentName = '旧缓存';
+      const floating = el('风铃',rect(414,69,52,22));
+      floating.tagName = 'BUTTON';
+      floating.closest = sel => sel === 'button' ? floating : null;
+      document.elementsFromPoint = (x,y) => Math.abs(x-440) < 20 && y >= 69 && y < 91
+        ? [floating] : [];
+      assert.equal(read(), '风铃');
+      floating.innerText = floating.textContent = '晚星';
+      assert.equal(read(), '晚星', 'follow the visible name across repeated edits');
+      floating.innerText = floating.textContent = '发礼物';
+      assert.equal(read(), '晚星');
+      floating.innerText = floating.textContent = '聊天里的文字';
+      floating.closest = message.closest;
+      assert.equal(read(), '晚星', 'ignore messages under a floating avatar');
+      floating.closest = () => null;
+      floating.getBoundingClientRect = () => rect(0,0,0,0);
+      assert.equal(read(), '晚星');
     "#);
   }
 
@@ -2655,8 +2697,11 @@
     a1.auto_alias = false;
     a1.agent_name = Some("每天早上发 1".to_string());
     a1.auth_state = AuthState::Authenticated;
+    let mut noted = make_test_account(ProviderId::muse(), &Uuid::new_v4().to_string(), "工作主号");
+    noted.auto_alias = false;
+    noted.agent_name = Some("(1) 聊天".into());
     let initial = AccountsStoreFile {
-      accounts: vec![a1],
+      accounts: vec![a1, noted],
       ..Default::default()
     };
     save_store_atomic(&store_path, &initial).unwrap();
@@ -2665,6 +2710,12 @@
     let mut locked = mgr.inner.lock().await;
     assert_eq!(locked.store.accounts[0].alias, "已登录账号");
     assert_eq!(locked.store.accounts[0].agent_name, None);
+    assert_eq!(locked.store.accounts[1].alias, "工作主号");
+    assert_eq!(locked.store.accounts[1].agent_name, None);
+    for title in ["聊天", "（12）聊天", "(99+) Chats", "Chat (3)"] {
+      assert!(SessionManager::is_muse_chat_label(title), "{title}");
+    }
+    assert!(!SessionManager::is_muse_chat_label("小星 (2)"));
 
     let k1 = AccountKey { provider_id: ProviderId::muse(), uuid: u1 };
     // Task titles must never overwrite alias/agent_name
@@ -2678,8 +2729,19 @@
     assert!(good.is_some());
     assert_eq!(locked.store.accounts[0].alias, "GPT");
     assert_eq!(locked.store.accounts[0].agent_name.as_deref(), Some("GPT"));
+    let (rejected, _) = SessionManager::apply_detected_agent_name_locked(&mut locked, &k1, 0, "(1) 聊天");
+    assert!(rejected.is_none());
+    assert_eq!(locked.store.accounts[0].agent_name.as_deref(), Some("GPT"));
 
+    let k2 = AccountKey { provider_id: ProviderId::muse(), uuid: locked.store.accounts[1].uuid.clone() };
+    SessionManager::apply_detected_agent_name_locked(&mut locked, &k2, 0, "晚星");
+    save_store_atomic(&store_path, &locked.store).unwrap();
     drop(locked);
+    // A restart with no webview or network still has the last good name and note.
+    let restored = SessionManager::new(temp_dir.clone());
+    let account = &restored.inner.lock().await.store.accounts[1];
+    assert_eq!(account.alias, "工作主号");
+    assert_eq!(account.agent_name.as_deref(), Some("晚星"));
     let _ = std::fs::remove_dir_all(&temp_dir);
   }
 

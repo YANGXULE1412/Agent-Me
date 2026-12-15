@@ -747,27 +747,79 @@ pub fn windows_webview_options_in_use_msg(err: &str) -> bool {
     || lower.contains("environment options")
 }
 
+#[cfg(any(windows, test))]
+struct WindowsNavigation {
+  active: std::cell::Cell<Option<u64>>,
+  generation: std::sync::Arc<std::sync::atomic::AtomicU64>,
+}
+
+#[cfg(any(windows, test))]
+impl WindowsNavigation {
+  fn start(&self, id: u64, redirected: bool, cancelled: bool) {
+    // A redirect retains the original WebView2 navigation ID. A denied
+    // navigation (including app commands) must not invalidate the page.
+    if !redirected && !cancelled {
+      self.active.set(Some(id));
+      self.generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+  }
+
+  fn complete(&self, id: u64) -> Option<u64> {
+    if self.active.get() != Some(id) {
+      return None;
+    }
+    self.active.set(None);
+    Some(self.generation.load(std::sync::atomic::Ordering::SeqCst))
+  }
+}
+
 #[cfg(windows)]
 pub async fn on_windows_navigation_completed(
   webview: &tauri::Webview,
-  on_completed: impl Fn(Result<url::Url, ()>) + Send + 'static,
+  generation: std::sync::Arc<std::sync::atomic::AtomicU64>,
+  on_completed: impl Fn(u64, Result<url::Url, &'static str>) + Send + 'static,
 ) -> Result<(), String> {
   use webview2_com::Microsoft::Web::WebView2::Win32::{
-    ICoreWebView2NavigationCompletedEventArgs2, COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED,
+    ICoreWebView2NavigationCompletedEventArgs2, COREWEBVIEW2_WEB_ERROR_STATUS_CANNOT_CONNECT,
+    COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_COMMON_NAME_IS_INCORRECT,
+    COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_EXPIRED, COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_IS_INVALID,
+    COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_REVOKED, COREWEBVIEW2_WEB_ERROR_STATUS_CLIENT_CERTIFICATE_CONTAINS_ERRORS,
+    COREWEBVIEW2_WEB_ERROR_STATUS_CONNECTION_ABORTED, COREWEBVIEW2_WEB_ERROR_STATUS_CONNECTION_RESET,
+    COREWEBVIEW2_WEB_ERROR_STATUS_DISCONNECTED, COREWEBVIEW2_WEB_ERROR_STATUS_HOST_NAME_NOT_RESOLVED,
+    COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED, COREWEBVIEW2_WEB_ERROR_STATUS_REDIRECT_FAILED,
+    COREWEBVIEW2_WEB_ERROR_STATUS_SERVER_UNREACHABLE, COREWEBVIEW2_WEB_ERROR_STATUS_TIMEOUT,
     COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN,
     COREWEBVIEW2_WEB_ERROR_STATUS_VALID_PROXY_AUTHENTICATION_REQUIRED,
   };
-  use webview2_com::{take_pwstr, NavigationCompletedEventHandler};
+  use webview2_com::{take_pwstr, NavigationCompletedEventHandler, NavigationStartingEventHandler};
   use windows::core::{Interface, BOOL, PWSTR};
 
   let (sender, receiver) = tokio::sync::oneshot::channel();
   webview
     .with_webview(move |platform_view| unsafe {
       let result = platform_view.controller().CoreWebView2().and_then(|core| {
+        let navigation = std::rc::Rc::new(WindowsNavigation { active: Default::default(), generation });
+        let starting = navigation.clone();
+        let on_start = NavigationStartingEventHandler::create(Box::new(move |_, args| {
+          if let Some(args) = args {
+            let mut id = 0;
+            let mut redirected = BOOL::default();
+            let mut cancelled = BOOL::default();
+            args.NavigationId(&mut id)?;
+            args.IsRedirected(&mut redirected)?;
+            args.Cancel(&mut cancelled)?;
+            starting.start(id, redirected.as_bool(), cancelled.as_bool());
+          }
+          Ok(())
+        }));
+        core.add_NavigationStarting(&on_start, &mut 0)?;
         let handler = NavigationCompletedEventHandler::create(Box::new(move |view, args| {
           let (Some(view), Some(args)) = (view, args) else {
             return Ok(());
           };
+          let mut id = 0;
+          args.NavigationId(&mut id)?;
+          let Some(generation) = navigation.complete(id) else { return Ok(()) };
           let mut success = BOOL::default();
           args.IsSuccess(&mut success)?;
           let mut status = Default::default();
@@ -778,23 +830,39 @@ pub async fn on_windows_navigation_completed(
               .cast::<ICoreWebView2NavigationCompletedEventArgs2>()
               .and_then(|args| args.HttpStatusCode(&mut http_status));
           }
+          if status == COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED {
+            return Ok(());
+          }
           if http_status == 407
             || status == COREWEBVIEW2_WEB_ERROR_STATUS_VALID_PROXY_AUTHENTICATION_REQUIRED
           {
-            on_completed(Err(()));
+            on_completed(generation, Err("代理要求身份验证，请检查该账号的代理凭据"));
           } else if success.as_bool() || http_status != 0 {
             let mut source = PWSTR::null();
             view.Source(&mut source)?;
             if let Ok(url) = url::Url::parse(&take_pwstr(source)) {
               if url.as_str() != "about:blank" {
-                on_completed(Ok(url));
+                on_completed(generation, Ok(url));
               }
             }
-          } else if !matches!(
-            status,
-            COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN | COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED
-          ) {
-            on_completed(Err(()));
+          } else if status != COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN {
+            let reason = match status {
+              COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_COMMON_NAME_IS_INCORRECT
+              | COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_EXPIRED
+              | COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_IS_INVALID
+              | COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_REVOKED
+              | COREWEBVIEW2_WEB_ERROR_STATUS_CLIENT_CERTIFICATE_CONTAINS_ERRORS => "网页证书验证失败，请检查系统时间和证书",
+              COREWEBVIEW2_WEB_ERROR_STATUS_TIMEOUT => "网页连接超时，请检查当前账号的线路",
+              COREWEBVIEW2_WEB_ERROR_STATUS_CONNECTION_ABORTED
+              | COREWEBVIEW2_WEB_ERROR_STATUS_CONNECTION_RESET => "网页连接被中断，请重新打开该账号",
+              COREWEBVIEW2_WEB_ERROR_STATUS_DISCONNECTED => "网络已断开，请检查网络连接",
+              COREWEBVIEW2_WEB_ERROR_STATUS_HOST_NAME_NOT_RESOLVED => "域名解析失败，请检查当前线路的 DNS",
+              COREWEBVIEW2_WEB_ERROR_STATUS_CANNOT_CONNECT
+              | COREWEBVIEW2_WEB_ERROR_STATUS_SERVER_UNREACHABLE => "无法建立网页连接，请在账号详情中检测当前线路",
+              COREWEBVIEW2_WEB_ERROR_STATUS_REDIRECT_FAILED => "网页跳转失败，请重新打开该账号",
+              _ => "网页加载失败，请在账号详情中检测当前线路",
+            };
+            on_completed(generation, Err(reason));
           }
           Ok(())
         }));
@@ -1137,14 +1205,6 @@ pub fn prepare_windows_loading_webview_behind(webview: &tauri::Webview) {
       );
     }
   });
-}
-
-#[cfg(desktop)]
-pub fn prepare_desktop_loading_webview_behind(webview: &tauri::Webview) {
-  #[cfg(windows)]
-  prepare_windows_loading_webview_behind(webview);
-  #[cfg(not(windows))]
-  let _ = webview;
 }
 
 #[cfg(windows)]
@@ -4173,6 +4233,24 @@ pub use tauri_plugin_account_session as mobile;
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn windows_navigation_ignores_displaced_loads_and_preserves_redirects() {
+    let nav = WindowsNavigation { active: Default::default(), generation: Default::default() };
+    assert_eq!(nav.complete(1), None); // initial about:blank
+    nav.start(2, false, false);
+    nav.start(3, false, false);
+    nav.start(2, true, false);
+    assert_eq!(nav.complete(2), None);
+    nav.start(3, true, false);
+    nav.start(4, false, true);
+    assert_eq!(nav.complete(4), None);
+    let queued = nav.complete(3).unwrap();
+    assert_eq!(queued, 2);
+    assert_eq!(nav.complete(3), None);
+    nav.start(5, false, false);
+    assert_ne!(nav.complete(5).unwrap(), queued);
+  }
 
   #[test]
   fn webview_timezone_applies_on_first_load_and_repeat_injection() {

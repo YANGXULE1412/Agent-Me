@@ -69,6 +69,16 @@ export function tHtml(source: string, ...values: MessageValue[]): string {
 const CJK_RE = /[\u4e00-\u9fff]/;
 
 const BACKEND_EXACT_EN: Readonly<Record<string, string>> = {
+  "代理要求身份验证，请检查该账号的代理凭据": "The proxy requires authentication. Check this account's proxy credentials.",
+  "网页证书验证失败，请检查系统时间和证书": "The certificate could not be verified. Check your system clock and certificates.",
+  "网页连接超时，请检查当前账号的线路": "The connection timed out. Check this account's route.",
+  "网页连接被中断，请重新打开该账号": "The connection was interrupted. Reopen the account.",
+  "网络已断开，请检查网络连接": "You are offline. Check your network connection.",
+  "域名解析失败，请检查当前线路的 DNS": "Name resolution failed. Check DNS for this route.",
+  "无法建立网页连接，请在账号详情中检测当前线路": "Could not connect. Test the current route in account details.",
+  "网页跳转失败，请重新打开该账号": "The redirect failed. Reopen the account.",
+  "网页加载失败，请在账号详情中检测当前线路": "The page failed to load. Test the current route in account details.",
+  "页面加载超时，请在账号详情中检测当前线路": "The page timed out. Test the current route in account details.",
   "每日上限": "Daily limit",
   "每月上限": "Monthly limit",
   "周限额": "Weekly limit",

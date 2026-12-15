@@ -17,6 +17,33 @@ const POOL_COOLDOWN: Duration = Duration::from_secs(120);
 
 static BRIDGE_MAP: OnceLock<Mutex<HashMap<String, url::Url>>> = OnceLock::new();
 
+fn register_bridge_listener(listener: std::net::TcpListener) -> Result<TcpListener, String> {
+  // Register before publishing the address, including when called outside a Tokio task.
+  let runtime = tauri::async_runtime::handle();
+  let _guard = runtime.inner().enter();
+  TcpListener::from_std(listener).map_err(|e| format!("注册本地代理监听失败: {e}"))
+}
+
+async fn accept_bridge_client<F>(mut accept: impl FnMut() -> F) -> TcpStream
+where
+  F: std::future::Future<Output = std::io::Result<(TcpStream, std::net::SocketAddr)>>,
+{
+  // WebViews retain this port. A reset in the accept queue must not end its listener.
+  let mut delay = Duration::from_millis(10);
+  loop {
+    match accept().await {
+      Ok((stream, _)) => return stream,
+      Err(err) => {
+        if delay == Duration::from_millis(160) {
+          eprintln!("[proxy] local listener retrying after repeated accept errors ({:?})", err.kind());
+        }
+        tokio::time::sleep(delay).await;
+        delay = (delay * 2).min(Duration::from_secs(1));
+      }
+    }
+  }
+}
+
 pub fn hash_pool_node_index(account_uuid: &str, len: usize) -> usize {
   if len == 0 {
     return 0;
@@ -315,16 +342,12 @@ pub fn resolve_chained_account_http_proxy(
   let local_url = url::Url::parse(&format!("http://127.0.0.1:{}", local_addr.port()))
     .map_err(|e| format!("生成链式代理地址失败: {e}"))?;
 
+  let listener = register_bridge_listener(std_listener)?;
   let upstream_lock = Arc::new(RwLock::new(Some(upstream)));
   let upstream_for_task = Arc::clone(&upstream_lock);
   tauri::async_runtime::spawn(async move {
-    let Ok(listener) = TcpListener::from_std(std_listener) else {
-      return;
-    };
     loop {
-      let Ok((stream, _)) = listener.accept().await else {
-        break;
-      };
+      let stream = accept_bridge_client(|| listener.accept()).await;
       let ul = Arc::clone(&upstream_for_task);
       tauri::async_runtime::spawn(async move {
         let _ = handle_chained_client(stream, ul).await;
@@ -464,15 +487,11 @@ pub fn resolve_pool_http_proxy(
     preferred_index,
     dynamic_rotating,
   )));
+  let listener = register_bridge_listener(std_listener)?;
   let state_for_task = Arc::clone(&state_arc);
   tauri::async_runtime::spawn(async move {
-    let Ok(listener) = TcpListener::from_std(std_listener) else {
-      return;
-    };
     loop {
-      let Ok((stream, _)) = listener.accept().await else {
-        break;
-      };
+      let stream = accept_bridge_client(|| listener.accept()).await;
       let st = Arc::clone(&state_for_task);
       tauri::async_runtime::spawn(async move {
         let _ = handle_pool_client(stream, st).await;
@@ -697,15 +716,11 @@ pub fn resolve_local_http_proxy(upstream: &url::Url) -> Result<url::Url, String>
   let local_url = url::Url::parse(&format!("http://127.0.0.1:{}", local_addr.port()))
     .map_err(|e| format!("生成本地代理地址失败: {e}"))?;
 
+  let listener = register_bridge_listener(std_listener)?;
   let upstream_owned = upstream.clone();
   tauri::async_runtime::spawn(async move {
-    let Ok(listener) = TcpListener::from_std(std_listener) else {
-      return;
-    };
     loop {
-      let Ok((stream, _)) = listener.accept().await else {
-        break;
-      };
+      let stream = accept_bridge_client(|| listener.accept()).await;
       let upstream_clone = upstream_owned.clone();
       tauri::async_runtime::spawn(async move {
         let _ = handle_client(stream, upstream_clone).await;
@@ -1304,6 +1319,31 @@ async fn handle_pool_client(mut client: TcpStream, state: Arc<RwLock<PoolRouteSt
 mod tests {
   use super::*;
   use std::net::SocketAddr;
+
+  #[tokio::test]
+  async fn bridge_listener_survives_queued_resets_and_accepts_the_next_clients() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut attempts = 0;
+    for _ in 0..2 {
+      let client = TcpStream::connect(addr).await.unwrap();
+      let accepted = accept_bridge_client(|| {
+        attempts += 1;
+        let attempt = attempts;
+        let listener = &listener;
+        async move {
+          match attempt {
+            1 => Err(std::io::ErrorKind::ConnectionReset.into()),
+            2 => Err(std::io::ErrorKind::ConnectionAborted.into()),
+            _ => listener.accept().await,
+          }
+        }
+      });
+      let stream = tokio::time::timeout(Duration::from_secs(2), accepted).await.unwrap();
+      assert_eq!(stream.peer_addr().unwrap(), client.local_addr().unwrap());
+    }
+    assert_eq!(attempts, 4);
+  }
 
   async fn spawn_mock_socks5(require_auth: Option<(&'static str, &'static str)>) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

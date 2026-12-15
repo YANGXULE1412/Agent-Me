@@ -35,10 +35,8 @@ export function localizeAccountAlias(alias: string | null | undefined): string {
 export function sidebarAccountName(acc: AccountRecord): string {
   const alias = localizeAccountAlias(acc.alias);
   const name = acc.providerId === "muse" ? acc.agentName?.trim() : "";
-  if (!name || name === alias) return alias;
-  if (acc.autoAlias || !alias || /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(alias) || ["待登录账号", "已登录账号"].includes(acc.alias)) return name;
-  // Legacy profile names and manual notes share the same stored field.
-  return `${alias} · ${name}`;
+  if (!name || /^(?:[(（]\s*\d+\+?\s*[)）]\s*)?(?:聊天|chats?)(?:\s*[(（]\s*\d+\+?\s*[)）])?$/i.test(name)) return alias;
+  return name;
 }
 
 export function isSameKey(a: AccountKey | null, b: AccountRecord): boolean {

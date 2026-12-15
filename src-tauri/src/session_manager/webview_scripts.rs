@@ -621,6 +621,7 @@ pub(super) const LOGIN_CAPTURE_INIT_JS: &str = r#"(() => {
       if (typeof raw !== 'string') return;
       const clean = raw.replace(/\s+/g, ' ').trim();
       if (!clean || clean.length > 20) return;
+      if (/^(?:[(（]\s*\d+\+?\s*[)）]\s*)?(?:聊天|chats?)(?:\s*[(（]\s*\d+\+?\s*[)）])?$/i.test(clean)) return;
       if (clean.includes('@') || /^https?:\/\//i.test(clean) || /^\d+$/.test(clean) || BAD_AGENT_NAME_RE.test(clean) || TASK_PHRASE_RE.test(clean)) return;
       if (/[，。！？：；、,.!?:;\n\r]/.test(clean)) return;
       if (/^\d+\s*项/.test(clean)) return;
@@ -2829,6 +2830,8 @@ pub(super) const IDENTITY_PROBE_JS: &str = r#"(() => {
         if (typeof raw !== 'string') return '';
         const clean = raw.replace(/\s+/g, ' ').trim();
         if (!clean || clean.length > 20) return '';
+        if (/^(?:[(（]\s*\d+\+?\s*[)）]\s*)?(?:聊天|chats?)(?:\s*[(（]\s*\d+\+?\s*[)）])?$/i.test(clean)) return '';
+        if (/^(?:发礼物|送礼物|语音通话|视频通话|更换头像|编辑头像|查看资料|send (?:a )?gift|voice call|video call|edit avatar|view profile)$/i.test(clean)) return '';
         if (clean.includes('@') || /^https?:\/\//i.test(clean) || /^\d+$/.test(clean) || badRe.test(clean) || taskPhraseRe.test(clean)) return '';
         if (/[，。！？：；、,.!?:;\n\r]/.test(clean)) return '';
         if (/^\d+\s*项/.test(clean) || /^EP\d+/i.test(clean) || /^\d{1,2}:\d{2}$/.test(clean)) return '';
@@ -2915,11 +2918,33 @@ pub(super) const IDENTITY_PROBE_JS: &str = r#"(() => {
         if (/^(?:(?:编辑|更换|修改|查看|上传|设置|打开)(?:头像|形象|资料|昵称)|(?:edit|change|view|upload|set|open) (?:avatar|profile|photo|nickname))$/i.test(label)) return '';
         return label;
       };
+      // On Muse the floating name can be a sibling overlay outside the avatar's
+      // container. Only inspect the small strip immediately below a top avatar.
+      const floatingName = (r, generic) => {
+        if (!isMuse || !document.elementsFromPoint || r.top < -8 || r.top > 100 ||
+            r.width < 28 || r.width > 120 || r.height < 28 || r.height > 120) return '';
+        const x = r.left + r.width / 2;
+        if (generic && Math.abs(x - window.innerWidth / 2) > window.innerWidth * 0.12) return '';
+        for (const offset of [8, 24]) {
+          for (const node of document.elementsFromPoint(x, r.bottom + offset).slice(0, 5)) {
+            if (!/^(?:BUTTON|H[1-4]|SPAN|DIV|P|STRONG|B)$/.test(node.tagName)) continue;
+            const sr = visibleRect(node);
+            if (!sr || sr.height < 12 || sr.height > 40 || sr.width > 260 ||
+                sr.top < r.bottom - 14 || sr.top > r.bottom + 24 ||
+                Math.abs(sr.left + sr.width / 2 - x) > 12) continue;
+            if (generic && !node.closest?.('button') && !node.closest?.('header, [role="banner"], [role="button"]')) continue;
+            if (node.querySelector?.('input, textarea, [contenteditable="true"], img, video')) continue;
+            const name = readName(node);
+            if (name) return name;
+          }
+        }
+        return '';
+      };
       let aria = '', buttonLabel = '';
       for (const anchor of document.querySelectorAll(anchors)) {
         const r = visibleRect(anchor);
         if (!r) continue;
-        const name = besideAvatar(anchor, r, false);
+        const name = besideAvatar(anchor, r, false) || floatingName(r, false);
         if (name) return remember(name);
         const button = anchor.closest?.('button');
         if (anchor !== button) aria ||= avatarLabel(anchor);
@@ -2934,6 +2959,8 @@ pub(super) const IDENTITY_PROBE_JS: &str = r#"(() => {
           const r = visibleRect(media);
           if (!r || r.top > 120 || r.width < 28 || r.width > 120 || r.height < 28 || r.height > 120) continue;
           if (window.innerWidth && Math.abs(r.left + r.width / 2 - window.innerWidth / 2) > window.innerWidth * 0.2) continue;
+          const floating = floatingName(r, true);
+          if (floating) return remember(floating, true);
           const name = besideAvatar(media, r, true);
           if (!name) continue;
           const marked = media.closest?.('header, [role="banner"], [class*="avatar" i], [data-testid*="avatar" i]');

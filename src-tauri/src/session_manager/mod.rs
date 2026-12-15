@@ -1269,11 +1269,13 @@ impl SessionManager {
     let mut healed_task_names = false;
     for acc in &mut loaded.store.accounts {
       let follows_agent = acc.auto_alias || acc.agent_name.as_deref() == Some(acc.alias.as_str());
-      if acc.agent_name.as_deref().is_some_and(Self::is_task_like_agent_name) {
+      let invalid_name = |name: &str| Self::is_task_like_agent_name(name)
+        || (acc.provider_id.is_muse() && Self::is_muse_chat_label(name));
+      if acc.agent_name.as_deref().is_some_and(invalid_name) {
         acc.agent_name = None;
         healed_task_names = true;
       }
-      if (!acc.provider_id.is_muse() || follows_agent) && Self::is_task_like_agent_name(&acc.alias) {
+      if (!acc.provider_id.is_muse() || follows_agent) && invalid_name(&acc.alias) {
         acc.alias = if acc.auth_state == AuthState::Authenticated {
           "已登录账号".to_string()
         } else {
@@ -5126,7 +5128,7 @@ impl SessionManager {
         if is_loading_fg {
           Self::apply_warm_entry_bounds_if_changed(&wv, entry, stage_rect);
           entry.is_hidden.store(false, Ordering::Release);
-          platform::prepare_desktop_loading_webview_behind(&wv);
+          platform::prepare_windows_loading_webview_behind(&wv);
         } else {
           Self::hide_warm_entry_if_needed(&wv, entry);
         }

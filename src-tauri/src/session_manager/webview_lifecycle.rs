@@ -1928,6 +1928,16 @@ impl SessionManager {
   }
 
   #[cfg(desktop)]
+  pub(super) fn initial_account_child_position(
+    left: i32, top: i32, width: u32, scale: f64, windows: bool,
+  ) -> tauri::LogicalPosition<f64> {
+    // WebView2 creates a visible child HWND before add_child returns. Keep it
+    // outside the client area even if a modal opens during creation.
+    let x = if windows { -f64::from(width) - 16.0 } else { f64::from(left) };
+    tauri::LogicalPosition::new(x / scale, f64::from(top) / scale)
+  }
+
+  #[cfg(desktop)]
   #[allow(clippy::too_many_arguments)]
   pub(super) async fn attach_desktop_account_webview(
     self: &Arc<Self>,
@@ -1946,7 +1956,7 @@ impl SessionManager {
       if let Some((lx, ty, rw, wh, scale)) = Self::desktop_stage_rect_locked(&main_win, &locked) {
         if rw > 1 && wh > 1 {
           (
-            tauri::LogicalPosition::new((lx as f64) / scale, (ty as f64) / scale),
+            Self::initial_account_child_position(lx, ty, rw, scale, cfg!(windows)),
             tauri::LogicalSize::new((rw as f64) / scale, (wh as f64) / scale),
             Some((lx, ty, rw, wh)),
           )
@@ -2092,7 +2102,25 @@ impl SessionManager {
     match result {
       Ok(webview) => {
         let _ = webview.set_zoom(self.ui_zoom_factor());
-        let (top_label_to_raise, hide_new_for_modal, is_fg_loading) = {
+        if cfg!(windows) {
+          let locked = self.inner.lock().await;
+          let _ = webview.hide();
+          if let Some(entry) = locked.warm_pool.get(key).filter(|e| e.view_instance_id == view_instance_id) {
+            entry.is_hidden.store(true, Ordering::Release);
+            if !locked.modal_active && locked.active_slot.as_ref().is_some_and(|slot| {
+              slot.view_instance_id == view_instance_id && slot.account_key == *key
+            }) {
+              // A layout computed before add_child could not place this view.
+              // Recheck the current slot and bounds, including split view.
+              *locked.last_applied_layout.lock().unwrap_or_else(|e| e.into_inner()) = None;
+              Self::apply_desktop_layout_with_probe_locked(app, &locked, false);
+            }
+          }
+          drop(locked);
+          self.navigate_desktop_account(app, &webview, key, view_instance_id, load_gen).await?;
+          return Ok(None);
+        }
+        let (top_label_to_raise, hide_new_for_modal) = {
           let locked = self.inner.lock().await;
           if let Some(rect) = attached_stage_rect {
             if let Some(entry) = locked.warm_pool.get(key) {
@@ -2115,14 +2143,7 @@ impl SessionManager {
               }
             })
           };
-          let is_fg_loading = !locked.modal_active
-            && attached_stage_rect.is_some()
-            && locked.active_slot.as_ref().is_some_and(|slot| {
-              !slot.committed && slot.view_instance_id == view_instance_id
-            });
-          let hide_bg = locked.modal_active
-            || attached_stage_rect.is_none()
-            || (cfg!(windows) && !is_fg_loading && active_label.as_deref() != Some(webview_label));
+          let hide_bg = locked.modal_active || attached_stage_rect.is_none();
           if hide_bg {
             if let Some(entry) = locked.warm_pool.get(key) {
               if entry.view_instance_id == view_instance_id {
@@ -2130,15 +2151,10 @@ impl SessionManager {
               }
             }
           }
-          (active_label, hide_bg, is_fg_loading)
+          (active_label, hide_bg)
         };
         if hide_new_for_modal {
           let _ = webview.hide();
-        } else if cfg!(windows) && is_fg_loading {
-          platform::prepare_desktop_loading_webview_behind(&webview);
-          if let Some(mgr_wv) = app.get_webview("manager") {
-            platform::raise_desktop_webview_to_front(&mgr_wv);
-          }
         } else {
           let _ = webview.show();
           if let Some(top_label) = top_label_to_raise {
@@ -2224,6 +2240,7 @@ impl SessionManager {
                 &app,
                 key,
                 view_instance_id,
+                None,
                 "页面加载失败，请检查该账号的代理地址和连接",
               )
               .await;
@@ -2247,7 +2264,7 @@ impl SessionManager {
       let load_gen_win = Arc::clone(load_gen);
       let entry_url_win = entry_url_str.clone();
       let wv_win = webview.clone();
-      platform::on_windows_navigation_completed(webview, move |result| {
+      platform::on_windows_navigation_completed(webview, Arc::clone(load_gen), move |expected_gen, result| {
         let mgr = Arc::clone(&mgr);
         let app = app.clone();
         let key = key.clone();
@@ -2255,6 +2272,9 @@ impl SessionManager {
         let entry_url_nav = entry_url_win.clone();
         let wv_nav = wv_win.clone();
         tauri::async_runtime::spawn(async move {
+          if load_gen_cb.load(Ordering::SeqCst) != expected_gen {
+            return;
+          }
           match result {
             Ok(url) => {
               if crate::providers::is_silent_background_iframe_url(&url) {
@@ -2263,7 +2283,6 @@ impl SessionManager {
                 }
                 return;
               }
-              let expected_gen = load_gen_cb.fetch_add(1, Ordering::SeqCst) + 1;
               mgr
                 .wait_paint_and_finalize_desktop(
                   &app,
@@ -2275,12 +2294,13 @@ impl SessionManager {
                 )
                 .await;
             }
-            Err(()) => {
+            Err(reason) => {
               mgr.fail_initial_proxy_load(
                 &app,
                 key,
                 view_instance_id,
-                "页面加载失败，请检查该账号的代理地址和连接",
+                Some(expected_gen),
+                reason,
               )
               .await;
             }
@@ -2318,7 +2338,8 @@ impl SessionManager {
           &app,
           key,
           view_instance_id,
-          "页面加载超时，请检查该账号的代理地址和连接",
+          None,
+          "页面加载超时，请在账号详情中检测当前线路",
         )
         .await;
       });
@@ -2332,13 +2353,15 @@ impl SessionManager {
     app: &AppHandle,
     key: AccountKey,
     view_instance_id: u64,
+    expected_gen: Option<u64>,
     notice: &str,
   ) {
     let mut locked = self.inner.lock().await;
     if locked
       .warm_pool
       .get(&key)
-      .is_some_and(|entry| entry.paint_ready || entry.navigation_reached)
+      .is_some_and(|entry| entry.paint_ready || entry.navigation_reached
+        || expected_gen.is_some_and(|gen| entry.load_gen.load(Ordering::SeqCst) != gen))
     {
       return;
     }
@@ -5705,6 +5728,24 @@ impl SessionManager {
     (became_authenticated, needs_cookie_check)
   }
 
+  pub(super) fn is_muse_chat_label(raw: &str) -> bool {
+    let lower = raw.trim().to_ascii_lowercase();
+    ["聊天", "chats", "chat"].iter().any(|label| {
+      let Some(rest) = lower.strip_prefix(label).or_else(|| lower.strip_suffix(label)) else {
+        return false;
+      };
+      let rest = rest.trim();
+      if rest.is_empty() {
+        return true;
+      }
+      let Some(count) = rest.strip_prefix(['(', '（']).and_then(|s| s.strip_suffix([')', '）'])) else {
+        return false;
+      };
+      let digits = count.trim().trim_end_matches('+');
+      !digits.is_empty() && digits.bytes().all(|c| c.is_ascii_digit())
+    })
+  }
+
   pub(super) fn is_task_like_agent_name(raw: &str) -> bool {
     let clean = raw.trim();
     if clean.is_empty() {
@@ -5924,7 +5965,9 @@ impl SessionManager {
       return (None, None);
     }
     let clean = raw_agent_name.trim();
-    if clean.is_empty() || clean.chars().count() > 40 || clean.contains('@') || Self::is_task_like_agent_name(clean) {
+    if clean.is_empty() || clean.chars().count() > 40 || clean.contains('@') || Self::is_task_like_agent_name(clean)
+      || (key.provider_id.is_muse() && Self::is_muse_chat_label(clean))
+    {
       return (None, None);
     }
     let Some(target) = locked

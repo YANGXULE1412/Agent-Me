@@ -100,11 +100,13 @@ cargo test --manifest-path src-tauri/Cargo.toml --locked --offline --lib --relea
 
 切换节点后若仍提示旧节点失效，检查 `src/utils/routeChecks.ts` 和 `proxy_bridge.rs` 的 `route_revision`。单账号保存后只复测该账号。代理池面板与账号详情都通过 `src/main.ts` 的 `testSavedAccountRoute` 手动测速。验证时让后台检测与手动测速交错返回，确认侧栏和详情采用手动结果。更换节点、原地编辑代理池或切换前置线路后，旧测速结果应失效。
 
+节点在其他软件可用、账号页面却反复打不开时，区分节点测速、账号本地转发和网页导航。检查 `proxy_bridge.rs` 的 `accept_bridge_client`，确认连接在进入队列后被重置，原端口仍可接收下一个连接。Windows 还要检查 `platform.rs` 的 `WindowsNavigation`，旧导航的失败回调不能关闭新页面。运行 Rust 测试 `bridge_listener_survives` 和 `windows_navigation_ignores`，再用原绑定线路实机复测。
+
 `verifyRouteSwitch` 单独验证所选线路到服务入口的连通性。登录状态和桌面 Muse 插件状态来自该账号已有的观测结果。原线路仍可选时，3 分钟内可切回。若实际线路在保存后才确定，最多再核验一次。验证时在首个请求返回前切回，确认较晚到达的旧结果不会改变当前线路状态。
 
 Muse 插件在线数是所有账号的汇总。若当前账号报错，查看右栏对应行，代理隧道故障时先核对该账号的节点或系统代理。可单独重连失败账号。批量修改代理池后，`session_manager/mod.rs` 的 `pool_route_changed` 判断固定节点是否受影响，`session_manager/muse_browser_share.rs` 的 `prepare_muse_restarts` 只替换已登录账号的现有通道。运行 `node scripts/test-account-switch.mjs` 验证多账号提示和过期检测结果。
 
-桌面侧栏昵称不更新时，检查 `webview_scripts.rs` 的 `extractAgentName`、`webview_lifecycle.rs` 的 `apply_detected_agent_name_locked` 和 `sidebarAccountName`。Windows 和 macOS 共用检测脚本。网页标题缓存与接口返回的名称分开保存，首次通过头像位置识别后仍需跟踪同一布局下的改名。弹窗隐藏后恢复检测，保留用户备注。运行 `cargo test --manifest-path src-tauri/Cargo.toml --locked --offline --lib agent_name`，复测首次取名、连续改名、关闭资料弹窗和切号。
+桌面侧栏昵称不更新时，检查 `webview_scripts.rs` 的 `extractAgentName`、`webview_lifecycle.rs` 的 `apply_detected_agent_name_locked` 和 `sidebarAccountName`。左栏优先显示已识别的 Muse 昵称，手动备注仍可搜索。复测头像与名称分开渲染、连续改名、未读标题、弹窗关闭和页面加载失败时保留上次昵称。运行 `cargo test --manifest-path src-tauri/Cargo.toml --locked --offline --lib agent_name` 和 `node scripts/test-account-switch.mjs`。
 
 若左栏可切号但个别 Muse 网页无法输入或关闭资料页，先区分整页无响应和图片加载慢。检查 `webview_scripts.rs` 的 `appendRawEmails` 和 `webview_lifecycle.rs` 的 `identity_probe_channel`。长段内嵌图片数据曾导致网页主线程长时间忙于文本匹配。原生端等待超时后，脚本可能还在执行，同一页面需等回调完成或释放后再检测。运行 `cargo test --manifest-path src-tauri/Cargo.toml --locked --offline --lib identity_probe` 覆盖长文本、超时、切页和迟到的回调。手动重载网页前先保留未发送的草稿。
 
@@ -115,6 +117,8 @@ Android 的 `AccountWebActivity.kt` 和 iOS 的 `AccountWebViewController.swift`
 在桌面内置浏览器点刷新旁的翻译图标，当前页的普通正文和滚动加载的新文字会分批发送给 Google 翻译为简体中文。跳过表单、密码框和编辑区，敏感信息也可能出现在普通正文中，请勿在敏感页面开启。再次点击恢复原文，切走暂停新批次，换网址后需重新开启。仅处理主文档文字，不处理图片和嵌入网页。遇到限流可稍后重试。排查入口为 `src/utils/pageTranslation.ts` 和 `src-tauri/src/session_manager/page_translation.{js,rs}`，默认测试只用模拟内容。
 
 下载入口没有更新红点时，先确认 `updater.rs` 返回的 `hasUpdate`，再检查 `runCheckForUpdates`、`railPanel.ts` 和 `desktop-wx.css`。收起侧栏会隐藏按钮的文字，红点独立显示。复测有新版、版本追平及检查暂时失败时上次有效结果的保留。
+
+Windows 检查更新时若白块只覆盖账号网页区域，检查 `webview_lifecycle.rs` 的 `initial_account_child_position` 和 `attach_desktop_account_webview_once`。WebView2 子窗口先在可视区外创建，加入窗口后再按当前账号和弹窗状态布局。冷启动时打开更新弹窗，连续重新检查并等待后台账号预热，确认弹窗始终可见，关闭后仍能切换账号。
 
 单独执行 `benchmark_account_switch` 可测量切号快照生成和 JSON 编码。设置环境变量 `AGENTME_BENCH_FULL_REPLY=1` 可在同一版本下对照完整返回。该开关仅用于测试。
 
