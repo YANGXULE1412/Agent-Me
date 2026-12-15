@@ -1,32 +1,32 @@
 {
-  "version": "0.8.15",
-  "notes": "- v0.8.15 桌面修复版：修复 Muse 改名后侧栏仍显示旧名，保留手动备注\n- chore(release): sync updates/latest.json for v0.8.15\n- v0.8.15 修复部分 Muse 账号网页卡死，避免长内容和重复检测阻塞输入与切页\n- chore(release): sync updates/latest.json for v0.8.14",
-  "pub_date": "2026-12-15T02:29:35Z",
-  "release_page_url": "https://github.com/YANGXULE1412/Agent-Me/releases/tag/v0.8.15",
+  "version": "0.8.16",
+  "notes": "- v0.8.16 修复 Windows 检查更新时的白屏、账号线路中断后无法重连及 Muse 左栏昵称显示错误\n- chore(release): sync updates/latest.json for v0.8.15\n- v0.8.15 桌面修复版：修复 Muse 改名后侧栏仍显示旧名，保留手动备注\n- chore(release): sync updates/latest.json for v0.8.15",
+  "pub_date": "2026-12-15T03:23:29Z",
+  "release_page_url": "https://github.com/YANGXULE1412/Agent-Me/releases/tag/v0.8.16",
   "platforms": {
     "macos": {
-      "url": "https://github.com/YANGXULE1412/Agent-Me/releases/download/v0.8.15/agent-me-macos-universal.app.tar.gz",
-      "sha256": "1ccf21f114c6b424ca31d4744931cc7bdd7e2d77e7453c71b8052a8ad6217931",
+      "url": "https://github.com/YANGXULE1412/Agent-Me/releases/download/v0.8.16/agent-me-macos-universal.app.tar.gz",
+      "sha256": "045fad6ca60442a470aaa5dba41a6344b43493b6bb79c7cff6b2a0ab2b59302d",
       "filename": "agent-me-macos-universal.app.tar.gz",
-      "size": 79853537
+      "size": 79868495
     },
     "windows": {
-      "url": "https://github.com/YANGXULE1412/Agent-Me/releases/download/v0.8.15/agent-me-windows-x64-setup.exe",
-      "sha256": "377bbddee517d833e433b80310618c0e9970a55a4ada56dc0c7e8f8addca6e8c",
+      "url": "https://github.com/YANGXULE1412/Agent-Me/releases/download/v0.8.16/agent-me-windows-x64-setup.exe",
+      "sha256": "6eb87ce678dc1c89348073b3ce300286c7094d4a07391b0658d6b9758b9df313",
       "filename": "agent-me-windows-x64-setup.exe",
-      "size": 30158130
+      "size": 30160474
     },
     "android": {
-      "url": "https://github.com/YANGXULE1412/Agent-Me/releases/download/v0.8.15/agent-me-android-universal-release.apk",
-      "sha256": "3e5b3c8851abf14f79215a766117aa327fb7eb481014b801f48b86ca7b87a770",
+      "url": "https://github.com/YANGXULE1412/Agent-Me/releases/download/v0.8.16/agent-me-android-universal-release.apk",
+      "sha256": "c6d381e6cf4a03614bbc73dfa40139b422b38de8cacd245e7d929140564c0a77",
       "filename": "agent-me-android-universal-release.apk",
-      "size": 30268371
+      "size": 30276563
     },
     "ios": {
-      "url": "https://github.com/YANGXULE1412/Agent-Me/releases/download/v0.8.15/agent-me-ios-unsigned.ipa",
-      "sha256": "d301fba8bf08e71a0c7e4e75efc3fdf51d087c065646fdde3e49076300f454d5",
+      "url": "https://github.com/YANGXULE1412/Agent-Me/releases/download/v0.8.16/agent-me-ios-unsigned.ipa",
+      "sha256": "9a8c7dca1c4270b1b49df1b71548c949f0f98c8122b80496ea7033de15033514",
       "filename": "agent-me-ios-unsigned.ipa",
-      "size": 12895652
+      "size": 12890183
     }
   }
 }
