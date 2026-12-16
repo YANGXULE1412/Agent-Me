@@ -2831,7 +2831,7 @@ pub(super) const IDENTITY_PROBE_JS: &str = r#"(() => {
         const clean = raw.replace(/\s+/g, ' ').trim();
         if (!clean || clean.length > 20) return '';
         if (/^(?:[(（]\s*\d+\+?\s*[)）]\s*)?(?:聊天|chats?)(?:\s*[(（]\s*\d+\+?\s*[)）])?$/i.test(clean)) return '';
-        if (/^(?:发礼物|送礼物|语音通话|视频通话|更换头像|编辑头像|查看资料|send (?:a )?gift|voice call|video call|edit avatar|view profile)$/i.test(clean)) return '';
+        if (/^(?:通话|邀请|批准记录|发礼物|送礼物|语音通话|视频通话|更换头像|编辑头像|查看资料|call|invite|approval (?:history|log|records)|send (?:a )?gift|voice call|video call|edit avatar|view profile)$/i.test(clean)) return '';
         if (clean.includes('@') || /^https?:\/\//i.test(clean) || /^\d+$/.test(clean) || badRe.test(clean) || taskPhraseRe.test(clean)) return '';
         if (/[，。！？：；、,.!?:;\n\r]/.test(clean)) return '';
         if (/^\d+\s*项/.test(clean) || /^EP\d+/i.test(clean) || /^\d{1,2}:\d{2}$/.test(clean)) return '';
@@ -2846,14 +2846,17 @@ pub(super) const IDENTITY_PROBE_JS: &str = r#"(() => {
       if (header && !lastName) delete window.__maamAgentHeader;
       const unconfirmedApi = lastName ? '' : apiCand;
       const isMuse = host === 'muse.ai' || host.endsWith('.muse.ai');
-      const anchors = '[data-hatch-avatar-host], [data-hatch-media-owner="avatar-layer"], [data-hatch-avatar-media-static], [class*="hatch-avatar" i]';
+      const anchors = '[data-hatch-avatar-host], [data-hatch-media-owner="avatar-layer"], [data-hatch-avatar-media-static], [class*="hatch-avatar" i], [data-avatar-parity-side] img';
       if (!isMuse && (lastName || apiCand || !document.querySelector(anchors))) return lastName || apiCand;
-      if (/\/(settings|account|profile|billing|usage|plans?|subscription|integrations?|connections?|extensions?|help|about|privacy|terms|details?)\b/i.test(location.pathname) ||
-          Array.from(document.querySelectorAll('dialog[open], [role="dialog"][aria-modal="true"], [data-state="open"][role="dialog"]')).some(isElVisible)) return '';
+      const blockedPage = /\/(login|signin|signup|auth|settings|account|billing|usage|plans?|subscription|integrations?|connections?|extensions?|help|about|privacy|terms|details?)\b/i;
+      if (blockedPage.test(location.pathname)) return '';
+      const profilePage = /\/profile\b/i.test(location.pathname);
+      const activeDialog = () => Array.from(document.querySelectorAll('dialog[open], [role="dialog"][aria-modal="true"], [data-state="open"][role="dialog"]')).filter(isElVisible).pop();
+      const dialog = activeDialog();
 
-      const ignore = 'nav, article, [role="log"], [data-message-id], [data-message-author-role], [data-testid*="message" i], [data-testid*="task" i], [hidden], [data-hatch-avatar-host-hidden="true"]';
-      const visibleRect = el => {
-        if (el.closest?.(ignore) || el.checkVisibility?.({checkOpacity:true, checkVisibilityCSS:true}) === false) return null;
+      const ignore = 'article, figure, [role="log"], [data-message-id], [data-message-author-role], [data-role="user"], [data-role="assistant"], [class*="message-bubble" i], [data-testid*="message" i], [data-testid*="task" i], [hidden], [data-hatch-avatar-host-hidden="true"]';
+      const visibleRect = (el, allowNav = false) => {
+        if (el.closest?.(ignore) || (!allowNav && el.closest?.('nav')) || el.checkVisibility?.({checkOpacity:true, checkVisibilityCSS:true}) === false) return null;
         const r = el.getBoundingClientRect?.();
         if (!r || !r.width || !r.height || r.bottom <= 0 || (window.innerHeight && r.top >= window.innerHeight)) return null;
         if (window.innerWidth && (r.right <= 0 || r.left >= window.innerWidth)) return null;
@@ -2873,6 +2876,118 @@ pub(super) const IDENTITY_PROBE_JS: &str = r#"(() => {
         window.__maamAgentHeader = { name, api: apiCand, unmarked };
         return name;
       };
+      // The name can be a bare text node in the avatar button, or a separate
+      // non-interactive overlay. Hit-testing misses both. Measure only short
+      // labels in the avatar's own compact group, never the conversation.
+      const stackedName = (avatar, r, profile, modal) => {
+        if (!document.createTreeWalker || !document.createRange) return '';
+        const x = r.left + r.width / 2;
+        let box = avatar;
+        for (let i = 0; i < 6; i++) {
+          const p = box.parentElement;
+          if (!p || p === document.body || p === document.documentElement || p.childElementCount > 16) break;
+          const bounds = p.getBoundingClientRect();
+          if (bounds.height > (profile ? 480 : 200)) break;
+          box = p;
+          if (p === modal || p.matches('header, nav, [role="banner"]')) break;
+        }
+        const status = /^(?:空闲中?|待命|在线|已连接|工作中|思考中|已休眠|休眠中?|忙碌|idle|ready|online|connected|working|thinking|sleeping|busy)$/i;
+        const range = document.createRange();
+        const groups = [box, box.nextElementSibling];
+        if (profile) groups.push(box.nextElementSibling?.nextElementSibling);
+        let name = '', nameY = Infinity, statusY = Infinity;
+        for (const group of groups) {
+          if (!group || (modal && !modal.contains(group)) || group.closest(ignore)) continue;
+          const bounds = group.getBoundingClientRect();
+          if (bounds.height > (profile ? 480 : 200)) continue;
+          if (group !== box && (bounds.top > r.bottom + 86 || bounds.bottom < r.bottom - 6)) continue;
+          const walker = document.createTreeWalker(group, 4 /* SHOW_TEXT */);
+          for (let i = 0, t; i < 48 && (t = walker.nextNode()); i++) {
+            if (t.length > 60 || !t.data.trim()) continue;
+            let el = t.parentElement;
+            if (!el || el.closest('a, form, svg, [contenteditable], [aria-hidden="true"], [role="menu"]') || !visibleRect(el, true)) continue;
+            range.selectNodeContents(t);
+            let line = range.getBoundingClientRect();
+            let text = t.data.trim();
+            // Adjacent inline spans (including emoji) form one name.
+            while (el && el !== group && !el.contains(avatar)) {
+              const b = el.getBoundingClientRect();
+              if (!b.height || b.height > line.height + 10 || b.width > 320) break;
+              const joined = (el.innerText || '').trim();
+              if (!joined || joined.length > 60 || joined.includes('\n')) break;
+              text = joined;
+              line = b;
+              el = el.parentElement;
+            }
+            const dy = line.top + line.height / 2 - r.bottom;
+            if (line.width < 2 || line.width > 320 || line.height < 9 || line.height > 50 ||
+                Math.abs(line.left + line.width / 2 - x) > (profile ? 24 : 12) ||
+                dy < -6 || dy > (profile ? 86 : 32)) continue;
+            if (status.test(text)) statusY = Math.min(statusY, dy);
+            else if (dy < nameY && dy <= (profile ? 48 : 32)) {
+              const candidate = isValidAgent(text);
+              if (candidate) { name = candidate; nameY = dy; }
+            }
+          }
+        }
+        // A profile needs the status line too. An arbitrary dialog heading or
+        // the account owner's display name must never become a Muse nickname.
+        if (profile && !(nameY < statusY && statusY - nameY <= 46)) return '';
+        return name;
+      };
+      const topBar = 'header, nav, [role="banner"]';
+      const readPortrait = (modal, profileOnly) => {
+        const scope = modal || document;
+        const media = modal || profileOnly ? 'img, video, canvas' :
+          ':is(aside, [role="complementary"], ' + topBar + ') :is(img, video, canvas)';
+        const portraits = scope.querySelectorAll?.(anchors + ', ' + media) || [];
+        let badge = '';
+        const seen = new Set();
+        for (const avatar of portraits) {
+          const r = visibleRect(avatar, true);
+          if (!r || r.width < 28 || r.width > 280 || Math.abs(r.width - r.height) > r.width * 0.25) continue;
+          const profile = r.width >= 88;
+          if (!profile) {
+            if (profileOnly || modal || r.top < -8 || r.top > 100) continue;
+            if (!avatar.matches?.(anchors) && (!avatar.closest?.(topBar) ||
+                Math.abs(r.left + r.width / 2 - window.innerWidth / 2) > window.innerWidth * 0.12)) continue;
+          }
+          const key = [r.left, r.top, r.width, r.height].join(',');
+          if (seen.has(key)) continue;
+          seen.add(key);
+          const name = stackedName(avatar, r, profile, modal);
+          if (profile && name) return name;
+          if (name && !badge) badge = name;
+        }
+        return badge;
+      };
+      if (isMuse) {
+        // A short profile visit can fall entirely between two identity probes.
+        // Sample the card once on opening, without polling the page in the background.
+        if (!window.__maamPortraitHook && document.addEventListener && !dialog && !profilePage) {
+          window.__maamPortraitHook = true;
+          let timer;
+          document.addEventListener('click', e => {
+            const target = e.target;
+            const control = target?.closest?.('button, [role="button"]');
+            if (!target?.closest?.(anchors) && !control?.querySelector(anchors + ', img, video, canvas')) {
+              const known = window.__maamAgentHeader?.name;
+              if (!known || !control || control.closest(ignore) || control.textContent?.trim() !== known) return;
+            }
+            const rect = visibleRect(control || target, true);
+            if (!rect || rect.top > 120 || rect.height > 140) return;
+            clearTimeout(timer);
+            timer = setTimeout(() => {
+              if (blockedPage.test(location.pathname) || window.__maamAuthCheck?.status === 'invalid') return;
+              const name = readPortrait(activeDialog(), true);
+              if (name) window.__maamAgentHeader = { name, api: isValidAgent(window.__maamAgentName || '') };
+            }, 400);
+          }, true);
+        }
+        const name = readPortrait(dialog, profilePage);
+        if (name) return remember(name);
+      }
+      if (dialog || profilePage) return '';
       const names = '[data-testid*="hatch-name" i], [data-testid*="companion-name" i], [data-testid*="agent-name" i], [data-testid*="muse-name" i], [class*="hatch-name" i], [class*="companion-name" i]';
       for (const el of document.querySelectorAll(names)) {
         const name = visibleRect(el) && readName(el);
@@ -2957,8 +3072,19 @@ pub(super) const IDENTITY_PROBE_JS: &str = r#"(() => {
         const preferred = unconfirmedApi || aria || (header?.unmarked ? '' : lastName);
         for (const media of document.querySelectorAll('img, video, canvas')) {
           const r = visibleRect(media);
-          if (!r || r.top > 120 || r.width < 28 || r.width > 120 || r.height < 28 || r.height > 120) continue;
+          if (!r) continue;
+          // In split view a plain div can replace both the dialog and top badge.
+          if (r.top >= 0 && r.top <= 160 && r.width >= 88 && r.width <= 280 &&
+              Math.abs(r.height - r.width) <= r.width * 0.25 && r.left + r.width / 2 >= window.innerWidth / 2) {
+            const profile = stackedName(media, r, true);
+            if (profile) return remember(profile);
+          }
+          if (r.top > 120 || r.width < 28 || r.width > 120 || r.height < 28 || r.height > 120) continue;
           if (window.innerWidth && Math.abs(r.left + r.width / 2 - window.innerWidth / 2) > window.innerWidth * 0.2) continue;
+          if (media.closest?.('button, [role="button"]')) {
+            const badge = stackedName(media, r, false);
+            if (badge) return remember(badge, true);
+          }
           const floating = floatingName(r, true);
           if (floating) return remember(floating, true);
           const name = besideAvatar(media, r, true);
@@ -2969,6 +3095,13 @@ pub(super) const IDENTITY_PROBE_JS: &str = r#"(() => {
         }
       }
       if (aria && (!unconfirmedApi || aria === apiCand)) return remember(aria);
+      // Only the exact Muse chat title identifies a companion. A free-form
+      // task title, unread counter or a stale title must not replace a live name.
+      if (isMuse && hasChatComposer && !lastName && !apiCand) {
+        const title = /^(?:[(（]\d+\+?[)）]\s*)?(?:聊天|chats?)\s+[—–]\s+([^—–|·\r\n]+)$/i.exec((document.title || '').trim());
+        const name = title && isValidAgent(title[1]);
+        if (name) return name;
+      }
       return lastName || apiCand || buttonLabel;
     };
     const agentName = extractAgentName();
