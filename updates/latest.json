@@ -1,7 +1,7 @@
 {
   "version": "0.8.18",
   "notes": "- fix(windows): restore load_gen_cb check in Windows proxy on_completed\n- v0.8.18 全端修复与交互优化：侧栏拖拽排序与就绪状态、跨端代理与移动端生命周期、同步服务与更新发布修复\n- chore(release): sync updates/latest.json for v0.8.17\n- chore(release): sync updates/latest.json for v0.8.17",
-  "pub_date": "2026-12-16T08:41:42Z",
+  "pub_date": "2026-12-16T11:18:31Z",
   "release_page_url": "https://github.com/YANGXULE1412/Agent-Me/releases/tag/v0.8.18",
   "platforms": {
     "windows": {
@@ -21,6 +21,12 @@
       "sha256": "48ffeb71f5b7e47392e530056b70dd1abcf3802f461587488ebcba2c7d53bc1c",
       "filename": "agent-me-ios-unsigned.ipa",
       "size": 12955211
+    },
+    "macos": {
+      "url": "https://github.com/YANGXULE1412/Agent-Me/releases/download/v0.8.18/agent-me-macos-universal.app.tar.gz",
+      "sha256": "1c9c4284e718138e9538f18d8755f6e2bf328327212fb464abf618a48d7c817b",
+      "filename": "agent-me-macos-universal.app.tar.gz",
+      "size": 80018883
     }
   }
 }
