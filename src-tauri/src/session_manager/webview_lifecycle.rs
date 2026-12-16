@@ -2305,12 +2305,10 @@ impl SessionManager {
         let entry_url_nav = entry_url_win.clone();
         let wv_nav = wv_win.clone();
         tauri::async_runtime::spawn(async move {
-            if entry.view_instance_id != view_instance_id
-              || entry.load_gen.load(Ordering::SeqCst) != expected_gen
-            {
-              return;
-            }
-            match result {
+          if load_gen_cb.load(Ordering::SeqCst) != expected_gen {
+            return;
+          }
+          match result {
             Ok(url) => {
               if crate::providers::is_silent_background_iframe_url(&url) {
                 if let Ok(home) = url::Url::parse(&entry_url_nav) {
