@@ -2956,8 +2956,9 @@ pub(crate) fn spawn_native_muse_bridge_for_account(
                     if cmd_id == "browser.endpoint.v1" {
                       if let Some(invoke_id) = payload.get("invoke_id").and_then(|s| s.as_str()).map(ToString::to_string) {
                         let params_json = payload.get("params_json").and_then(|s| s.as_str()).unwrap_or("").to_string();
-                        let method_tag = parse_client_invoke_request(&params_json)
-                          .ok()
+                        let parsed_req = parse_client_invoke_request(&params_json).ok();
+                        let method_tag = parsed_req
+                          .as_ref()
                           .and_then(|v| v.get("method").and_then(|m| m.as_str()).map(ToString::to_string))
                           .unwrap_or_else(|| "unknown".to_string());
                         if in_flight >= 8 {
@@ -2965,16 +2966,15 @@ pub(crate) fn spawn_native_muse_bridge_for_account(
                             trace_dir.as_deref(),
                             &format!("busy method={method_tag} invoke_id={invoke_id} in_flight={in_flight}"),
                           );
+                          let request_id = parsed_req
+                            .as_ref()
+                            .and_then(|v| v.get("id").and_then(|id| id.as_str()))
+                            .unwrap_or(&invoke_id);
+                          let busy_payload = endpoint_error_payload(request_id, "busy", false);
                           let _ = reply_tx.send((
                             invoke_id,
                             format!("{method_tag}:busy"),
-                            json!({
-                              "error": {
-                                "code": "busy",
-                                "message": "The browser is handling other commands. Try again later.",
-                                "ambiguous_mutation": false
-                              }
-                            }),
+                            busy_payload,
                           ));
                           in_flight += 1;
                         } else {

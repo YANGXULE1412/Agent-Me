@@ -128,7 +128,367 @@ for (const [platform, source] of Object.entries(probes)) {
   portrait = null;
   document.title = "（3）聊天 — 白露";
   assert.equal(read(), "白露");
+  document.title = "（2）聊天 - 小星 - Muse";
+  assert.equal(read(), "小星");
   document.title = "日程安排 — Muse";
   assert.equal(read(), "");
+  document.title = "出行清单 - Muse";
+  assert.equal(read(), "");
   console.log("Muse chat header, profile rail, short visits and title checks passed");
+}
+
+// Regression checks for Unicode escape decoding, Meta Accounts Center JSON displayName,
+// pill buttons, 80px portraits, warming status, and split-view composer centering.
+{
+  const captureSrc = extract(
+    "src-tauri/src/session_manager/webview_scripts.rs",
+    'pub(super) const LOGIN_CAPTURE_INIT_JS: &str = r#"',
+    '"#;',
+  );
+  const probe = new Script(probes["macOS/Windows"]);
+  const rect = (x, top, width, height) => ({
+    left: x - width / 2, right: x + width / 2, top, bottom: top + height, width, height,
+  });
+
+  // 1. LOGIN_CAPTURE_INIT_JS decodes \uXXXX escapes in RSC/API text payloads
+  let seenFetch = null;
+  const fakeWindow = {
+    location: { protocol: "https:", hostname: "muse.ai", pathname: "/chat" },
+    __maamAuthCheck: { status: "ok" },
+    addEventListener() {},
+    document: {
+      documentElement: { dataset: {} },
+      addEventListener() {},
+      querySelectorAll: () => [],
+      getElementById: () => null,
+    },
+    fetch: async () => ({
+      ok: true,
+      status: 200,
+      headers: { get: () => "text/x-component" },
+      clone() { return this; },
+      async text() {
+        return '1:{"userId":"u1","displayName":"\\u5f20\\u4e09","hatchName":"\\u9752\\u9e1f"}';
+      },
+    }),
+  };
+  fakeWindow.top = fakeWindow;
+  fakeWindow.window = fakeWindow;
+  const captureEnv = {
+    window: fakeWindow,
+    self: fakeWindow,
+    document: fakeWindow.document,
+    location: fakeWindow.location,
+    URL,
+    Date,
+    setTimeout: () => 0,
+    clearTimeout: () => {},
+  };
+  new Script(captureSrc).runInNewContext(captureEnv, { timeout: 1200 });
+  await fakeWindow.fetch("https://muse.ai/api/profile");
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(fakeWindow.__maamApiName, "张三");
+  assert.equal(fakeWindow.__maamAgentName, "青鸟");
+
+  // 2. __next_f decodes \uXXXX escapes too (with LOGIN_CAPTURE_INIT_JS + IDENTITY_PROBE_JS)
+  {
+    const storage = { length: 0, getItem: () => null };
+    const location = { protocol: "https:", hostname: "muse.ai", pathname: "/chat" };
+    const document = {
+      body: { innerText: "" }, readyState: "complete", title: "(1) 聊天", images: [],
+      documentElement: { dataset: {} },
+      querySelector: () => null, querySelectorAll: () => [], addEventListener() {}, getElementById: () => null,
+    };
+    const window = {
+      location, document, innerWidth: 900, innerHeight: 750,
+      __maamAuthCheck: { status: "ok" },
+      addEventListener() {},
+      __next_f: [[1, '1:{"hatchName":"\\u661f\\u8fb0","viewer":{"displayName":"\\u674e\\u56db","email":"star@test.example"}}']],
+    };
+    window.top = window;
+    window.window = window;
+    const env = {
+      window, self: window, document, location, localStorage: storage, sessionStorage: storage,
+      URL, Date, getComputedStyle: () => ({}), setTimeout: () => 0, clearTimeout: () => {},
+    };
+    new Script(captureSrc).runInNewContext(env, { timeout: 1200 });
+    const res = JSON.parse(probe.runInNewContext(env, { timeout: 1200 }));
+    assert.equal(res.agentName, "星辰");
+    assert.equal(res.displayName, "李四");
+    assert.equal(res.email, "star@test.example");
+  }
+
+  // 3. accountscenter.meta.com extracts valid displayName and ignores UI chrome labels
+  {
+    const runMeta = (jsonText) => {
+      const storage = { length: 0, getItem: () => null };
+      const location = { hostname: "accountscenter.meta.com", pathname: "/personal_info/contact_points/" };
+      const scriptNode = { textContent: jsonText };
+      const document = {
+        body: { innerText: "user@meta.example" }, readyState: "complete", title: "Accounts Center", images: [],
+        querySelector: () => null,
+        querySelectorAll: (s) => (s.includes("application/json") ? [scriptNode] : []),
+        addEventListener() {},
+      };
+      const window = { location, document };
+      return JSON.parse(probe.runInNewContext({
+        window, document, location, localStorage: storage, sessionStorage: storage,
+        URL, getComputedStyle: () => ({}), setTimeout: () => 0, clearTimeout: () => {},
+      }, { timeout: 1200 }));
+    };
+    assert.equal(
+      runMeta('{"viewer":{"full_name":"Accounts Center","display_name":"Alice Chen"}}').displayName,
+      "Alice Chen",
+    );
+    assert.equal(
+      runMeta('{"viewer":{"full_name":"\\u9690\\u79c1\\u653f\\u7b56"}}').displayName,
+      "",
+    );
+  }
+
+  // 4. Muse py-2 pill button, 80px portrait + 预热中, and split-view composerCenterX
+  {
+    const storage = { length: 0, getItem: () => null };
+    const location = { hostname: "muse.ai", pathname: "/chat" };
+    // Split view width 1400; composer shifted right (center X = 1000)
+    const composer = { getBoundingClientRect: () => rect(1000, 670, 560, 60) };
+    let activePortrait = null;
+    let activeBox = null;
+    const document = {
+      body: { innerText: "" }, readyState: "complete", title: "(1) 聊天", images: [],
+      querySelector: () => null,
+      querySelectorAll: (s) => {
+        if (s.startsWith("textarea,")) return [composer];
+        if (s.startsWith("[data-hatch-avatar-host],") || s === "img, video, canvas") {
+          return activePortrait ? [activePortrait] : [];
+        }
+        return [];
+      },
+      addEventListener() {},
+      createTreeWalker: (group) => {
+        const lines = group.lines.values();
+        return { nextNode: () => lines.next().value };
+      },
+      createRange: () => ({
+        selectNodeContents(t) { this.line = t; },
+        getBoundingClientRect() { return this.line.rect; },
+      }),
+    };
+    const window = { location, document, innerWidth: 1400, innerHeight: 800, __maamAuthCheck: { status: "ok" } };
+    const evalAgent = () => JSON.parse(probe.runInNewContext({
+      window, document, location, localStorage: storage, sessionStorage: storage,
+      URL, getComputedStyle: () => ({}), setTimeout: () => 0, clearTimeout: () => {},
+    }, { timeout: 1200 })).agentName;
+
+    // 4a. py-2 pill button around top avatar centered at composerCenterX (1000), not window center (700)
+    delete window.__maamAgentHeader;
+    activeBox = {
+      getBoundingClientRect: () => rect(1000, 12, 100, 80),
+      closest: () => null, matches: (s) => s.includes("header"), contains: () => true, querySelectorAll: () => [],
+    };
+    const pillBtn = {
+      parentElement: activeBox,
+      getBoundingClientRect: () => rect(1000, 68, 72, 34), // height 34 <= line(16) + 20, > +10
+      innerText: "海螺",
+      closest: () => null,
+      matches: () => false,
+      contains: () => false,
+    };
+    activeBox.lines = [
+      { data: "海", parentElement: pillBtn, rect: rect(990, 74, 16, 16) },
+      { data: "螺", parentElement: pillBtn, rect: rect(1010, 74, 16, 16) },
+    ];
+    activePortrait = {
+      parentElement: activeBox,
+      matches: () => false,
+      contains: () => false,
+      closest: (s) => (s.includes("header") ? activeBox : s.includes("button") ? pillBtn : null),
+      getBoundingClientRect: () => rect(1000, 14, 48, 48),
+    };
+    assert.equal(evalAgent(), "海螺");
+
+    // 4b. 80px (w-20 h-20) portrait below top bar (top = 110) with "预热中" status
+    delete window.__maamAgentHeader;
+    activeBox = {
+      getBoundingClientRect: () => rect(1160, 80, 320, 260),
+      closest: () => null, matches: () => false, contains: () => true, querySelectorAll: () => [],
+    };
+    activeBox.lines = [
+      { data: "织梦", parentElement: activeBox, rect: rect(1160, 208, 60, 22) },
+      { data: "· 预热中", parentElement: activeBox, rect: rect(1160, 240, 68, 16) },
+    ];
+    activePortrait = {
+      parentElement: activeBox, matches: () => true, contains: () => false,
+      closest: () => null,
+      getBoundingClientRect: () => rect(1160, 110, 80, 80),
+    };
+    assert.equal(evalAgent(), "织梦");
+
+    // 4c. Top-bar 80x80 portrait (outside aside/modal) returns name without status line;
+    // aside 80x80 portrait without status line returns "", and with status line returns name.
+    delete window.__maamAgentHeader;
+    activeBox = {
+      getBoundingClientRect: () => rect(1000, 12, 220, 130),
+      closest: () => null, matches: () => false, contains: () => true, querySelectorAll: () => [],
+    };
+    activeBox.lines = [{ data: "晨风", parentElement: activeBox, rect: rect(1000, 98, 60, 20) }];
+    activePortrait = {
+      parentElement: activeBox, matches: () => true, contains: () => false,
+      closest: () => null,
+      getBoundingClientRect: () => rect(1000, 14, 80, 80),
+    };
+    assert.equal(evalAgent(), "晨风");
+
+    delete window.__maamAgentHeader;
+    const asideEl = { matches: () => true, getBoundingClientRect: () => rect(1260, 200, 320, 420) };
+    activeBox = {
+      getBoundingClientRect: () => rect(1260, 240, 260, 140),
+      closest: (s) => (s.includes("aside") || s.includes("complementary") ? asideEl : null),
+      matches: () => false,
+      contains: () => true,
+      querySelectorAll: () => [],
+    };
+    activeBox.lines = [{ data: "晨风", parentElement: activeBox, rect: rect(1260, 340, 60, 20) }];
+    activePortrait = {
+      parentElement: activeBox, matches: () => true, contains: () => false,
+      closest: (s) => (s.includes("aside") || s.includes("complementary") ? asideEl : null),
+      getBoundingClientRect: () => rect(1260, 250, 80, 80),
+    };
+    assert.equal(evalAgent(), "");
+    activeBox.lines = [
+      { data: "晨风", parentElement: activeBox, rect: rect(1260, 340, 60, 20) },
+      { data: "· 预热中", parentElement: activeBox, rect: rect(1260, 366, 68, 16) },
+    ];
+    assert.equal(evalAgent(), "晨风");
+  }
+
+  // 5. Reject GraphQL AccountsCenterQuery in Meta JSON across desktop, Android, and iOS probes
+  for (const platform of ["macOS/Windows", "Android", "iOS"]) {
+    const pScript = new Script(probes[platform]);
+    const runMetaPlatform = (jsonText) => {
+      const storage = { length: 0, getItem: () => null };
+      const location = { protocol: "https:", hostname: "accountscenter.meta.com", pathname: "/personal_info" };
+      const scriptNode = { textContent: jsonText };
+      const document = {
+        body: { innerText: "user@meta.example" },
+        readyState: "complete",
+        title: "Accounts Center",
+        images: [],
+        querySelector: () => null,
+        querySelectorAll: (s) => (s.includes("application/json") ? [scriptNode] : []),
+        addEventListener() {},
+      };
+      const window = { location, document, __maamAuthCheck: { status: "ok" } };
+      return JSON.parse(pScript.runInNewContext({
+        window, document, location, localStorage: storage, sessionStorage: storage,
+        URL, getComputedStyle: () => ({}), setTimeout: () => 0, clearTimeout: () => {},
+      }, { timeout: 1200 }));
+    };
+    const metaQueryRes = runMetaPlatform(
+      '{"data":{"viewer":{"full_name":"AccountsCenterQuery","displayName":"Alice Chen"}}}'
+    );
+    assert.notEqual(metaQueryRes.displayName, "AccountsCenterQuery", `${platform}: must reject AccountsCenterQuery`);
+    assert.equal(metaQueryRes.displayName, "Alice Chen", `${platform}: must extract Alice Chen`);
+  }
+
+  // 6. Synthetic parity checks for Android & iOS probes (custom provider, chatgpt.com, \uXXXX, agentName, composer email guard)
+  for (const platform of ["Android", "iOS"]) {
+    const pScript = new Script(probes[platform]);
+    const runMobile = ({ hostname, pathname = "/chat", custom = false, customHost = "", bodyText = "", withComposer = true, agentName = "", emailAttr = "", mailtoHref = "", authCheck = { status: "ok" } }) => {
+      const storage = { length: 0, getItem: () => null };
+      const location = { protocol: "https:", hostname, pathname };
+      const composer = { disabled: false, readOnly: false, getBoundingClientRect: () => rect(500, 600, 320, 48) };
+      const emailEls = [];
+      if (emailAttr) emailEls.push({ getAttribute: (k) => (k === "data-email" ? emailAttr : null) });
+      if (mailtoHref) emailEls.push({ getAttribute: (k) => (k === "href" ? mailtoHref : null) });
+      const document = {
+        body: { innerText: bodyText },
+        readyState: "complete",
+        title: "Chat",
+        images: [],
+        activeElement: null,
+        querySelector: () => emailEls[0] || null,
+        querySelectorAll: (s) => {
+          if (s.startsWith("textarea,") && withComposer) return [composer];
+          if (s.includes("[data-email]") && emailEls.length > 0) return emailEls;
+          return [];
+        },
+        addEventListener() {},
+      };
+      const window = {
+        location,
+        document,
+        innerWidth: 900,
+        innerHeight: 800,
+        __maamIsCustom: custom,
+        __maamCustomHost: customHost,
+        __maamAgentName: agentName,
+        __maamAuthCheck: authCheck,
+      };
+      return JSON.parse(pScript.runInNewContext({
+        window, document, location, localStorage: storage, sessionStorage: storage,
+        URL, getComputedStyle: () => ({}), setTimeout: () => 0, clearTimeout: () => {},
+      }, { timeout: 1200 }));
+    };
+
+    const customOk = runMobile({
+      hostname: "chat.custom.example",
+      custom: true,
+      customHost: "chat.custom.example",
+      bodyText: "hello@chat-bubble.example",
+      withComposer: true,
+      agentName: "\\u9752\\u9e1f",
+      emailAttr: "owner@company.example",
+    });
+    assert.equal(customOk.loggedOut, false, `${platform}: custom provider with composer stays logged in`);
+    assert.equal(customOk.agentName, "青鸟", `${platform}: decodes \\uXXXX agentName`);
+    assert.equal(customOk.email, "owner@company.example", `${platform}: uses data-email when composer hides body emails`);
+
+    const bubbleOnly = runMobile({
+      hostname: "chatgpt.com",
+      bodyText: "mention someone@bubble.example inside chat",
+      withComposer: true,
+    });
+    assert.equal(bubbleOnly.loggedOut, false, `${platform}: chatgpt.com with composer stays authenticated`);
+    assert.equal(bubbleOnly.email, "", `${platform}: ignores chat-bubble email while composer is visible`);
+
+    const accountPageEmail = runMobile({
+      hostname: "chatgpt.com",
+      pathname: "/#settings",
+      bodyText: "Signed in as user@real.example",
+      withComposer: false,
+    });
+    assert.equal(accountPageEmail.email, "user@real.example", `${platform}: extracts body email without composer`);
+
+    const customErrorPage = runMobile({
+      hostname: "chat.custom.example",
+      custom: true,
+      customHost: "chat.custom.example",
+      bodyText: "503 Service Temporarily Unavailable",
+      withComposer: false,
+      authCheck: null,
+    });
+    assert.equal(customErrorPage.auth, false, `${platform}: custom provider error page without composer or auth signal must not mark auth=true`);
+
+    const chatgptErrorPage = runMobile({
+      hostname: "chatgpt.com",
+      bodyText: "502 Bad Gateway",
+      withComposer: false,
+      authCheck: null,
+    });
+    assert.equal(chatgptErrorPage.auth, false, `${platform}: chatgpt.com error page without composer or auth signal must not mark auth=true`);
+
+    const settingsSupportError = runMobile({
+      hostname: "chat.custom.example",
+      pathname: "/settings",
+      custom: true,
+      customHost: "chat.custom.example",
+      bodyText: "503 Service Temporarily Unavailable",
+      withComposer: false,
+      mailtoHref: "mailto:support@company.com",
+      authCheck: null,
+    });
+    assert.equal(settingsSupportError.auth, false, `${platform}: /settings error page with mailto:support@ must not mark auth=true`);
+  }
+  console.log("Unicode escapes, Meta JSON displayName, pill button, 80px portrait, split-view & mobile parity checks passed");
 }

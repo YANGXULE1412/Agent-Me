@@ -31,7 +31,7 @@ Grab builds from **[GitHub Releases](https://github.com/YANGXULE1412/Agent-Me/re
   xattr -rd com.apple.quarantine /Applications/AgentMe.app
   ```
 - **Windows**: Run the `-setup.exe` installer (bundles `sing-box` and isolated WebView2 profiles).
-- **Android / iOS**: Universal `.apk` and unsigned `.ipa` builds.
+- **Android / iOS**: ARM64 `.apk` and unsigned `.ipa` builds.
 - **Self-Hosted Sync**: Docker image `ghcr.io/yangxule1412/agent-me-sync-server:latest` ([`sync-server/`](sync-server)) or Cloudflare Workers ([`sync-server-cf/`](sync-server-cf)).
 
 ---

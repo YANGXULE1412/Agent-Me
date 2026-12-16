@@ -59,7 +59,7 @@
   xattr -rd com.apple.quarantine /Applications/AgentMe.app
   ```
 - **Windows**：下载 `-setup.exe` 安装运行（内置 `sing-box` 与 WebView2 多账号数据隔离目录）。
-- **Android / iOS** 支持通用 `.apk` 与未签名 `.ipa` 自签安装。手机可选手动代理、包含手动节点的代理池或直连。订阅节点和前置中转需要桌面端，手机会保留同步来的配置并提示重新选择线路。
+- **Android / iOS** 支持 ARM64 `.apk` 与未签名 `.ipa` 自签安装。手机可选手动代理、包含手动节点的代理池或直连。订阅节点和前置中转需要桌面端，手机会保留同步来的配置并提示重新选择线路。
 - **自建零知识同步服务端**：提供 Docker 镜像 `ghcr.io/yangxule1412/agent-me-sync-server:latest`（[`sync-server/`](sync-server)）与 Cloudflare Workers 一键部署（[`sync-server-cf/`](sync-server-cf)）。
 
 ---

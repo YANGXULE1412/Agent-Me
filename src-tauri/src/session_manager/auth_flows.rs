@@ -115,9 +115,14 @@ impl SessionManager {
         .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
         .ok_or_else(|| "未找到对应的 Cue 账号".to_string())?;
       let proxy_url = Self::resolve_account_effective_proxy(&locked.store, acc)?;
+      let proxy_raw = proxy_url
+        .as_ref()
+        .map(platform::format_account_proxy)
+        .or_else(|| acc.proxy_url.clone())
+        .unwrap_or_default();
       (
         proxy_url,
-        acc.proxy_url.clone().unwrap_or_default(),
+        proxy_raw,
         locked.app_data_dir.join("profiles").join(&key.uuid),
       )
     };
@@ -2041,9 +2046,14 @@ impl SessionManager {
         .find(|a| a.provider_id.is_xiaodou() && a.uuid == uuid)
         .ok_or_else(|| "未找到对应的小豆账号".to_string())?;
       let proxy_url = Self::resolve_account_effective_proxy(&locked.store, acc)?;
+      let proxy_raw = proxy_url
+        .as_ref()
+        .map(platform::format_account_proxy)
+        .or_else(|| acc.proxy_url.clone())
+        .unwrap_or_default();
       (
         proxy_url,
-        acc.proxy_url.clone().unwrap_or_default(),
+        proxy_raw,
         locked.app_data_dir.join("profiles").join(&uuid),
       )
     };
@@ -2173,6 +2183,11 @@ impl SessionManager {
         .find(|a| a.provider_id.is_xiaodou() && a.uuid == uuid)
         .ok_or_else(|| "未找到对应的小豆账号".to_string())?;
       let proxy_url = Self::resolve_account_effective_proxy(&locked.store, acc)?;
+      let proxy_raw = proxy_url
+        .as_ref()
+        .map(platform::format_account_proxy)
+        .or_else(|| acc.proxy_url.clone())
+        .unwrap_or_default();
       let pre = locked
         .xiaodou_sms_pre_cookies
         .get(&uuid)
@@ -2180,7 +2195,7 @@ impl SessionManager {
         .unwrap_or_default();
       (
         proxy_url,
-        acc.proxy_url.clone().unwrap_or_default(),
+        proxy_raw,
         locked.app_data_dir.join("profiles").join(&uuid),
         pre,
       )
@@ -2259,66 +2274,114 @@ impl SessionManager {
       }
       let _ = std::fs::create_dir_all(&profile_dir);
 
-      let spec_nav = spec.clone();
-      let mut builder = tauri::WebviewWindowBuilder::new(
-        app,
-        &label,
-        tauri::WebviewUrl::External(sso_url),
-      )
-      .title("小豆 · 手机号验证码登录")
-      .inner_size(460.0, 660.0)
-      .resizable(true)
-      .center()
-      .disable_drag_drop_handler()
-      .on_navigation(move |nav_url| {
-        matches!(
-          classify_top_level_url(&spec_nav, nav_url, true),
-          NavigationDecision::AllowBlank | NavigationDecision::AllowHttps
+      #[cfg(windows)]
+      let win_proxy_args = if let Some(ref upstream) = proxy_url {
+        platform::check_windows_proxy_overrides(&app.config().identifier)?;
+        let effective = crate::proxy_bridge::resolve_local_http_proxy(upstream)?;
+        Some(platform::windows_proxy_browser_args(&effective))
+      } else {
+        None
+      };
+
+      let build_popup_window = || {
+        let spec_nav = spec.clone();
+        #[cfg(target_os = "macos")]
+        let init_url: Url = "about:blank".parse().expect("valid blank url");
+        #[cfg(not(target_os = "macos"))]
+        let init_url: Url = sso_url.clone();
+
+        let mut builder = tauri::WebviewWindowBuilder::new(
+          app,
+          &label,
+          tauri::WebviewUrl::External(init_url),
         )
-      });
+        .title("小豆 · 手机号验证码登录")
+        .inner_size(460.0, 660.0)
+        .resizable(true)
+        .center()
+        .disable_drag_drop_handler()
+        .on_navigation(move |nav_url| {
+          matches!(
+            classify_top_level_url(&spec_nav, nav_url, true),
+            NavigationDecision::AllowBlank | NavigationDecision::AllowHttps
+          )
+        });
 
-      if let Some(ref tz) = timezone {
-        builder = builder.initialization_script(platform::build_timezone_override_init_js(tz));
-      }
+        if let Some(ref tz) = timezone {
+          builder = builder.initialization_script(platform::build_timezone_override_init_js(tz));
+        }
 
-      #[cfg(target_os = "macos")]
-      {
-        let _ = &profile_dir;
-        builder = builder
-          .data_store_identifier(*parsed_uuid.as_bytes())
-          .user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15");
-      }
+        #[cfg(target_os = "macos")]
+        {
+          let _ = &profile_dir;
+          builder = builder
+            .data_store_identifier(*parsed_uuid.as_bytes())
+            .user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15");
+        }
 
-      #[cfg(not(target_os = "macos"))]
-      {
-        let _ = &parsed_uuid;
-        builder = builder.data_directory(profile_dir.clone());
-      }
+        #[cfg(not(target_os = "macos"))]
+        {
+          let _ = &parsed_uuid;
+          builder = builder.data_directory(profile_dir.clone());
+        }
+
+        #[cfg(windows)]
+        {
+          if let Some(ref args) = win_proxy_args {
+            builder = builder.additional_browser_args(args);
+          } else {
+            builder = builder.additional_browser_args(platform::WINDOWS_WEBVIEW2_PERF_ARGS);
+          }
+        }
+
+        builder.build()
+      };
 
       #[cfg(windows)]
-      {
-        if let Some(ref upstream) = proxy_url {
-          let effective = crate::proxy_bridge::resolve_local_http_proxy(upstream)?;
-          builder =
-            builder.additional_browser_args(&platform::windows_proxy_browser_args(&effective));
-        } else {
-          builder = builder.additional_browser_args(platform::WINDOWS_WEBVIEW2_PERF_ARGS);
+      let popup = {
+        let retry_until = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        let mut attempt = 0u8;
+        loop {
+          match build_popup_window() {
+            Ok(p) => break p,
+            Err(err) if platform::windows_webview_options_in_use(&err) => {
+              if tokio::time::Instant::now() >= retry_until {
+                return Err(format!("打开小豆官方认证窗口失败: {err}"));
+              }
+              let ms = match attempt {
+                0 => 60,
+                1 => 120,
+                _ => 200,
+              };
+              attempt = attempt.saturating_add(1);
+              tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+            }
+            Err(err) => return Err(format!("打开小豆官方认证窗口失败: {err}")),
+          }
         }
-      }
-
-      let popup = builder
-        .build()
+      };
+      #[cfg(not(windows))]
+      let popup = build_popup_window()
         .map_err(|err| format!("打开小豆官方认证窗口失败: {err}"))?;
-      let _ = popup.show();
-      let _ = popup.set_focus();
 
       #[cfg(target_os = "macos")]
       if let Some(wv) = app.get_webview(&label) {
-        let _ = platform::configure_desktop_proxy(&wv, proxy_url.clone()).await;
+        if let Err(err) = platform::configure_desktop_proxy(&wv, proxy_url.clone()).await {
+          let _ = popup.close();
+          return Err(format!("配置小豆登录代理失败，已阻止加载: {err}"));
+        }
+        popup
+          .navigate(sso_url)
+          .map_err(|err| format!("导航小豆登录页失败: {err}"))?;
+      } else {
+        let _ = popup.close();
+        return Err("未能获取小豆登录窗口视图".to_string());
       }
+      let _ = popup.show();
+      let _ = popup.set_focus();
 
       #[cfg(not(target_os = "macos"))]
-      let _ = &proxy_url;
+      let _ = (&proxy_url, &sso_url);
 
       let mgr = Arc::clone(self);
       let app_bg = app.clone();
@@ -2348,6 +2411,32 @@ impl SessionManager {
 
           if let Some(hdr) = cookie_hdr_opt {
             if crate::protocol_xiaodou::extract_xiaodou_session(&hdr).is_some() {
+              #[cfg(windows)]
+              if let (Some(wv), Ok(doubao_url)) = (
+                app_bg.get_webview(&label_bg),
+                Url::parse("https://www.doubao.com/"),
+              ) {
+                let allowed_hosts = resolve_provider(&key_bg.provider_id)
+                  .map(|s| s.allowed_hosts.clone())
+                  .unwrap_or_else(|| vec!["doubao.com".to_string()]);
+                if let Ok(specs) =
+                  Self::read_windows_webview_cookie_specs(wv, allowed_hosts, vec![doubao_url]).await
+                {
+                  if !specs.is_empty() {
+                    Self::put_cached_windows_cookie_specs(&key_bg, &specs);
+                    let app_data_dir = mgr.inner.lock().await.app_data_dir.clone();
+                    let key_vault = key_bg.clone();
+                    let _ = tauri::async_runtime::spawn_blocking(move || {
+                      let _ = crate::cookie_vault::upsert_account_cookies(
+                        &app_data_dir,
+                        &key_vault,
+                        specs,
+                      );
+                    })
+                    .await;
+                  }
+                }
+              }
               if let Some(w) = app_bg.get_webview_window(&label_bg) {
                 let _ = w.close();
               }
@@ -2384,10 +2473,23 @@ impl SessionManager {
         timezone.as_deref(),
         self.auto_approve.load(Ordering::SeqCst),
       );
-      let resolved_mobile_proxy = proxy_url
-        .as_ref()
-        .and_then(|upstream| crate::proxy_bridge::resolve_local_http_proxy(upstream).ok())
-        .map(|u| platform::format_account_proxy(&u));
+      let resolved_mobile_proxy = match proxy_url.as_ref() {
+        Some(upstream) => match crate::proxy_bridge::resolve_local_http_proxy(upstream) {
+          Ok(u) => Some(platform::format_account_proxy(&u)),
+          Err(err) => {
+            let mut locked = self.inner.lock().await;
+            if locked
+              .active_slot
+              .as_ref()
+              .is_some_and(|s| s.switch_seq == expected_seq && s.view_instance_id == view_instance_id)
+            {
+              locked.active_slot = None;
+            }
+            return Err(format!("小豆登录代理不可用: {err}"));
+          }
+        },
+        None => None,
+      };
       let payload = crate::platform::mobile::OpenMobileAccountPayload {
         provider_id: account.provider_id.as_str().to_string(),
         provider_name: spec.info.short_name,

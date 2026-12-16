@@ -29,7 +29,9 @@ export function localizeProviderShortName(prov: Pick<ProviderInfo, "shortName"> 
 
 export function localizeAccountAlias(alias: string | null | undefined): string {
   const clean = (alias ?? "").trim();
-  return clean === "已登录账号" ? t("已登录账号") : (alias ?? "");
+  if (clean === "已登录账号") return t("已登录账号");
+  if (clean === "待登录账号") return t("待登录账号");
+  return alias ?? "";
 }
 
 export function sidebarAccountName(acc: AccountRecord): string {
@@ -37,6 +39,25 @@ export function sidebarAccountName(acc: AccountRecord): string {
   const name = acc.providerId === "muse" ? acc.agentName?.trim() : "";
   if (!name || /^(?:[(（]\s*\d+\+?\s*[)）]\s*)?(?:聊天|chats?)(?:\s*[(（]\s*\d+\+?\s*[)）])?$/i.test(name)) return alias;
   return name;
+}
+
+export function disambiguatedAccountName(acc: AccountRecord, allAccounts: AccountRecord[]): string {
+  const baseFor = (item: AccountRecord): string => {
+    const primary = sidebarAccountName(item);
+    const rawAlias = (item.alias ?? "").trim();
+    const localizedRemark = localizeAccountAlias(rawAlias).trim();
+    const isPlaceholder = !rawAlias || rawAlias === "已登录账号" || rawAlias === "待登录账号";
+    if (!isPlaceholder && localizedRemark && localizedRemark !== primary) {
+      return `${primary} (${localizedRemark})`;
+    }
+    return primary;
+  };
+  const label = baseFor(acc);
+  const dupCount = allAccounts.reduce((cnt, item) => (baseFor(item) === label ? cnt + 1 : cnt), 0);
+  if (dupCount > 1) {
+    return `${label} #${acc.uuid.slice(0, 6)}`;
+  }
+  return label;
 }
 
 export function isSameKey(a: AccountKey | null, b: AccountRecord): boolean {
@@ -201,7 +222,7 @@ export function resolveMemberMeta(
   const loggedOut = !acc || acc.authState === "logged_out";
   const { roleUid } = key.providerId === "cue" ? parseCueRoleUuid(key.uuid) : { roleUid: null };
   const cueRole = roleUid ? (acc?.cueAgents ?? []).find((p) => p.agentUid === roleUid) : undefined;
-  const baseAlias = acc?.alias ?? key.uuid.slice(0, 6);
+  const baseAlias = acc ? sidebarAccountName(acc) : key.uuid.slice(0, 6);
   const displayAlias = cueRole?.name ? `${cueRole.name}·${baseAlias}` : baseAlias;
   return {
     key,
@@ -303,7 +324,7 @@ export function renderMemberAvatarNode(
     return `<div class="avatar has-photo ${escapeHtml(extraClass)}"><img src="${escapeHtml(avUrl)}" class="avatar-photo" alt="" draggable="false" /></div>`;
   }
   const cls = acc ? acc.providerId : "custom";
-  const initial = Array.from((acc?.alias || fallbackName).trim())[0]?.toUpperCase() || "#";
+  const initial = Array.from((acc ? sidebarAccountName(acc) : fallbackName).trim())[0]?.toUpperCase() || "#";
   return `<div class="avatar ${cls} ${escapeHtml(extraClass)}">${escapeHtml(initial)}</div>`;
 }
 
@@ -341,7 +362,7 @@ export function computeAvatarText(acc: AccountRecord): string {
   if (acc.autoAlias && !acc.agentName) {
     return "@";
   }
-  const clean = acc.alias.trim();
+  const clean = sidebarAccountName(acc).trim();
   const first = Array.from(clean)[0];
   return first ? first.toUpperCase() : "#";
 }

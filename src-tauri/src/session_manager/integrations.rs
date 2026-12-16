@@ -1,6 +1,7 @@
 use super::*;
 
 #[cfg(windows)]
+#[allow(dead_code)]
 enum WindowsBuiltinRebuildOutcome {
   NoTabs,
   Succeeded {
@@ -449,7 +450,9 @@ impl SessionManager {
         )?;
         return Ok(Some(local_url));
       }
-      return Ok(None);
+      return Err(format!(
+        "内置浏览器绑定的代理池（{pool_id}）不存在或暂无可用节点"
+      ));
     }
     platform::parse_account_proxy(mode)
   }
@@ -567,7 +570,11 @@ impl SessionManager {
         Err(_) => Some("__proxy_blocked__".to_string()),
       };
       let changed = locked.builtin_browser_applied_proxy != desired_str
-        || locked.builtin_browser_proxy_blocked_error.is_some();
+        || locked.builtin_browser_proxy_blocked_error.is_some()
+        || locked.builtin_browser_tabs.iter().any(|t| {
+          !locked.builtin_browser_discarded_tabs.contains_key(&t.id)
+            && app.get_webview(&t.label).is_none()
+        });
       let labs: Vec<String> = locked
         .builtin_browser_tabs
         .iter()
@@ -712,6 +719,13 @@ impl SessionManager {
     if self.builtin_browser_proxy_rebuild_seq.load(Ordering::SeqCst) != rebuild_seq {
       return WindowsBuiltinRebuildOutcome::Superseded;
     }
+    {
+      let mut locked = self.inner.lock().await;
+      if self.builtin_browser_proxy_rebuild_seq.load(Ordering::SeqCst) != rebuild_seq {
+        return WindowsBuiltinRebuildOutcome::Superseded;
+      }
+      locked.builtin_browser_applied_proxy = Some("__rebuilding__".to_string());
+    }
     for tab in &old_tabs {
       if let Some(wv) = app.get_webview(&tab.label) {
         let _ = wv.hide();
@@ -752,8 +766,6 @@ impl SessionManager {
       let (sx, sy) = scroll_positions.get(idx).copied().unwrap_or((0.0, 0.0));
       let mut tab_err: Option<String> = None;
       for attempt in 0..4u32 {
-        #[cfg(not(windows))]
-        let _ = attempt;
         if self.builtin_browser_proxy_rebuild_seq.load(Ordering::SeqCst) != rebuild_seq {
           close_created_orphans(&rebuilt);
           return WindowsBuiltinRebuildOutcome::Superseded;
@@ -2100,6 +2112,39 @@ impl SessionManager {
   }
 
   #[cfg(desktop)]
+  async fn rollback_builtin_browser_proxy(
+    &self,
+    app: &AppHandle,
+    prev_mode: &str,
+    persist_disk: bool,
+    should_resync_routes: bool,
+  ) {
+    let (rb_rev, pools, relay, accounts) = {
+      let mut locked = self.inner.lock().await;
+      locked.store.settings.builtin_browser_proxy_mode = prev_mode.to_string();
+      Self::set_cached_builtin_browser_proxy_mode(prev_mode);
+      let rev = if persist_disk {
+        Some(self.bump_store_disk_revision())
+      } else {
+        None
+      };
+      (
+        rev,
+        locked.store.proxy_pools.clone(),
+        locked.store.settings.relay_proxy.clone(),
+        locked.store.accounts.clone(),
+      )
+    };
+    if let Some(rev) = rb_rev {
+      let _ = self.persist_store_serialized(rev).await;
+    }
+    if should_resync_routes {
+      let _ = crate::singbox_sidecar::sync_runtime(app, &pools, &relay, &accounts).await;
+      Self::collect_and_sync_all_pool_routes_awaited(&pools, &accounts).await;
+    }
+  }
+
+  #[cfg(desktop)]
   pub async fn builtin_browser_set_proxy(
     self: &Arc<Self>,
     app: &AppHandle,
@@ -2110,6 +2155,25 @@ impl SessionManager {
     } else {
       proxy_mode.trim().to_string()
     };
+    let _proxy_guard = self.proxy_config_lock.lock().await;
+    let prev_cached_mode = Self::get_cached_builtin_browser_proxy_mode();
+    let mut synced_runtime = false;
+    if clean_mode.starts_with("pool:") {
+      let (pools, relay, accounts) = {
+        let locked = self.inner.lock().await;
+        (
+          locked.store.proxy_pools.clone(),
+          locked.store.settings.relay_proxy.clone(),
+          locked.store.accounts.clone(),
+        )
+      };
+      Self::set_cached_builtin_browser_proxy_mode(&clean_mode);
+      if let Err(err) = crate::singbox_sidecar::sync_runtime(app, &pools, &relay, &accounts).await {
+        Self::set_cached_builtin_browser_proxy_mode(&prev_cached_mode);
+        return Err(err);
+      }
+      synced_runtime = true;
+    }
     let (proxy_url, old_tabs, save_rev, prev_mode) = {
       let mut locked = self.inner.lock().await;
       let prev_mode = locked.store.settings.builtin_browser_proxy_mode.clone();
@@ -2118,17 +2182,28 @@ impl SessionManager {
       let resolved = match Self::resolve_builtin_browser_proxy_locked(&locked.store, active_key) {
         Ok(p) => p,
         Err(err) => {
-          locked.store.settings.builtin_browser_proxy_mode = prev_mode;
+          drop(locked);
+          self
+            .rollback_builtin_browser_proxy(
+              app,
+              &prev_mode,
+              false,
+              synced_runtime || prev_mode.starts_with("pool:"),
+            )
+            .await;
           return Err(err);
         }
       };
+      Self::set_cached_builtin_browser_proxy_mode(&clean_mode);
       let save_rev = self.bump_store_disk_revision();
       self.mark_store_dirty();
       (resolved, locked.builtin_browser_tabs.clone(), save_rev, prev_mode)
     };
+    let should_resync_routes = synced_runtime || prev_mode.starts_with("pool:");
     if let Err(err) = self.persist_store_serialized(save_rev).await {
-      let mut locked = self.inner.lock().await;
-      locked.store.settings.builtin_browser_proxy_mode = prev_mode;
+      self
+        .rollback_builtin_browser_proxy(app, &prev_mode, false, should_resync_routes)
+        .await;
       return Err(err);
     }
 
@@ -2140,7 +2215,12 @@ impl SessionManager {
         + 1;
       for tab in &old_tabs {
         if let Some(wv) = app.get_webview(&tab.label) {
-          crate::platform::configure_desktop_proxy(&wv, proxy_url.clone()).await?;
+          if let Err(err) = crate::platform::configure_desktop_proxy(&wv, proxy_url.clone()).await {
+            self
+              .rollback_builtin_browser_proxy(app, &prev_mode, true, should_resync_routes)
+              .await;
+            return Err(err);
+          }
           break;
         }
       }

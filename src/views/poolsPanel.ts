@@ -12,11 +12,11 @@ import type {
 } from "../types";
 import {
   isMobilePlatform,
-  localizeAccountAlias,
   localizeProviderName,
   redactProxyCredentialsInText,
   renderProviderLogo,
   sanitizeProxyDisplay,
+  sidebarAccountName,
   supportsAccountProxy,
 } from "../utils/accountHelpers";
 import { isDesktopOnlyRoute, renderRoutePickerTrigger } from "./routePicker";
@@ -132,7 +132,8 @@ export function renderPoolsPanel(params: PoolsPanelParams): string {
         ? `${summary.poolName} ${summary.pinnedNodeName ?? ""}`.toLowerCase()
         : sanitizeProxyDisplay(acc.proxyUrl).toLowerCase();
       return (
-        localizeAccountAlias(acc.alias).toLowerCase().includes(q) ||
+        sidebarAccountName(acc).toLowerCase().includes(q) ||
+        acc.alias.toLowerCase().includes(q) ||
         pName.includes(q) ||
         routeText.includes(q)
       );
@@ -299,7 +300,7 @@ export function renderPoolsPanel(params: PoolsPanelParams): string {
                       <div class="wx-pool-route-card">
                         <div class="wx-pool-route-top">
                           <span class="wx-pool-route-logo">${prov ? renderProviderLogo(prov, "wx-pool-mini-logo") : escapeHtml(acc.providerId)}</span>
-                          <span class="wx-pool-route-name">${escapeHtml(localizeAccountAlias(acc.alias))}</span>
+                          <span class="wx-pool-route-name">${escapeHtml(sidebarAccountName(acc))}</span>
                           <span class="wx-route-status-pill ${isLogged ? "logged" : "offline"}" title="${isLogged ? tHtml("已登录") : tHtml("未登录")}"></span>
                           <span class="wx-brand-tag wx-route-badge" title="${escapeHtml(routeBadge)}">${escapeHtml(routeBadge)}</span>
                         </div>
@@ -381,7 +382,7 @@ export function renderPoolsPanel(params: PoolsPanelParams): string {
                         bound.length > 0
                           ? `<div class="wx-pool-accounts">${bound
                               .slice(0, 4)
-                              .map((a) => `<span class="wx-pool-acc-chip">${escapeHtml(localizeAccountAlias(a.alias))}</span>`)
+                              .map((a) => `<span class="wx-pool-acc-chip">${escapeHtml(sidebarAccountName(a))}</span>`)
                               .join("")}${bound.length > 4 ? `<span class="wx-pool-acc-chip">+${bound.length - 4}</span>` : ""}</div>`
                           : ""
                       }

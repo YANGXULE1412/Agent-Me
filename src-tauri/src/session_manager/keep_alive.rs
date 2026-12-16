@@ -291,7 +291,12 @@ impl SessionManager {
       else {
         return false;
       };
-      let proxy_raw = acc.proxy_url.clone().unwrap_or_default();
+      let proxy_raw = Self::resolve_account_effective_proxy(&locked.store, acc)
+        .ok()
+        .flatten()
+        .map(|u| platform::format_account_proxy(&u))
+        .or_else(|| acc.proxy_url.clone())
+        .unwrap_or_default();
       let Some(spec) = resolve_provider(&key.provider_id) else {
         return false;
       };

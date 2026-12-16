@@ -50,7 +50,7 @@ impl SessionManager {
           }
         }
       }
-      Some(acc.alias.clone())
+      Some(Self::account_display_name(acc).to_string())
     }
   }
 
@@ -177,13 +177,24 @@ impl SessionManager {
         continue;
       }
       let tag = Self::member_mention_provider_tag(&k.provider_id);
+      let alt_tag = if k.provider_id.is_xiaodou() {
+        Some("Xiaodou")
+      } else if tag == "AI" && !k.provider_id.as_str().is_empty() {
+        Some(k.provider_id.as_str())
+      } else {
+        None
+      };
       let short_id: String = k.uuid.chars().take(6).collect();
+      for t in [Some(tag), alt_tag].into_iter().flatten() {
+        if !short_id.is_empty() {
+          out.push((k, format!("{trimmed}({t}#{short_id})")));
+        }
+        out.push((k, format!("{trimmed}({t})")));
+        out.push((k, format!("{t}:{trimmed}")));
+      }
       if !short_id.is_empty() {
-        out.push((k, format!("{trimmed}({tag}#{short_id})")));
         out.push((k, format!("{trimmed}#{short_id}")));
       }
-      out.push((k, format!("{trimmed}({tag})")));
-      out.push((k, format!("{tag}:{trimmed}")));
       out.push((k, trimmed.to_string()));
     }
     out.sort_by_key(|(_, token)| std::cmp::Reverse(token.chars().count()));
@@ -1357,6 +1368,44 @@ impl SessionManager {
   }
 
   #[cfg_attr(not(desktop), allow(dead_code))]
+  pub(super) fn build_group_mention_aliases_locked(
+    locked: &InnerState,
+    eligible_members: &[(AccountKey, String)],
+  ) -> Vec<(AccountKey, String)> {
+    let mut out = Vec::with_capacity(eligible_members.len() * 2);
+    let mut primary_labels = std::collections::HashSet::with_capacity(eligible_members.len());
+    for (k, label) in eligible_members {
+      out.push((k.clone(), label.clone()));
+      let norm = label.trim().to_lowercase();
+      if !norm.is_empty() {
+        primary_labels.insert(norm);
+      }
+    }
+    let mut raw_candidates: Vec<(AccountKey, String, String)> = Vec::new();
+    let mut raw_counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for (k, label) in eligible_members {
+      if !k.provider_id.is_external() {
+        if let Some(acc) = Self::find_group_member_account_locked(locked, k) {
+          let raw_alias = acc.alias.trim();
+          if !raw_alias.is_empty() && !raw_alias.eq_ignore_ascii_case(label.trim()) {
+            let norm = raw_alias.to_lowercase();
+            if !primary_labels.contains(&norm) {
+              *raw_counts.entry(norm.clone()).or_insert(0) += 1;
+              raw_candidates.push((k.clone(), raw_alias.to_string(), norm));
+            }
+          }
+        }
+      }
+    }
+    for (k, raw_alias, norm) in raw_candidates {
+      if raw_counts.get(&norm).copied().unwrap_or(0) == 1 {
+        out.push((k, raw_alias));
+      }
+    }
+    out
+  }
+
+  #[cfg_attr(not(desktop), allow(dead_code))]
   pub(super) fn resolve_group_dispatch_targets_locked(
     locked: &mut InnerState,
     group_id: &str,
@@ -1366,7 +1415,8 @@ impl SessionManager {
     auto_channels: Option<Vec<String>>,
     now: u64,
   ) -> Result<Vec<(AccountKey, String, Option<ProviderId>)>, String> {
-    let (mention_all, mentioned_keys) = Self::parse_at_mentions(trimmed_content, eligible_members);
+    let mention_aliases = Self::build_group_mention_aliases_locked(locked, eligible_members);
+    let (mention_all, mentioned_keys) = Self::parse_at_mentions(trimmed_content, &mention_aliases);
     if mention_all {
       return Ok(
         eligible_members
@@ -2915,8 +2965,9 @@ impl SessionManager {
       .filter_map(|m| Self::resolve_member_alias_locked(&locked, m).map(|a| (m.clone(), a)))
       .collect();
 
+    let mention_aliases = Self::build_group_mention_aliases_locked(&locked, &member_pairs);
     let is_hark = member_key.provider_id.is_hark();
-    let stripped_question = Self::strip_routing_mentions(raw_user_content, &member_pairs);
+    let stripped_question = Self::strip_routing_mentions(raw_user_content, &mention_aliases);
     let clean_question = if is_hark {
       Self::adapt_question_for_hark(&stripped_question)
     } else {
@@ -3030,7 +3081,7 @@ impl SessionManager {
       .filter(|m| m.id != user_msg_id && m.status == GroupReplyStatus::Done && !m.content.trim().is_empty())
       .filter_map(|m| {
         if m.role == "user" {
-          let q = Self::strip_routing_mentions(&m.content, &member_pairs);
+          let q = Self::strip_routing_mentions(&m.content, &mention_aliases);
           let snip: String = q.trim().chars().take(200).collect();
           if snip.is_empty() {
             None

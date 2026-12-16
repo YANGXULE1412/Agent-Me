@@ -3080,11 +3080,34 @@ mod desktop_runtime {
     Ok(ports)
   }
 
+  pub(super) fn attach_stderr_drain(child: &mut Child) -> std::sync::Arc<std::sync::Mutex<Vec<u8>>> {
+    let buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    if let Some(mut pipe) = child.stderr.take() {
+      let dst = std::sync::Arc::clone(&buf);
+      std::thread::spawn(move || {
+        use std::io::Read;
+        let mut chunk = [0u8; 1024];
+        while let Ok(n) = pipe.read(&mut chunk) {
+          if n == 0 {
+            break;
+          }
+          if let Ok(mut g) = dst.lock() {
+            if g.len() < 4096 {
+              let remain = 4096 - g.len();
+              g.extend_from_slice(&chunk[..n.min(remain)]);
+            }
+          }
+        }
+      });
+    }
+    buf
+  }
+
   fn spawn_core_process(
     bin: &PathBuf,
     config_path: &PathBuf,
     core_name: &str,
-  ) -> Result<Child, String> {
+  ) -> Result<(Child, std::sync::Arc<std::sync::Mutex<Vec<u8>>>), String> {
     let mut cmd = Command::new(bin);
     cmd
       .arg("run")
@@ -3099,26 +3122,40 @@ mod desktop_runtime {
       const CREATE_NO_WINDOW: u32 = 0x0800_0000;
       cmd.creation_flags(CREATE_NO_WINDOW);
     }
-    cmd
+    let mut child = cmd
       .spawn()
-      .map_err(|e| format!("启动 {core_name} 内核失败: {e}"))
+      .map_err(|e| format!("启动 {core_name} 内核失败: {e}"))?;
+    let stderr_buf = attach_stderr_drain(&mut child);
+    Ok((child, stderr_buf))
   }
 
-  fn spawn_singbox_process(bin: &PathBuf, config_path: &PathBuf) -> Result<Child, String> {
+  fn spawn_singbox_process(
+    bin: &PathBuf,
+    config_path: &PathBuf,
+  ) -> Result<(Child, std::sync::Arc<std::sync::Mutex<Vec<u8>>>), String> {
     spawn_core_process(bin, config_path, "sing-box")
   }
 
-  fn spawn_xray_process(bin: &PathBuf, config_path: &PathBuf) -> Result<Child, String> {
+  fn spawn_xray_process(
+    bin: &PathBuf,
+    config_path: &PathBuf,
+  ) -> Result<(Child, std::sync::Arc<std::sync::Mutex<Vec<u8>>>), String> {
     spawn_core_process(bin, config_path, "xray")
   }
 
-  async fn wait_port_ready(port: u16, child: &mut Child, core_name: &str) -> Result<(), String> {
-    wait_ports_ready(&[port], child, core_name).await
+  async fn wait_port_ready(
+    port: u16,
+    child: &mut Child,
+    stderr_buf: &std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+    core_name: &str,
+  ) -> Result<(), String> {
+    wait_ports_ready(&[port], child, stderr_buf, core_name).await
   }
 
   async fn wait_ports_ready(
     ports: &[u16],
     child: &mut Child,
+    stderr_buf: &std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
     core_name: &str,
   ) -> Result<(), String> {
     if ports.is_empty() {
@@ -3127,11 +3164,13 @@ mod desktop_runtime {
     let mut pending: Vec<u16> = ports.to_vec();
     for attempt in 0..32 {
       if let Ok(Some(status)) = child.try_wait() {
-        let mut stderr_msg = String::new();
-        if let Some(mut err) = child.stderr.take() {
-          use std::io::Read;
-          let _ = err.read_to_string(&mut stderr_msg);
+        if stderr_buf.lock().is_ok_and(|g| g.is_empty()) {
+          tokio::time::sleep(Duration::from_millis(20)).await;
         }
+        let stderr_msg = stderr_buf
+          .lock()
+          .map(|g| String::from_utf8_lossy(&g).into_owned())
+          .unwrap_or_default();
         let detail = stderr_msg.trim();
         return Err(if detail.is_empty() {
           format!("{core_name} 启动后异常退出 ({status})")
@@ -3389,6 +3428,7 @@ mod desktop_runtime {
       .get_or_init(|| tokio::sync::Mutex::new(()))
       .lock()
       .await;
+    let bb_mode = crate::session_manager::SessionManager::get_cached_builtin_browser_proxy_mode();
     let mut pinned_by_pool: HashMap<&str, HashSet<&str>> = HashMap::new();
     for acc in accounts {
       if let (Some(pid), Some(nid)) = (
@@ -3400,6 +3440,15 @@ mod desktop_runtime {
           .filter(|s| !s.is_empty() && !s.starts_with("manual:")),
       ) {
         pinned_by_pool.entry(pid).or_default().insert(nid);
+      }
+    }
+    if let Some(rest) = bb_mode.strip_prefix("pool:") {
+      if let Some((raw_pid, raw_nid)) = rest.split_once(':') {
+        let pid = raw_pid.trim();
+        let nid = raw_nid.trim();
+        if !pid.is_empty() && !nid.is_empty() && !nid.starts_with("manual:") {
+          pinned_by_pool.entry(pid).or_default().insert(nid);
+        }
       }
     }
     if relay.enabled {
@@ -3589,14 +3638,14 @@ mod desktop_runtime {
         std::fs::write(&xray_staging_path, &xray_cfg_bytes)
           .map_err(|e| format!("写入 xray 临时配置失败: {e}"))?;
 
-        let mut xray_child = match spawn_xray_process(&xray_bin, &xray_staging_path) {
+        let (mut xray_child, xray_stderr) = match spawn_xray_process(&xray_bin, &xray_staging_path) {
           Ok(c) => c,
           Err(err) => {
             let _ = std::fs::remove_file(&xray_staging_path);
             return Err(err);
           }
         };
-        if let Err(err) = wait_ports_ready(&xray_ports, &mut xray_child, "xray").await {
+        if let Err(err) = wait_ports_ready(&xray_ports, &mut xray_child, &xray_stderr, "xray").await {
           let _ = xray_child.kill();
           let _ = xray_child.wait();
           let _ = std::fs::remove_file(&xray_staging_path);
@@ -3768,14 +3817,14 @@ mod desktop_runtime {
           std::fs::write(&staging_path, &cfg_bytes)
             .map_err(|e| format!("写入 sing-box 临时配置失败: {e}"))?;
 
-          let mut child = match spawn_singbox_process(&bin, &staging_path) {
+          let (mut child, sb_stderr) = match spawn_singbox_process(&bin, &staging_path) {
             Ok(c) => c,
             Err(err) => {
               let _ = std::fs::remove_file(&staging_path);
               return Err(err);
             }
           };
-          if let Err(err) = wait_ports_ready(&ports, &mut child, "sing-box").await {
+          if let Err(err) = wait_ports_ready(&ports, &mut child, &sb_stderr, "sing-box").await {
             let _ = child.kill();
             let _ = child.wait();
             let _ = std::fs::remove_file(&staging_path);
@@ -3971,14 +4020,14 @@ mod desktop_runtime {
         .map_err(|e| format!("序列化 Xray 链式配置失败: {e}"))?;
       std::fs::write(&xray_path, xray_bytes)
         .map_err(|e| format!("写入 Xray 链式配置失败: {e}"))?;
-      let mut xchild = match spawn_xray_process(&xray_bin, &xray_path) {
+      let (mut xchild, x_stderr) = match spawn_xray_process(&xray_bin, &xray_path) {
         Ok(c) => c,
         Err(err) => {
           let _ = std::fs::remove_file(&xray_path);
           return Err(err);
         }
       };
-      if let Err(err) = wait_port_ready(xray_port, &mut xchild, "xray").await {
+      if let Err(err) = wait_port_ready(xray_port, &mut xchild, &x_stderr, "xray").await {
         let _ = xchild.kill();
         let _ = xchild.wait();
         let _ = std::fs::remove_file(&xray_path);
@@ -4031,7 +4080,7 @@ mod desktop_runtime {
       return Err(format!("写入链式测速配置失败: {e}"));
     }
 
-    let mut child = match spawn_singbox_process(&sb_bin, &cfg_path) {
+    let (mut child, sb_stderr) = match spawn_singbox_process(&sb_bin, &cfg_path) {
       Ok(c) => c,
       Err(err) => {
         let _ = std::fs::remove_file(&cfg_path);
@@ -4039,7 +4088,7 @@ mod desktop_runtime {
         return Err(err);
       }
     };
-    if let Err(err) = wait_port_ready(port, &mut child, "sing-box").await {
+    if let Err(err) = wait_port_ready(port, &mut child, &sb_stderr, "sing-box").await {
       let _ = child.kill();
       let _ = child.wait();
       let _ = std::fs::remove_file(&cfg_path);
@@ -4151,14 +4200,14 @@ mod desktop_runtime {
       std::fs::write(&cfg_path, cfg_bytes)
         .map_err(|e| format!("写入测速配置失败: {e}"))?;
 
-      let mut child = match spawn_singbox_process(&bin, &cfg_path) {
+      let (mut child, sb_stderr) = match spawn_singbox_process(&bin, &cfg_path) {
         Ok(c) => c,
         Err(err) => {
           let _ = std::fs::remove_file(&cfg_path);
           return Err(err);
         }
       };
-      if let Err(err) = wait_port_ready(clash_api_port, &mut child, "sing-box").await {
+      if let Err(err) = wait_ports_ready(&ports, &mut child, &sb_stderr, "sing-box").await {
         let _ = child.kill();
         let _ = child.wait();
         let _ = std::fs::remove_file(&cfg_path);
@@ -4223,43 +4272,19 @@ mod desktop_runtime {
       std::fs::write(&cfg_path, cfg_bytes)
         .map_err(|e| format!("写入 Xray 测速配置失败: {e}"))?;
 
-      let mut child = match spawn_xray_process(&bin, &cfg_path) {
+      let (mut child, stderr_buf) = match spawn_xray_process(&bin, &cfg_path) {
         Ok(c) => c,
         Err(err) => {
           let _ = std::fs::remove_file(&cfg_path);
           return Err(err);
         }
       };
-      if let Err(err) = wait_ports_ready(&inbound_ports, &mut child, "xray").await {
+      if let Err(err) = wait_ports_ready(&inbound_ports, &mut child, &stderr_buf, "xray").await {
         let _ = child.kill();
         let _ = child.wait();
         let _ = std::fs::remove_file(&cfg_path);
         return Err(err);
       }
-
-      let stderr_buf = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
-      let stderr_reader = child.stderr.take().map(|mut pipe| {
-        let dst = std::sync::Arc::clone(&stderr_buf);
-        std::thread::spawn(move || {
-          use std::io::Read;
-          let mut total = Vec::new();
-          let mut chunk = [0u8; 1024];
-          while let Ok(n) = pipe.read(&mut chunk) {
-            if n == 0 {
-              break;
-            }
-            if total.len() < 4096 {
-              let remain = 4096 - total.len();
-              total.extend_from_slice(&chunk[..n.min(remain)]);
-            }
-          }
-          if !total.is_empty() {
-            if let Ok(mut g) = dst.lock() {
-              *g = String::from_utf8_lossy(&total).into_owned();
-            }
-          }
-        })
-      });
 
       let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(12));
       let mut tasks = Vec::with_capacity(xray_active.len());
@@ -4285,11 +4310,9 @@ mod desktop_runtime {
       }
       let _ = child.kill();
       let _ = child.wait();
-      if let Some(h) = stderr_reader {
-        let _ = h.join();
-      }
       let _ = std::fs::remove_file(&cfg_path);
-      let stderr_hint = stderr_buf.lock().ok().and_then(|raw| {
+      let stderr_hint = stderr_buf.lock().ok().and_then(|bytes| {
+        let raw = String::from_utf8_lossy(&bytes);
         let line = raw
           .lines()
           .map(str::trim)
@@ -5200,5 +5223,40 @@ items:
       .expect_err("expected timeout");
     assert!(err.contains("超时"));
     assert!(start.elapsed() < Duration::from_millis(1200));
+  }
+
+  #[test]
+  fn attach_stderr_drain_drains_large_output_without_blocking() {
+    use std::process::{Command, Stdio};
+
+    #[cfg(unix)]
+    let mut cmd = {
+      let mut c = Command::new("sh");
+      c.args(["-c", "i=0; while [ $i -lt 512 ]; do echo stderr_flood_012345678901234567890123456789 >&2; i=$((i+1)); done"]);
+      c
+    };
+    #[cfg(windows)]
+    let mut cmd = {
+      let mut c = Command::new("cmd");
+      c.args(["/C", "for /L %i in (1,1,512) do @echo stderr_flood_012345678901234567890123456789 1>&2"]);
+      c
+    };
+
+    cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
+    let mut child = cmd.spawn().expect("spawn stderr test cmd");
+    let stderr_buf = desktop_runtime::attach_stderr_drain(&mut child);
+    let status = child.wait().expect("wait child");
+    assert!(status.success());
+
+    // Wait briefly for drain thread to push initial bytes
+    let deadline = std::time::Instant::now() + Duration::from_secs(1);
+    while stderr_buf.lock().is_ok_and(|g| g.is_empty()) && std::time::Instant::now() < deadline {
+      std::thread::sleep(Duration::from_millis(10));
+    }
+    let captured = stderr_buf
+      .lock()
+      .map(|g| String::from_utf8_lossy(&g).into_owned())
+      .unwrap_or_default();
+    assert!(captured.contains("stderr_flood_0123456789"));
   }
 }

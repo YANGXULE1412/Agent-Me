@@ -28,6 +28,7 @@ enum AccountSessionLanguage {
       .replacingOccurrences(of: "小豆 · 豆包", with: "Xiaodou · Doubao")
       .replacingOccurrences(of: "小豆", with: "Xiaodou")
       .replacingOccurrences(of: "已登录账号", with: "Signed-in account")
+      .replacingOccurrences(of: "待登录账号", with: "Pending sign-in")
   }
 }
 
@@ -390,21 +391,72 @@ public class AccountSessionPlugin: Plugin {
             invoke.reject(AccountSessionLanguage.text("切换请求已过期", "Switch request expired"))
             return
           }
-          if let vc = existing, vc.presentingViewController != nil || vc.view.window != nil {
+          if let vc = existing,
+             (vc.presentingViewController != nil || vc.view.window != nil),
+             !vc.isBeingDismissed {
             vc.bindSessionSpec(spec)
             invoke.resolve()
             return
           }
-          guard let hostVC = self.resolvePresenterViewController() else {
-            invoke.reject(AccountSessionLanguage.text("无法获取 iOS 根视图控制器", "Unable to find root view controller"))
-            return
+          func presentWhenReady(_ retriesRemaining: Int) {
+            guard AccountSessionCoordinator.shared.isCurrent(spec.switchSeq, spec.viewInstanceId) else {
+              invoke.reject(AccountSessionLanguage.text("切换请求已过期", "Switch request expired"))
+              return
+            }
+            guard let hostVC = self.resolvePresenterViewController() else {
+              invoke.reject(AccountSessionLanguage.text("无法获取 iOS 根视图控制器", "Unable to find root view controller"))
+              return
+            }
+            let blockedByTransition =
+              (existing?.isBeingDismissed == true)
+              || hostVC.isBeingDismissed
+              || hostVC.isBeingPresented
+              || hostVC.presentedViewController != nil
+              || hostVC.view.window == nil
+            if blockedByTransition {
+              guard retriesRemaining > 0 else {
+                invoke.reject(AccountSessionLanguage.text("页面正在切换或关闭，请稍后重试", "Previous view is still transitioning"))
+                return
+              }
+              let dismissingVC: UIViewController? =
+                (existing?.isBeingDismissed == true ? existing : nil)
+                ?? hostVC.presentedViewController
+              if let coord = dismissingVC?.transitionCoordinator {
+                let scheduled = coord.animate(alongsideTransition: nil) { _ in
+                  DispatchQueue.main.async {
+                    presentWhenReady(retriesRemaining - 1)
+                  }
+                }
+                if !scheduled {
+                  DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+                    presentWhenReady(retriesRemaining - 1)
+                  }
+                }
+              } else {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+                  presentWhenReady(retriesRemaining - 1)
+                }
+              }
+              return
+            }
+            let vc = AccountWebViewController(initialSpec: spec)
+            vc.modalPresentationStyle = .fullScreen
+            AccountSessionCoordinator.shared.attachController(vc)
+            var settled = false
+            hostVC.present(vc, animated: true) {
+              if !settled {
+                settled = true
+                invoke.resolve()
+              }
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+              if !settled && vc.presentingViewController == nil && !vc.isBeingPresented && vc.view.window == nil {
+                settled = true
+                invoke.reject(AccountSessionLanguage.text("打开账号页面失败，请重试", "Failed to present account view"))
+              }
+            }
           }
-          let vc = AccountWebViewController(initialSpec: spec)
-          vc.modalPresentationStyle = .fullScreen
-          AccountSessionCoordinator.shared.attachController(vc)
-          hostVC.present(vc, animated: true) {
-            invoke.resolve()
-          }
+          presentWhenReady(10)
         }
 
         if spec.isColdStart {
@@ -1047,7 +1099,7 @@ public class AccountSessionPlugin: Plugin {
         .first { $0.isKeyWindow }?
         .rootViewController
     }
-    while let presented = topVC?.presentedViewController {
+    while let presented = topVC?.presentedViewController, !presented.isBeingDismissed {
       topVC = presented
     }
     return topVC

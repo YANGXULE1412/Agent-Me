@@ -60,6 +60,10 @@ pub enum MobileSessionEvent {
     view_instance_id: u64,
     identity: String,
     #[serde(default)]
+    soft_identity: Option<String>,
+    #[serde(default)]
+    agent_name: Option<String>,
+    #[serde(default)]
     avatar_url: Option<String>,
     #[serde(default)]
     quota_text: Option<String>,
@@ -94,6 +98,10 @@ pub enum MobileSessionEvent {
   #[serde(rename_all = "camelCase")]
   RecreateRequested {
     previous_switch_seq: u64,
+    #[serde(default)]
+    provider_id: Option<String>,
+    #[serde(default)]
+    uuid: Option<String>,
   },
   #[serde(rename_all = "camelCase")]
   UpdateProgress {

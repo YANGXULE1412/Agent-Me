@@ -5,6 +5,7 @@ import {
   findAccountPageError,
   localizeAccountAlias,
   localizeProviderShortName,
+  sidebarAccountName,
 } from "../utils/accountHelpers";
 import { renderMonitorDiffHtml } from "../utils/monitorDiff";
 import {
@@ -26,6 +27,7 @@ export function renderDashboardModalHtml(
   const enabledSet = new Set(enabledProvs.map((p) => p.id));
   const provMap = new Map(enabledProvs.map((p) => [p.id, p]));
   const allAccs = state.accounts.filter((a) => enabledSet.has(a.providerId));
+  const accByKey = new Map(allAccs.map((a) => [`${a.providerId}:${a.uuid}`, a]));
   const alerts = collectDashboardAlertItems(state);
   let availableCount = 0;
   let alertAccCount = 0;
@@ -73,7 +75,7 @@ export function renderDashboardModalHtml(
       return {
         providerId: a.providerId,
         uuid: a.uuid,
-        label: `${prov ? localizeProviderShortName(prov) : a.providerId} · ${localizeAccountAlias(a.alias)}`,
+        label: `${prov ? localizeProviderShortName(prov) : a.providerId} · ${sidebarAccountName(a)}`,
       };
     }),
     ...extAgents.map((e) => ({
@@ -115,13 +117,13 @@ export function renderDashboardModalHtml(
                   <div class="dash-alert-item">
                     <div class="dash-alert-info">
                       <span class="wx-brand-tag">${escapeHtml(al.providerName)}</span>
-                      <span class="dash-alert-alias">${escapeHtml(localizeAccountAlias(al.acc.alias))}</span>
+                      <span class="dash-alert-alias">${escapeHtml(sidebarAccountName(al.acc))}</span>
                       <span class="dash-alert-msg">${escapeHtml(al.issueText)}</span>
                     </div>
                     <div class="dash-alert-ops">
                       ${
                         al.replacement
-                          ? `<button class="btn mini-test-btn primary" data-dash-switch-provider="${escapeHtml(al.replacement.providerId)}" data-dash-switch-uuid="${escapeHtml(al.replacement.uuid)}" type="button">${tHtml("一键切至「{0}」", escapeHtml(localizeAccountAlias(al.replacement.alias)))}</button>`
+                          ? `<button class="btn mini-test-btn primary" data-dash-switch-provider="${escapeHtml(al.replacement.providerId)}" data-dash-switch-uuid="${escapeHtml(al.replacement.uuid)}" type="button">${tHtml("一键切至「{0}」", escapeHtml(sidebarAccountName(al.replacement)))}</button>`
                           : `<button class="btn mini-test-btn" data-dash-switch-provider="${escapeHtml(al.acc.providerId)}" data-dash-switch-uuid="${escapeHtml(al.acc.uuid)}" type="button">${tHtml("去处理")}</button>`
                       }
                       <button class="btn mini-test-btn danger-outline" data-provider-id="${escapeHtml(al.acc.providerId)}" data-remove-uuid="${escapeHtml(al.acc.uuid)}" type="button">${tHtml("移除")}</button>
@@ -196,7 +198,7 @@ export function renderDashboardModalHtml(
                           <td>
                             <div class="dash-acc-cell">
                               <span class="wx-brand-tag">${escapeHtml(prov ? localizeProviderShortName(prov) : acc.providerId)}</span>
-                              <span>${escapeHtml(localizeAccountAlias(acc.alias))}</span>
+                              <span>${escapeHtml(sidebarAccountName(acc))}</span>
                             </div>
                           </td>
                           <td><span class="dash-status-pill ${statusCls}">${escapeHtml(statusTxt)}</span></td>
@@ -260,7 +262,8 @@ export function renderDashboardModalHtml(
                 .map((row, idx) => {
                   const prov = provMap.get(row.providerId);
                   const provShort = prov ? localizeProviderShortName(prov) : row.providerId;
-                  const fullName = `${provShort} · ${localizeAccountAlias(row.alias)}`;
+                  const rowAcc = accByKey.get(`${row.providerId}:${row.accountUuid}`);
+                  const fullName = `${provShort} · ${rowAcc ? sidebarAccountName(rowAcc) : localizeAccountAlias(row.alias)}`;
                   const labelTxt = fullName.length > 18 ? `${fullName.slice(0, 17)}…` : fullName;
                   const fillW = Math.max(8, Math.round((row.callCount / maxCalls) * barMaxW));
                   const y = padY + idx * rowH;
@@ -314,6 +317,7 @@ export function renderDashboardModalHtml(
                     ${metricsSummary.rows
                       .map((row, idx) => {
                         const prov = provMap.get(row.providerId);
+                        const rowAcc = accByKey.get(`${row.providerId}:${row.accountUuid}`);
                         const rate = row.callCount > 0 ? Math.round((row.successCount / row.callCount) * 100) : 0;
                         return `
                           <tr>
@@ -321,7 +325,7 @@ export function renderDashboardModalHtml(
                             <td>
                               <div class="dash-acc-cell">
                                 <span class="wx-brand-tag">${escapeHtml(prov ? localizeProviderShortName(prov) : row.providerId)}</span>
-                                <span>${escapeHtml(localizeAccountAlias(row.alias))}</span>
+                                <span>${escapeHtml(rowAcc ? sidebarAccountName(rowAcc) : localizeAccountAlias(row.alias))}</span>
                               </div>
                             </td>
                             <td><strong>${row.callCount}</strong></td>

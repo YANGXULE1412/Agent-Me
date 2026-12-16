@@ -352,6 +352,84 @@ impl SessionManager {
     changed
   }
 
+  pub(super) fn is_placeholder_alias(raw: &str) -> bool {
+    let clean = raw.trim();
+    clean.is_empty() || clean == "待登录账号" || clean == "已登录账号"
+  }
+
+  pub(super) fn sanitize_synced_agent_name(
+    provider_id: &ProviderId,
+    raw: Option<&str>,
+  ) -> Option<String> {
+    raw
+      .map(str::trim)
+      .filter(|s| {
+        !s.is_empty()
+          && s.chars().count() <= 40
+          && !s.contains('@')
+          && !Self::is_task_like_agent_name(s)
+          && !(provider_id.is_muse() && Self::is_muse_chat_label(s))
+      })
+      .map(ToString::to_string)
+  }
+
+  pub(super) fn merge_synced_account_identity(
+    existing: &mut AccountRecord,
+    incoming: &AccountRecord,
+    accept_cookie: bool,
+  ) {
+    if let Some(inc_agent) =
+      Self::sanitize_synced_agent_name(&incoming.provider_id, incoming.agent_name.as_deref())
+    {
+      let existing_invalid = existing.agent_name.as_deref().is_some_and(|s| {
+        Self::is_task_like_agent_name(s)
+          || (existing.provider_id.is_muse() && Self::is_muse_chat_label(s))
+      });
+      if accept_cookie || existing.agent_name.is_none() || existing_invalid {
+        existing.agent_name = Some(inc_agent);
+      }
+    }
+    let inc_alias_trim = incoming.alias.trim();
+    if !inc_alias_trim.is_empty() {
+      let ext_placeholder = Self::is_placeholder_alias(&existing.alias);
+      let inc_placeholder = Self::is_placeholder_alias(inc_alias_trim);
+      if !inc_placeholder && (existing.auto_alias || ext_placeholder || !incoming.auto_alias) {
+        existing.alias = inc_alias_trim.to_string();
+        existing.auto_alias = incoming.auto_alias;
+      } else if ext_placeholder
+        && inc_placeholder
+        && (existing.alias.trim() != "已登录账号" || inc_alias_trim == "已登录账号")
+      {
+        existing.alias = inc_alias_trim.to_string();
+        existing.auto_alias = incoming.auto_alias;
+      }
+    }
+    if existing.provider_id.is_muse() && Self::is_placeholder_alias(&existing.alias) {
+      if let Some(ag) = Self::sanitize_synced_agent_name(&existing.provider_id, existing.agent_name.as_deref()) {
+        existing.alias = ag;
+        existing.auto_alias = true;
+      }
+    }
+  }
+
+  pub(super) fn merge_synced_direct_chat_messages(
+    existing: &mut Vec<crate::storage::GroupChatMessage>,
+    incoming: Vec<crate::storage::GroupChatMessage>,
+  ) {
+    for msg in incoming {
+      if let Some(existing_msg) = existing.iter_mut().find(|m| m.id == msg.id) {
+        let _ = Self::merge_message_media_sync_blobs(existing_msg, &msg);
+      } else {
+        existing.push(msg);
+      }
+    }
+    existing.sort_by_key(|m| m.created_at_ms);
+    if existing.len() > 80 {
+      let excess = existing.len() - 80;
+      existing.drain(..excess);
+    }
+  }
+
   pub(super) async fn apply_sync_bundle(
     self: &Arc<Self>,
     app: &AppHandle,
@@ -370,6 +448,7 @@ impl SessionManager {
     let mut invalid_pinned_warnings: Vec<String> = Vec::new();
     let mut keep_ready_conflicts: Vec<String> = Vec::new();
     let mut proxy_changed_keys: Vec<AccountKey> = Vec::new();
+    let mut lightweight_changed_keys: Vec<AccountKey> = Vec::new();
     let mut pending_cookie_writes: Vec<(
       AccountKey,
       ProviderSpec,
@@ -580,6 +659,8 @@ impl SessionManager {
           continue;
         }
         incoming.uuid = norm_uuid.clone();
+        incoming.agent_name =
+          Self::sanitize_synced_agent_name(&incoming.provider_id, incoming.agent_name.as_deref());
         if locked.store.accounts.iter().any(|existing| {
           existing.uuid == norm_uuid && existing.provider_id != incoming.provider_id
         }) {
@@ -624,10 +705,7 @@ impl SessionManager {
               incoming.auth_updated_at_ms,
             );
           }
-          if !incoming.alias.trim().is_empty() {
-            existing.alias = incoming.alias.clone();
-            existing.auto_alias = incoming.auto_alias;
-          }
+          Self::merge_synced_account_identity(existing, &incoming, accept_cookie);
           if incoming.created_at_ms > 0
             && (existing.created_at_ms == 0 || incoming.created_at_ms < existing.created_at_ms)
           {
@@ -673,8 +751,12 @@ impl SessionManager {
           if existing.avatar_url.is_none() && incoming.avatar_url.is_some() {
             existing.avatar_url = incoming.avatar_url;
           }
-          if incoming.lightweight_chat {
+          if incoming.lightweight_chat && !existing.lightweight_chat {
             existing.lightweight_chat = true;
+            lightweight_changed_keys.push(AccountKey {
+              provider_id: existing.provider_id.clone(),
+              uuid: existing.uuid.clone(),
+            });
           }
           let prev_kr = existing.keep_ready;
           match (incoming.keep_ready_updated_at_ms, existing.keep_ready_updated_at_ms) {
@@ -763,8 +845,16 @@ impl SessionManager {
           rec.cookie_expires_at_ms = None;
           rec.cookie_session_only = false;
           if rec.alias.trim().is_empty() {
-            rec.alias = format!("账号 {}", locked.store.accounts.len() + 1);
+            rec.alias = rec
+              .agent_name
+              .clone()
+              .unwrap_or_else(|| format!("账号 {}", locked.store.accounts.len() + 1));
             rec.auto_alias = true;
+          } else if rec.provider_id.is_muse() && Self::is_placeholder_alias(&rec.alias) {
+            if let Some(ref ag) = rec.agent_name {
+              rec.alias = ag.clone();
+              rec.auto_alias = true;
+            }
           }
           let new_ek = AccountKey {
             provider_id: rec.provider_id.clone(),
@@ -867,6 +957,7 @@ impl SessionManager {
               existing.messages.push(msg);
             }
           }
+          existing.messages.sort_by_key(|m| m.created_at_ms);
         } else if !grp.members.is_empty() {
           locked.store.group_chats.push(grp);
           merged_groups += 1;
@@ -923,13 +1014,7 @@ impl SessionManager {
           if existing.thread_url.is_none() && dc.thread_url.is_some() {
             existing.thread_url = dc.thread_url;
           }
-          for msg in dc.messages {
-            if let Some(existing_msg) = existing.messages.iter_mut().find(|m| m.id == msg.id) {
-              let _ = Self::merge_message_media_sync_blobs(existing_msg, &msg);
-            } else {
-              existing.messages.push(msg);
-            }
-          }
+          Self::merge_synced_direct_chat_messages(&mut existing.messages, dc.messages);
           for topic in dc.archived_topics {
             if !existing.archived_topics.iter().any(|t| t.id == topic.id) {
               existing.archived_topics.push(topic);
@@ -937,10 +1022,6 @@ impl SessionManager {
           }
           if existing.archived_topics.len() > 30 {
             existing.archived_topics.truncate(30);
-          }
-          if existing.messages.len() > 80 {
-            let excess = existing.messages.len() - 80;
-            existing.messages.drain(..excess);
           }
         } else {
           locked.store.cue_direct_chats.push(dc);
@@ -1012,10 +1093,16 @@ impl SessionManager {
           provider_id: acc.provider_id.clone(),
           uuid: acc.uuid.clone(),
         };
+        let proxy_raw = Self::resolve_account_effective_proxy(&locked.store, acc)
+          .ok()
+          .flatten()
+          .map(|u| platform::format_account_proxy(&u))
+          .or_else(|| acc.proxy_url.clone())
+          .unwrap_or_default();
         pending_cookie_writes.push((
           key,
           spec,
-          acc.proxy_url.clone().unwrap_or_default(),
+          proxy_raw,
           app_data_dir.join("profiles").join(&acc.uuid),
           merged_specs,
         ));
@@ -1081,12 +1168,68 @@ impl SessionManager {
       }
 
       #[cfg(desktop)]
-      for key in &proxy_changed_keys {
-        locked.prewarm_failed.remove(key);
-        locked.keep_ready_errors.remove(key);
-        locked.muse_vm_keep_alive_state.remove(key);
-        if let Some(entry) = locked.warm_pool.remove(key) {
-          Self::close_warm_entry(app, entry);
+      {
+        let mut relayout_lightweight = false;
+        for key in &lightweight_changed_keys {
+          locked.prewarm_failed.remove(key);
+          locked.keep_ready_errors.remove(key);
+          locked.muse_vm_keep_alive_state.remove(key);
+          let ready_for_lightweight = locked.store.accounts.iter().any(|a| {
+            a.provider_id == key.provider_id
+              && a.uuid == key.uuid
+              && a.lightweight_chat
+              && a.auth_state == crate::storage::AuthState::Authenticated
+          });
+          if !ready_for_lightweight {
+            continue;
+          }
+          if let Some(entry) = locked.warm_pool.remove(key) {
+            if let Some(wv) = app.get_webview(&entry.webview_label) {
+              if let Ok(cur_url) = wv.url() {
+                if Self::is_direct_thread_url(&key.provider_id, cur_url.as_str()) {
+                  let url_str = cur_url.to_string();
+                  if let Some(chat) = locked.store.cue_direct_chats.iter_mut().find(|c| {
+                    c.provider_id.as_ref().unwrap_or(&ProviderId::cue()) == &key.provider_id
+                      && c.account_uuid == key.uuid
+                  }) {
+                    if chat.thread_url.as_deref() != Some(url_str.as_str()) {
+                      chat.thread_url = Some(url_str);
+                    }
+                  } else {
+                    locked.store.cue_direct_chats.push(CueDirectChatRecord {
+                      provider_id: Some(key.provider_id.clone()),
+                      account_uuid: key.uuid.clone(),
+                      thread_url: Some(url_str),
+                      last_remote_event_id: None,
+                      active_topic_id: None,
+                      active_topic_title: None,
+                      archived_topics: Vec::new(),
+                      messages: Vec::new(),
+                    });
+                  }
+                }
+              }
+            }
+            Self::close_warm_entry(app, entry);
+          }
+          if locked
+            .active_slot
+            .as_ref()
+            .is_some_and(|s| &s.account_key == key)
+          {
+            relayout_lightweight = true;
+          }
+        }
+        for key in &proxy_changed_keys {
+          locked.prewarm_failed.remove(key);
+          locked.keep_ready_errors.remove(key);
+          locked.muse_vm_keep_alive_state.remove(key);
+          if let Some(entry) = locked.warm_pool.remove(key) {
+            Self::close_warm_entry(app, entry);
+          }
+        }
+        if relayout_lightweight {
+          Self::apply_desktop_layout_locked(app, &locked);
         }
       }
 

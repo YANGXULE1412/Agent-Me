@@ -605,6 +605,9 @@ pub(super) const LOGIN_CAPTURE_INIT_JS: &str = r#"(() => {
       }
     };
     const TASK_PHRASE_RE = /(?:预定任务|智能体功能导览|查看所有|任务导览|^每天|^每周|^每月|^定时|^提醒|^任务\s*\d|^(?:正在|努力|仍在|即将|准备|开始|重新)|^(?:预热|连接|重连|启动|初始化|唤醒|加载|思考|工作|搜索|检索|回复|输入|生成|处理|准备|发送|待命|空闲|休眠|同步|刷新|等待|执行|运行|分析|读取|解析|查询)中$)/i;
+    const unescapeUnicode = (s) => (typeof s === 'string' && s.includes('\\u')
+      ? s.replace(/\\u([0-9a-fA-F]{4})/g, (_, h) => String.fromCharCode(parseInt(h, 16)))
+      : s);
     const recordApiName = (raw) => {
       if (typeof raw !== 'string') return;
       const clean = raw.replace(/\s+/g, ' ').trim();
@@ -1400,17 +1403,17 @@ pub(super) const LOGIN_CAPTURE_INIT_JS: &str = r#"(() => {
         }
       }
       if (/email|user_id|userId|viewer|profile|account/i.test(txt)) {
-        const keyedNameRe = /\\?"(?:display_name|displayName|full_name|fullName|preferred_username)\\?"\s*:\s*\\?"([^"\\]{2,60})\\?"/g;
+        const keyedNameRe = /\\?"(?:display_name|displayName|full_name|fullName|preferred_username)\\?"\s*:\s*\\?"((?:[^"\\]|\\u[0-9a-fA-F]{4}){2,96})\\?"/g;
         let nm;
         while ((nm = keyedNameRe.exec(txt)) !== null) {
-          recordApiName(nm[1]);
+          recordApiName(unescapeUnicode(nm[1]));
         }
       }
       if (/hatch|companion|character|agent|museName|muse_name/i.test(txt)) {
-        const keyedAgentRe = /\\?"(?:hatchName|hatch_name|companionName|companion_name|agentName|agent_name|characterName|character_name|museName|muse_name)\\?"\s*:\s*\\?"([^"\\]{1,36})\\?"/g;
+        const keyedAgentRe = /\\?"(?:hatchName|hatch_name|companionName|companion_name|agentName|agent_name|characterName|character_name|museName|muse_name)\\?"\s*:\s*\\?"((?:[^"\\]|\\u[0-9a-fA-F]{4}){1,96})\\?"/g;
         let am;
         while ((am = keyedAgentRe.exec(txt)) !== null) {
-          recordAgentName(am[1]);
+          recordAgentName(unescapeUnicode(am[1]));
         }
       }
       if (!/percent_used|percentUsed|quota_status|quotaStatus|usage_row_value_label|usageRowValueLabel|topup_balance|topupBalance|remaining_credits|credit_balance|out_of_credits|UNLIMITED|email|credits|allowance|balance|usage|tokens|billing|subscription|harkTokens|dailyLimit|dailyUsed|poolLimit|poolUsed|dailyResetsAt|poolResetsAt|meters|displayName|display_name|hatch|companion|character|museName|muse_name|agentName|agent_name|persona/i.test(txt)) return;
@@ -2187,10 +2190,15 @@ pub(super) const IDENTITY_PROBE_JS: &str = r#"(() => {
     };
     const activeEl = document.activeElement;
     const hasFocusedInput = Boolean(activeEl && activeEl.tagName === 'INPUT' && !activeEl.disabled && !activeEl.readOnly);
+    let composerCenterX = 0;
     const hasChatComposer = Array.from(document.querySelectorAll('textarea, [contenteditable="true"]')).some((el) => {
       if (el.disabled || el.readOnly) return false;
       const r = el.getBoundingClientRect();
-      return r.width > 120 && r.height > 20;
+      if (r.width > 120 && r.height > 20) {
+        composerCenterX = r.left + r.width / 2;
+        return true;
+      }
+      return false;
     });
     const appendRawEmails = (raw, out) => {
       if (typeof raw !== 'string' || !raw.includes('@')) return;
@@ -2232,7 +2240,37 @@ pub(super) const IDENTITY_PROBE_JS: &str = r#"(() => {
         if (!metaEmail && /Log in to Meta|登录\s*Meta|Create a Meta account|创建\s*Meta\s*账户|Sign up for Meta/i.test(metaBodyText)) {
           return makeLoggedOut(false);
         }
-        return JSON.stringify({ auth: false, loggedOut: false, staleSession: false, pageError: '', typed: typed || phone, email: metaEmail, displayName: '', agentName: '', avatar: '', quotaText: '', quotaPct: null, quotaDetail: null, pendingHotkey });
+        const badMetaNameRe = /^(?:Meta|Accounts\s*Center|Account\s*Center|Meta\s*Accounts\s*Center|账户中心|账号中心|隐私政策|条款|帮助|Settings|设置|Security|Password|Personal\s*details|Manage|Log\s*in|Log\s*out|Create|Continue|Submit|Cancel|Save|Next|Back|Facebook|Instagram|Threads|WhatsApp|Messenger)$/i;
+        const codeIdNameRe = /(?:Query|Mutation|Fragment|Subscription|Controller|Component|Module|Action|Screen|Route|Dialog|Modal)$/;
+        const decodeMetaName = (raw) => {
+          const s = (raw || '')
+            .replace(/\\u([0-9a-fA-F]{4})/g, (_, h) => String.fromCharCode(parseInt(h, 16)))
+            .replace(/\s+/g, ' ')
+            .trim();
+          if (!s || s.length < 2 || s.length > 60) return '';
+          if (/@|https?:\/\/|^\d+$/.test(s) || badMetaNameRe.test(s) || codeIdNameRe.test(s)) return '';
+          return s;
+        };
+        let metaDisplayName = decodeMetaName(window.__maamApiName || window.__maamMetaJsonName || '');
+        if (!metaDisplayName) {
+          const metaNameRe = /\\?"(?:display_name|displayName|full_name|fullName|profile_name|profileName|actor_name|actorName|account_name|accountName|user_name|userName)\\?"\s*:\s*\\?"((?:[^"\\]|\\u[0-9a-fA-F]{4}){2,96})\\?"/g;
+          for (const sc of document.querySelectorAll('script[type="application/json"], script:not([src])')) {
+            const txt = sc.textContent || '';
+            if (!txt || txt.length > 400000 || !/display_name|full_name|profile_name|actor_name|viewer|account/i.test(txt)) continue;
+            metaNameRe.lastIndex = 0;
+            let mm;
+            while ((mm = metaNameRe.exec(txt)) !== null) {
+              const cand = decodeMetaName(mm[1]);
+              if (cand && (!metaEmail || cand.toLowerCase() !== metaEmail.toLowerCase())) {
+                metaDisplayName = cand;
+                window.__maamMetaJsonName = cand;
+                break;
+              }
+            }
+            if (metaDisplayName) break;
+          }
+        }
+        return JSON.stringify({ auth: false, loggedOut: false, staleSession: false, pageError: '', typed: typed || phone, email: metaEmail, displayName: metaDisplayName, agentName: '', avatar: '', quotaText: '', quotaPct: null, quotaDetail: null, pendingHotkey });
       }
       return makeLoading();
     }
@@ -2696,10 +2734,13 @@ pub(super) const IDENTITY_PROBE_JS: &str = r#"(() => {
           window.__maamNextFLen = nfLen;
           const nfEmails = [];
           let nfName = window.__maamNextFName || '';
+          const unescapeUnicode = (s) => (typeof s === 'string' && s.includes('\\u')
+            ? s.replace(/\\u([0-9a-fA-F]{4})/g, (_, h) => String.fromCharCode(parseInt(h, 16)))
+            : s);
           const badNameRe = /^(?:Meta|Muse|Hark|Button|Settings|Profile|Account|User|Avatar|Loading|Unknown|Hatch|Home|Chat|New Chat|Log in|Sign up|待登录账号|已登录账号|通用|设置)$/i;
           const keyedEmailRe = /\\?"(?:email|user_email|userEmail|contact_email|contactEmail|primary_email|primaryEmail|email_address|emailAddress|billing_email|billingEmail|customer_email|customerEmail|login_email|loginEmail|account_email|accountEmail|verified_email|verifiedEmail|display_label|displayLabel|contact_point|contactPoint)\\?"\s*:\s*\\?"([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})\\?"/g;
-          const keyedNameRe = /\\?"(?:display_name|displayName|full_name|fullName|preferred_username)\\?"\s*:\s*\\?"([^"\\]{2,60})\\?"/g;
-          const keyedAgentRe = /\\?"(?:hatchName|hatch_name|companionName|companion_name|agentName|agent_name|characterName|character_name|museName|muse_name)\\?"\s*:\s*\\?"([^"\\]{1,36})\\?"/g;
+          const keyedNameRe = /\\?"(?:display_name|displayName|full_name|fullName|preferred_username)\\?"\s*:\s*\\?"((?:[^"\\]|\\u[0-9a-fA-F]{4}){2,96})\\?"/g;
+          const keyedAgentRe = /\\?"(?:hatchName|hatch_name|companionName|companion_name|agentName|agent_name|characterName|character_name|museName|muse_name)\\?"\s*:\s*\\?"((?:[^"\\]|\\u[0-9a-fA-F]{4}){1,96})\\?"/g;
           for (let i = 0; i < nfLen; i++) {
             const entry = self.__next_f[i];
             const chunkStr = Array.isArray(entry) && typeof entry[1] === 'string'
@@ -2715,7 +2756,7 @@ pub(super) const IDENTITY_PROBE_JS: &str = r#"(() => {
               let am;
               while ((am = keyedAgentRe.exec(chunkStr)) !== null) {
                 if (typeof window.__maamRecordAgentName === 'function') {
-                  window.__maamRecordAgentName(am[1]);
+                  window.__maamRecordAgentName(unescapeUnicode(am[1]));
                 }
               }
               keyedAgentRe.lastIndex = 0;
@@ -2724,7 +2765,7 @@ pub(super) const IDENTITY_PROBE_JS: &str = r#"(() => {
               const nm = keyedNameRe.exec(chunkStr);
               keyedNameRe.lastIndex = 0;
               if (nm && nm[1]) {
-                const cn = nm[1].replace(/\s+/g, ' ').trim();
+                const cn = unescapeUnicode(nm[1]).replace(/\s+/g, ' ').trim();
                 if (cn.length >= 2 && cn.length <= 60 && !/^https?:\/\//i.test(cn) && !/^\d+$/.test(cn) && !badNameRe.test(cn)) {
                   nfName = cn;
                 }
@@ -2851,6 +2892,13 @@ pub(super) const IDENTITY_PROBE_JS: &str = r#"(() => {
       const blockedPage = /\/(login|signin|signup|auth|settings|account|billing|usage|plans?|subscription|integrations?|connections?|extensions?|help|about|privacy|terms|details?)\b/i;
       if (blockedPage.test(location.pathname)) return '';
       const profilePage = /\/profile\b/i.test(location.pathname);
+      const viewCenterX = (window.innerWidth || 0) / 2;
+      const chatCenterX = composerCenterX > 0 ? composerCenterX : viewCenterX;
+      const nearChatCenter = (cx, maxFrac = 0.24, minPx = 120) => {
+        if (!window.innerWidth) return true;
+        const tol = Math.max(minPx, window.innerWidth * maxFrac);
+        return Math.abs(cx - chatCenterX) <= tol || Math.abs(cx - viewCenterX) <= tol;
+      };
       const activeDialog = () => Array.from(document.querySelectorAll('dialog[open], [role="dialog"][aria-modal="true"], [data-state="open"][role="dialog"]')).filter(isElVisible).pop();
       const dialog = activeDialog();
 
@@ -2891,16 +2939,15 @@ pub(super) const IDENTITY_PROBE_JS: &str = r#"(() => {
           box = p;
           if (p === modal || p.matches('header, nav, [role="banner"]')) break;
         }
-        const status = /^(?:空闲中?|待命|在线|已连接|工作中|思考中|已休眠|休眠中?|忙碌|idle|ready|online|connected|working|thinking|sleeping|busy)$/i;
+        const status = /^(?:[·•]\s*)?(?:空闲中?|待命|在线|已连接|工作中|思考中|已休眠|休眠中?|忙碌|预热中|连接中|重连中|初始化中|启动中|唤醒中|idle|ready|online|connected|working|thinking|sleeping|busy|warming\s*up|initializing|preparing|connecting|reconnecting|waking|standby|active)$/i;
         const range = document.createRange();
-        const groups = [box, box.nextElementSibling];
-        if (profile) groups.push(box.nextElementSibling?.nextElementSibling);
+        const groups = [box, box.nextElementSibling, box.nextElementSibling?.nextElementSibling];
         let name = '', nameY = Infinity, statusY = Infinity;
         for (const group of groups) {
           if (!group || (modal && !modal.contains(group)) || group.closest(ignore)) continue;
           const bounds = group.getBoundingClientRect();
           if (bounds.height > (profile ? 480 : 200)) continue;
-          if (group !== box && (bounds.top > r.bottom + 86 || bounds.bottom < r.bottom - 6)) continue;
+          if (group !== box && (bounds.top > r.bottom + 96 || bounds.bottom < r.bottom - 18)) continue;
           const walker = document.createTreeWalker(group, 4 /* SHOW_TEXT */);
           for (let i = 0, t; i < 48 && (t = walker.nextNode()); i++) {
             if (t.length > 60 || !t.data.trim()) continue;
@@ -2912,7 +2959,7 @@ pub(super) const IDENTITY_PROBE_JS: &str = r#"(() => {
             // Adjacent inline spans (including emoji) form one name.
             while (el && el !== group && !el.contains(avatar)) {
               const b = el.getBoundingClientRect();
-              if (!b.height || b.height > line.height + 10 || b.width > 320) break;
+              if (!b.height || b.height > line.height + 20 || b.width > 320) break;
               const joined = (el.innerText || '').trim();
               if (!joined || joined.length > 60 || joined.includes('\n')) break;
               text = joined;
@@ -2920,11 +2967,11 @@ pub(super) const IDENTITY_PROBE_JS: &str = r#"(() => {
               el = el.parentElement;
             }
             const dy = line.top + line.height / 2 - r.bottom;
-            if (line.width < 2 || line.width > 320 || line.height < 9 || line.height > 50 ||
-                Math.abs(line.left + line.width / 2 - x) > (profile ? 24 : 12) ||
-                dy < -6 || dy > (profile ? 86 : 32)) continue;
+            if (line.width < 2 || line.width > 320 || line.height < 9 || line.height > 54 ||
+                Math.abs(line.left + line.width / 2 - x) > (profile ? 36 : 24) ||
+                dy < -16 || dy > (profile ? 96 : 42)) continue;
             if (status.test(text)) statusY = Math.min(statusY, dy);
-            else if (dy < nameY && dy <= (profile ? 48 : 32)) {
+            else if (dy < nameY && dy <= (profile ? 56 : 42)) {
               const candidate = isValidAgent(text);
               if (candidate) { name = candidate; nameY = dy; }
             }
@@ -2932,7 +2979,7 @@ pub(super) const IDENTITY_PROBE_JS: &str = r#"(() => {
         }
         // A profile needs the status line too. An arbitrary dialog heading or
         // the account owner's display name must never become a Muse nickname.
-        if (profile && !(nameY < statusY && statusY - nameY <= 46)) return '';
+        if (profile && !(nameY < statusY && statusY - nameY <= 60)) return '';
         return name;
       };
       const topBar = 'header, nav, [role="banner"]';
@@ -2946,17 +2993,25 @@ pub(super) const IDENTITY_PROBE_JS: &str = r#"(() => {
         for (const avatar of portraits) {
           const r = visibleRect(avatar, true);
           if (!r || r.width < 28 || r.width > 280 || Math.abs(r.width - r.height) > r.width * 0.25) continue;
-          const profile = r.width >= 88;
-          if (!profile) {
-            if (profileOnly || modal || r.top < -8 || r.top > 100) continue;
+          const forcedProfile =
+            r.width >= 88 ||
+            Boolean(modal) ||
+            profileOnly ||
+            Boolean(avatar.closest?.('aside, [role="complementary"]'));
+          if (!forcedProfile) {
+            if (r.width >= 72) {
+              const verifiedCard = stackedName(avatar, r, true, modal);
+              if (verifiedCard) return verifiedCard;
+            }
+            if (r.top < -8 || r.top > 100) continue;
             if (!avatar.matches?.(anchors) && (!avatar.closest?.(topBar) ||
-                Math.abs(r.left + r.width / 2 - window.innerWidth / 2) > window.innerWidth * 0.12)) continue;
+                !nearChatCenter(r.left + r.width / 2, 0.2, 110))) continue;
           }
           const key = [r.left, r.top, r.width, r.height].join(',');
           if (seen.has(key)) continue;
           seen.add(key);
-          const name = stackedName(avatar, r, profile, modal);
-          if (profile && name) return name;
+          const name = stackedName(avatar, r, forcedProfile, modal);
+          if (forcedProfile && name) return name;
           if (name && !badge) badge = name;
         }
         return badge;
@@ -2966,7 +3021,7 @@ pub(super) const IDENTITY_PROBE_JS: &str = r#"(() => {
         // Sample the card once on opening, without polling the page in the background.
         if (!window.__maamPortraitHook && document.addEventListener && !dialog && !profilePage) {
           window.__maamPortraitHook = true;
-          let timer;
+          let timer, retryTimer;
           document.addEventListener('click', e => {
             const target = e.target;
             const control = target?.closest?.('button, [role="button"]');
@@ -2977,10 +3032,19 @@ pub(super) const IDENTITY_PROBE_JS: &str = r#"(() => {
             const rect = visibleRect(control || target, true);
             if (!rect || rect.top > 120 || rect.height > 140) return;
             clearTimeout(timer);
+            clearTimeout(retryTimer);
             timer = setTimeout(() => {
               if (blockedPage.test(location.pathname) || window.__maamAuthCheck?.status === 'invalid') return;
               const name = readPortrait(activeDialog(), true);
-              if (name) window.__maamAgentHeader = { name, api: isValidAgent(window.__maamAgentName || '') };
+              if (name) {
+                window.__maamAgentHeader = { name, api: isValidAgent(window.__maamAgentName || '') };
+              } else {
+                retryTimer = setTimeout(() => {
+                  if (blockedPage.test(location.pathname) || window.__maamAuthCheck?.status === 'invalid') return;
+                  const delayed = readPortrait(activeDialog(), true);
+                  if (delayed) window.__maamAgentHeader = { name: delayed, api: isValidAgent(window.__maamAgentName || '') };
+                }, 550);
+              }
             }, 400);
           }, true);
         }
@@ -3039,14 +3103,15 @@ pub(super) const IDENTITY_PROBE_JS: &str = r#"(() => {
         if (!isMuse || !document.elementsFromPoint || r.top < -8 || r.top > 100 ||
             r.width < 28 || r.width > 120 || r.height < 28 || r.height > 120) return '';
         const x = r.left + r.width / 2;
-        if (generic && Math.abs(x - window.innerWidth / 2) > window.innerWidth * 0.12) return '';
-        for (const offset of [8, 24]) {
+        if (generic && !nearChatCenter(x, 0.2, 110)) return '';
+        const offsets = r.height < 40 ? [2, 10, 22] : [-4, 2, 10, 22];
+        for (const offset of offsets) {
           for (const node of document.elementsFromPoint(x, r.bottom + offset).slice(0, 5)) {
             if (!/^(?:BUTTON|H[1-4]|SPAN|DIV|P|STRONG|B)$/.test(node.tagName)) continue;
             const sr = visibleRect(node);
-            if (!sr || sr.height < 12 || sr.height > 40 || sr.width > 260 ||
-                sr.top < r.bottom - 14 || sr.top > r.bottom + 24 ||
-                Math.abs(sr.left + sr.width / 2 - x) > 12) continue;
+            if (!sr || sr.height < 11 || sr.height > 44 || sr.width > 260 ||
+                sr.top < r.bottom - 18 || sr.top > r.bottom + 28 ||
+                Math.abs(sr.left + sr.width / 2 - x) > 22) continue;
             if (generic && !node.closest?.('button') && !node.closest?.('header, [role="banner"], [role="button"]')) continue;
             if (node.querySelector?.('input, textarea, [contenteditable="true"], img, video')) continue;
             const name = readName(node);
@@ -3074,13 +3139,13 @@ pub(super) const IDENTITY_PROBE_JS: &str = r#"(() => {
           const r = visibleRect(media);
           if (!r) continue;
           // In split view a plain div can replace both the dialog and top badge.
-          if (r.top >= 0 && r.top <= 160 && r.width >= 88 && r.width <= 280 &&
-              Math.abs(r.height - r.width) <= r.width * 0.25 && r.left + r.width / 2 >= window.innerWidth / 2) {
+          if (r.top >= 0 && r.top <= 160 && r.width >= 72 && r.width <= 280 &&
+              Math.abs(r.height - r.width) <= r.width * 0.25 && r.left + r.width / 2 >= viewCenterX * 0.85) {
             const profile = stackedName(media, r, true);
             if (profile) return remember(profile);
           }
           if (r.top > 120 || r.width < 28 || r.width > 120 || r.height < 28 || r.height > 120) continue;
-          if (window.innerWidth && Math.abs(r.left + r.width / 2 - window.innerWidth / 2) > window.innerWidth * 0.2) continue;
+          if (!nearChatCenter(r.left + r.width / 2, 0.24, 140)) continue;
           if (media.closest?.('button, [role="button"]')) {
             const badge = stackedName(media, r, false);
             if (badge) return remember(badge, true);
@@ -3098,7 +3163,7 @@ pub(super) const IDENTITY_PROBE_JS: &str = r#"(() => {
       // Only the exact Muse chat title identifies a companion. A free-form
       // task title, unread counter or a stale title must not replace a live name.
       if (isMuse && hasChatComposer && !lastName && !apiCand) {
-        const title = /^(?:[(（]\d+\+?[)）]\s*)?(?:聊天|chats?)\s+[—–]\s+([^—–|·\r\n]+)$/i.exec((document.title || '').trim());
+        const title = /^(?:[(（]\d+\+?[)）]\s*)?(?:聊天|chats?)(?:\s*[—–]\s*|\s+[|·-]\s+)([^—–|·\r\n]+?)(?:\s+[—–-]\s+Muse)?$/i.exec((document.title || '').trim());
         const name = title && isValidAgent(title[1]);
         if (name) return name;
       }

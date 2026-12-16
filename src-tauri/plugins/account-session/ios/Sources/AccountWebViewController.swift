@@ -326,6 +326,8 @@ final class AccountSessionCoordinator {
   func emitIdentityDetected(
     spec: MobileAccountSessionSpec,
     identity: String,
+    softIdentity: String? = nil,
+    agentName: String? = nil,
     avatarUrl: String?,
     quotaText: String?,
     quotaPercent: Int?,
@@ -339,6 +341,8 @@ final class AccountSessionCoordinator {
       "viewInstanceId": spec.viewInstanceId,
       "identity": identity,
     ]
+    if let softIdentity = softIdentity, !softIdentity.isEmpty { payload["softIdentity"] = softIdentity }
+    if let agentName = agentName, !agentName.isEmpty { payload["agentName"] = agentName }
     if let avatarUrl = avatarUrl, !avatarUrl.isEmpty { payload["avatarUrl"] = avatarUrl }
     if let quotaText = quotaText, !quotaText.isEmpty { payload["quotaText"] = quotaText }
     if let quotaPercent = quotaPercent { payload["quotaPercent"] = quotaPercent }
@@ -393,11 +397,25 @@ final class AccountSessionCoordinator {
       "viewInstanceId": spec.viewInstanceId,
     ]))
   }
+
+  func emitRecreateRequested(previousSwitchSeq: UInt64, providerId: String? = nil, uuid: String? = nil) {
+    lock.lock()
+    let ch = eventChannel
+    lock.unlock()
+    var payload: [String: Any] = [
+      "kind": "recreateRequested",
+      "previousSwitchSeq": previousSwitchSeq,
+    ]
+    if let providerId { payload["providerId"] = providerId }
+    if let uuid { payload["uuid"] = uuid }
+    ch?.send(.dictionary(payload))
+  }
 }
 
 final class AccountWebViewController: UIViewController, WKNavigationDelegate, WKUIDelegate {
   private var currentSpec: MobileAccountSessionSpec
   private var committedSent = false
+  private var failedBeforeCommit = false
   private var consecutiveLoggedOutCount = 0
   private var capturedTypedIdentity: String = ""
   private var probeTimer: Timer?
@@ -582,6 +600,7 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
     mainProbe = nil
     nextRoutineProbe = 0
     committedSent = false
+    failedBeforeCommit = false
     consecutiveLoggedOutCount = 0
     capturedTypedIdentity = ""
     staleResetDone = false
@@ -643,6 +662,11 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
       config.defaultWebpagePreferences.allowsContentJavaScript = true
     } else {
       config.preferences.javaScriptEnabled = true
+    }
+    if let customScript = customProviderFlagScript(for: spec) {
+      config.userContentController.addUserScript(
+        WKUserScript(source: customScript, injectionTime: .atDocumentStart, forMainFrameOnly: true)
+      )
     }
     config.userContentController.addUserScript(
       WKUserScript(source: Self.hookInitScript, injectionTime: .atDocumentStart, forMainFrameOnly: true)
@@ -742,9 +766,41 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
     dismiss(animated: true)
   }
 
+  private func customProviderFlagScript(for spec: MobileAccountSessionSpec) -> String? {
+    let builtIns: Set<String> = ["muse", "hark", "cue", "xiaodou", "dot"]
+    guard !builtIns.contains(spec.providerId) else { return nil }
+    let host = URL(string: spec.entryUrl)?.host?.lowercased() ?? ""
+    if let data = try? JSONSerialization.data(withJSONObject: [host]),
+       let arrStr = String(data: data, encoding: .utf8),
+       arrStr.count >= 2 {
+      let quoted = String(arrStr.dropFirst().dropLast())
+      return "window.__maamIsCustom = true; window.__maamCustomHost = \(quoted);\n"
+    }
+    return "window.__maamIsCustom = true; window.__maamCustomHost = '';\n"
+  }
+
+  private func buildProbeScript(for spec: MobileAccountSessionSpec) -> String {
+    guard let customScript = customProviderFlagScript(for: spec) else {
+      return Self.identityProbeJs
+    }
+    return customScript + Self.identityProbeJs
+  }
+
   @objc private func handleReloadTapped() {
     if let popup = popupWebView, !popupContainer.isHidden {
       popup.reload()
+    } else if failedBeforeCommit {
+      spinner.startAnimating()
+      let retrySeq = currentSpec.switchSeq
+      AccountSessionCoordinator.shared.emitRecreateRequested(
+        previousSwitchSeq: retrySeq,
+        providerId: currentSpec.providerId,
+        uuid: currentSpec.uuid
+      )
+      DispatchQueue.main.asyncAfter(deadline: .now() + 8.0) { [weak self] in
+        guard let self, self.currentSpec.switchSeq == retrySeq, self.failedBeforeCommit else { return }
+        self.spinner.stopAnimating()
+      }
     } else {
       mainWebView?.reload()
     }
@@ -822,6 +878,7 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
     mainProbe = nil
     nextRoutineProbe = 0
     guard let url = webView.url, url.absoluteString != "about:blank" else { return }
+    failedBeforeCommit = false
     if !committedSent && AccountSessionCoordinator.shared.hostMatchesAllowed(url, allowedHosts: currentSpec.allowedHosts) {
       committedSent = true
       AccountSessionCoordinator.shared.emitPageCommitVisible(spec: currentSpec, url: url.absoluteString)
@@ -874,6 +931,7 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
       return
     }
     if !committedSent {
+      failedBeforeCommit = true
       AccountSessionCoordinator.shared.emitSessionFailed(
         spec: currentSpec,
         reason: AccountSessionLanguage.text(
@@ -964,7 +1022,7 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
     if let popup = popupWebView, !popupContainer.isHidden, popupProbe == nil {
       let request = UUID()
       popupProbe = request
-      popup.evaluateJavaScript(Self.identityProbeJs) { [weak self, weak popup] result, _ in
+      popup.evaluateJavaScript(buildProbeScript(for: spec)) { [weak self, weak popup] result, _ in
         guard let self = self, self.popupProbe == request else { return }
         self.popupProbe = nil
         guard let popup = popup, self.popupWebView === popup,
@@ -988,7 +1046,7 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
     let request = UUID()
     mainProbe = request
     nextRoutineProbe = 0
-    main.evaluateJavaScript(Self.identityProbeJs) { [weak self] result, _ in
+    main.evaluateJavaScript(buildProbeScript(for: spec)) { [weak self] result, _ in
       guard let self = self, self.mainProbe == request else { return }
       self.mainProbe = nil
       guard AccountSessionCoordinator.shared.isCurrent(spec.switchSeq, spec.viewInstanceId),
@@ -997,8 +1055,13 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
             let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
         return
       }
+      let metaEmail = (dict["email"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
       let typed = (dict["typed"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-      if !typed.isEmpty {
+      let displayName = (dict["displayName"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+      let agentName = (dict["agentName"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+      if !metaEmail.isEmpty && !((dict["auth"] as? Bool) ?? false) {
+        self.capturedTypedIdentity = metaEmail
+      } else if !typed.isEmpty {
         self.capturedTypedIdentity = typed
       }
       let isAuth = (dict["auth"] as? Bool) ?? false
@@ -1014,8 +1077,7 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
         self.consecutiveLoggedOutCount = 0
         self.staleResetDone = false
         self.persistLegacyCookiesIfNeeded()
-        let email = (dict["email"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        let resolvedId = !email.isEmpty ? email : self.capturedTypedIdentity
+        let resolvedId = !metaEmail.isEmpty ? metaEmail : self.capturedTypedIdentity
         let avatar = dict["avatar"] as? String
         let quotaText = dict["quotaText"] as? String
         let quotaPct = (dict["quotaPct"] as? NSNumber)?.intValue
@@ -1028,6 +1090,8 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
         AccountSessionCoordinator.shared.emitIdentityDetected(
           spec: spec,
           identity: resolvedId,
+          softIdentity: displayName.isEmpty ? nil : displayName,
+          agentName: agentName.isEmpty ? nil : agentName,
           avatarUrl: avatar,
           quotaText: quotaText,
           quotaPercent: quotaPct,
@@ -1078,7 +1142,7 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
     if (window.__maamNetHooked) return;
     window.__maamNetHooked = true;
     const initHost = (location.hostname || '').toLowerCase();
-    const isPrimaryHost = initHost === 'muse.ai' || initHost.endsWith('.muse.ai') || initHost === 'app.hark.com' || initHost.endsWith('.hark.com') || initHost === 'cue.im' || initHost.endsWith('.cue.im') || initHost === 'manus.im' || initHost.endsWith('.manus.im') || initHost === 'doubao.com' || initHost.endsWith('.doubao.com');
+    const isPrimaryHost = Boolean(window.__maamIsCustom) || initHost === 'muse.ai' || initHost.endsWith('.muse.ai') || initHost === 'app.hark.com' || initHost.endsWith('.hark.com') || initHost === 'cue.im' || initHost.endsWith('.cue.im') || initHost === 'manus.im' || initHost.endsWith('.manus.im') || initHost === 'doubao.com' || initHost.endsWith('.doubao.com') || initHost === 'chatgpt.com' || initHost.endsWith('.chatgpt.com');
     const authCheck = window.__maamAuthCheck || { status: 'unknown', checkedAt: 0, inflight: false };
     window.__maamAuthCheck = authCheck;
     const markAuthInvalid = () => {
@@ -1195,6 +1259,28 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
       }
       return { planLabel, planValue, planSubtext, planUsedPercent, extraLabel, extraValue, extraSubtext, extraUsedPercent };
     };
+    const unescapeUnicode = (s) => (typeof s === 'string' && s.includes('\\u')
+      ? s.replace(/\\u([0-9a-fA-F]{4})/g, (_, h) => String.fromCharCode(parseInt(h, 16)))
+      : s);
+    const BAD_API_NAME_RE = /^(?:Meta|Muse|Hark|Cue|ChatGPT|Dot|Doubao|豆包|小豆|User|Account|Profile|Settings|Unknown|Loading|Sign\s*in|Log\s*in|待登录账号|已登录账号|通用|设置)$/i;
+    const TASK_PHRASE_RE = /(?:预定任务|智能体功能导览|查看所有|任务导览|^每天|^每周|^每月|^定时|^提醒|^任务\s*\d|^(?:正在|努力|仍在|即将|准备|开始|重新)|^(?:预热|连接|重连|启动|初始化|唤醒|加载|思考|工作|搜索|检索|回复|输入|生成|处理|准备|发送|待命|空闲|休眠|同步|刷新|等待|执行|运行|分析|读取|解析|查询)中$)/i;
+    const CHAT_LABEL_RE = /^(?:[(（]\s*\d+\+?\s*[)）]\s*)?(?:聊天|chats?)(?:\s*[(（]\s*\d+\+?\s*[)）])?$/i;
+    const CODE_ID_NAME_RE = /(?:Query|Mutation|Fragment|Subscription|Controller|Component|Module|Action|Screen|Route|Dialog|Modal)$/;
+    const recordApiName = (raw) => {
+      if (typeof raw !== 'string') return;
+      const clean = unescapeUnicode(raw).replace(/\s+/g, ' ').trim();
+      if (clean.length < 2 || clean.length > 60 || clean.includes('@') || /^https?:\/\//i.test(clean) || /^\d+$/.test(clean)) return;
+      if (BAD_API_NAME_RE.test(clean) || TASK_PHRASE_RE.test(clean) || CODE_ID_NAME_RE.test(clean)) return;
+      window.__maamApiName = clean;
+    };
+    const recordAgentName = (raw) => {
+      if (typeof raw !== 'string') return;
+      const clean = unescapeUnicode(raw).replace(/\s+/g, ' ').trim();
+      if (!clean || clean.length > 40 || clean.includes('@') || /^https?:\/\//i.test(clean) || /^\d+$/.test(clean)) return;
+      if (BAD_API_NAME_RE.test(clean) || TASK_PHRASE_RE.test(clean) || CHAT_LABEL_RE.test(clean)) return;
+      window.__maamAgentName = clean;
+    };
+    window.__maamRecordAgentName = recordAgentName;
     const BAD_EMAIL_RE = /^(?:support|privacy|help|legal|press|noreply|no-reply|info|security|contact|abuse|feedback|sales|terms|hello|team|admin)@/i;
     const EMAIL_STRICT_RE = /^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$/;
     const recordEmail = (raw) => {
@@ -1213,6 +1299,12 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
       for (const ek of ['email', 'user_email', 'userEmail', 'contact_email', 'primary_email']) {
         if (typeof node[ek] === 'string' && node[ek].includes('@')) recordEmail(node[ek]);
       }
+      for (const nk of ['display_name', 'displayName', 'full_name', 'fullName', 'preferred_username']) {
+        if (typeof node[nk] === 'string') recordApiName(node[nk]);
+      }
+      for (const ak of ['hatchName', 'hatch_name', 'companionName', 'companion_name', 'agentName', 'agent_name', 'characterName', 'character_name', 'museName', 'muse_name']) {
+        if (typeof node[ak] === 'string') recordAgentName(node[ak]);
+      }
       let nextSkip = Boolean(skipSub);
       if (!nextSkip) {
         const mapped = mapSub(node);
@@ -1226,7 +1318,17 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
     };
     const inspectText = (txt) => {
       if (typeof txt !== 'string' || txt.length < 2 || txt.length > 400000) return;
-      if (!/percent_used|percentUsed|quota_status|quotaStatus|usage_row_value_label|usageRowValueLabel|email|credits|billing|subscription|harkTokens|dailyLimit|poolLimit|meters/i.test(txt)) return;
+      if (/email|user_id|userId|viewer|profile|account/i.test(txt)) {
+        const keyedNameRe = /\\?"(?:display_name|displayName|full_name|fullName|preferred_username)\\?"\s*:\s*\\?"((?:[^"\\]|\\u[0-9a-fA-F]{4}){2,96})\\?"/g;
+        let nm;
+        while ((nm = keyedNameRe.exec(txt)) !== null) recordApiName(nm[1]);
+      }
+      if (/hatch|companion|character|agent|museName|muse_name/i.test(txt)) {
+        const keyedAgentRe = /\\?"(?:hatchName|hatch_name|companionName|companion_name|agentName|agent_name|characterName|character_name|museName|muse_name)\\?"\s*:\s*\\?"((?:[^"\\]|\\u[0-9a-fA-F]{4}){1,96})\\?"/g;
+        let am;
+        while ((am = keyedAgentRe.exec(txt)) !== null) recordAgentName(am[1]);
+      }
+      if (!/percent_used|percentUsed|quota_status|quotaStatus|usage_row_value_label|usageRowValueLabel|email|credits|billing|subscription|harkTokens|dailyLimit|poolLimit|meters|displayName|display_name|hatch|companion|character|museName|muse_name|agentName|agent_name/i.test(txt)) return;
       try { inspectNode(JSON.parse(txt), 0, false); return; } catch (_) {}
       const lines = txt.split('\n');
       for (let i = 0; i < lines.length && i < 200; i++) {
@@ -1239,6 +1341,7 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
         }
       }
     };
+    window.__maamInspectText = inspectText;
     const origFetch = window.fetch;
     if (isPrimaryHost && typeof origFetch === 'function') {
       window.fetch = function(...args) {
@@ -1256,7 +1359,7 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
               }
             } else if (res.ok && (path === '/api/client-version' || path === '/api/auth/check' || path === '/api/profile' || path === '/api/billing/summary' || path === '/user.v1.UserService/UserInfo' || path.startsWith('/agents.v1.AgentsService/') || path.startsWith('/api/chat'))) markAuthOk();
             const ct = (res.headers && res.headers.get('content-type')) || '';
-            if (!ct.includes('event-stream') && (ct.includes('json') || ct.includes('text'))) {
+            if (res.ok && !ct.includes('event-stream') && (ct.includes('json') || ct.includes('text'))) {
               res.clone().text().then(inspectText).catch(() => {});
             }
           } catch (_) {}
@@ -1358,8 +1461,33 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
     const host = (location.hostname || '').toLowerCase();
     const path = (location.pathname || '').toLowerCase();
     const isMetaCenter = host === 'accountscenter.meta.com';
-    const isPrimary = host === 'muse.ai' || host.endsWith('.muse.ai') || host === 'app.hark.com' || host.endsWith('.hark.com') || host === 'cue.im' || host.endsWith('.cue.im') || host === 'manus.im' || host.endsWith('.manus.im') || host === 'doubao.com' || host.endsWith('.doubao.com');
-    const isExtLogin = host === 'meta.com' || host.endsWith('.meta.com') || host === 'facebook.com' || host.endsWith('.facebook.com') || host === 'appleid.apple.com';
+    const isCustom = Boolean(window.__maamIsCustom);
+    const customHost = (window.__maamCustomHost || '').toLowerCase();
+    const matchesDomain = (h, d) => Boolean(d) && (h === d || h.endsWith('.' + d));
+    const baseDomain = (h) => {
+      const parts = (h || '').split('.').filter(Boolean);
+      return parts.length >= 2 ? parts.slice(-2).join('.') : h;
+    };
+    const customBase = isCustom ? baseDomain(customHost) : '';
+    const isPrimary = isCustom
+      ? (matchesDomain(host, customHost) || matchesDomain(host, customBase))
+      : (host === 'muse.ai' || host.endsWith('.muse.ai') || host === 'app.hark.com' || host.endsWith('.hark.com') || host === 'cue.im' || host.endsWith('.cue.im') || host === 'manus.im' || host.endsWith('.manus.im') || host === 'doubao.com' || host.endsWith('.doubao.com') || host === 'chatgpt.com' || host.endsWith('.chatgpt.com'));
+    const isExtLogin =
+      host === 'meta.com' || host.endsWith('.meta.com') ||
+      host === 'facebook.com' || host.endsWith('.facebook.com') ||
+      host === 'appleid.apple.com' ||
+      (isCustom && (
+        matchesDomain(host, 'auth.openai.com') ||
+        matchesDomain(host, 'auth0.openai.com') ||
+        matchesDomain(host, 'accounts.anthropic.com') ||
+        matchesDomain(host, 'accounts.x.ai') ||
+        matchesDomain(host, 'login.microsoftonline.com') ||
+        matchesDomain(host, 'login.live.com') ||
+        matchesDomain(host, 'accounts.google.com')
+      ));
+    const unescapeUnicode = (s) => (typeof s === 'string' && s.includes('\\u')
+      ? s.replace(/\\u([0-9a-fA-F]{4})/g, (_, h) => String.fromCharCode(parseInt(h, 16)))
+      : s);
     const loginInputs = document.querySelectorAll('input[type="email"], input[type="password"], input[type="tel"], input[autocomplete="one-time-code"], input[autocomplete*="email" i], input[inputmode="email"], input[inputmode="numeric"], input[name*="email" i], input[name*="phone" i], input[name*="code" i], input[name*="otp" i], input[id*="email" i], input[id*="code" i], input[id*="otp" i], input[maxlength="1"], input[maxlength="6"], input[placeholder*="邮箱"], input[placeholder*="手机"], input[placeholder*="验证码"], input[placeholder*="email" i], input[placeholder*="phone" i], input[placeholder*="code" i], input[aria-label*="邮箱"], input[aria-label*="验证码"], input[aria-label*="email" i], input[aria-label*="code" i]');
     const hasLoginInput = Array.from(loginInputs).some((i) => !i.disabled && !i.readOnly && i.getBoundingClientRect().width > 20);
     const activeEl = document.activeElement;
@@ -1378,15 +1506,48 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
     if (isExtLogin) {
       if (isMetaCenter && document.readyState !== 'loading') {
         const matches = [];
+        document.querySelectorAll('[data-email],[aria-label*="@"],[title*="@"],a[href^="mailto:"]').forEach((el) => {
+          const raw = (el.getAttribute('data-email') || el.getAttribute('aria-label') || el.getAttribute('title') || el.getAttribute('href') || '').replace(/^mailto:/i, '');
+          appendRawEmails(raw, matches);
+        });
         appendRawEmails(bodyText, matches);
         const cands = matches.map((s) => s.toLowerCase()).filter((s) => !bad.test(s) && !s.endsWith('@example.com'));
         const metaEmail = cands.find((e) => !providerMail.test(e)) || cands[0] || '';
-        return JSON.stringify({ auth: false, loggedOut: false, staleSession: false, typed, email: metaEmail, avatar: '', quotaText: '', quotaPct: null, quotaDetail: null });
+        if (!metaEmail && /Log in to Meta|登录\s*Meta|Create a Meta account|创建\s*Meta\s*账户|Sign up for Meta/i.test(bodyText)) {
+          return JSON.stringify({ auth: false, loggedOut: true, staleSession: false, typed, email: '', displayName: '', agentName: '', avatar: '', quotaText: '', quotaPct: null, quotaDetail: null });
+        }
+        const badMetaRe = /^(?:Meta|Accounts\s*Center|Account\s*Center|Meta\s*Accounts\s*Center|账户中心|账号中心|隐私政策|条款|帮助|Settings|设置|Security|Password|Personal\s*details|Manage|Log\s*in|Log\s*out|Create|Continue|Submit|Cancel|Save|Next|Back|Facebook|Instagram|Threads|WhatsApp|Messenger)$/i;
+        const codeIdRe = /(?:Query|Mutation|Fragment|Subscription|Controller|Component|Module|Action|Screen|Route|Dialog|Modal)$/;
+        const cleanMetaName = (raw) => {
+          const s = unescapeUnicode(raw || '').replace(/\s+/g, ' ').trim();
+          if (!s || s.length < 2 || s.length > 60 || /@|https?:\/\/|^\d+$/.test(s) || badMetaRe.test(s) || codeIdRe.test(s)) return '';
+          return s;
+        };
+        let metaDisplayName = cleanMetaName(window.__maamApiName || window.__maamMetaJsonName || '');
+        if (!metaDisplayName) {
+          const metaNameRe = /\\?"(?:display_name|displayName|full_name|fullName|profile_name|profileName|actor_name|actorName|account_name|accountName|user_name|userName)\\?"\s*:\s*\\?"((?:[^"\\]|\\u[0-9a-fA-F]{4}){2,96})\\?"/g;
+          for (const sc of document.querySelectorAll('script[type="application/json"], script:not([src])')) {
+            const txt = sc.textContent || '';
+            if (!txt || txt.length > 400000 || !/display_name|full_name|profile_name|actor_name|viewer|account/i.test(txt)) continue;
+            metaNameRe.lastIndex = 0;
+            let mm;
+            while ((mm = metaNameRe.exec(txt)) !== null) {
+              const cand = cleanMetaName(mm[1]);
+              if (cand && (!metaEmail || cand.toLowerCase() !== metaEmail.toLowerCase())) {
+                metaDisplayName = cand;
+                window.__maamMetaJsonName = cand;
+                break;
+              }
+            }
+            if (metaDisplayName) break;
+          }
+        }
+        return JSON.stringify({ auth: false, loggedOut: false, staleSession: false, typed, email: metaEmail, displayName: metaDisplayName, agentName: '', avatar: '', quotaText: '', quotaPct: null, quotaDetail: null });
       }
-      return JSON.stringify({ auth: false, loggedOut: /^\/(login|signin|signup|auth)\b/.test(path) || hasLoginInput || hasFocusedInput, staleSession: false, typed, email: '', avatar: '', quotaText: '', quotaPct: null, quotaDetail: null });
+      return JSON.stringify({ auth: false, loggedOut: /^\/(login|signin|signup|auth)\b/.test(path) || hasLoginInput || hasFocusedInput, staleSession: false, typed, email: '', displayName: '', agentName: '', avatar: '', quotaText: '', quotaPct: null, quotaDetail: null });
     }
     if (!isPrimary || document.readyState !== 'complete') {
-      return JSON.stringify({ auth: false, loggedOut: false, staleSession: false, typed, email: '', avatar: '', quotaText: '', quotaPct: null, quotaDetail: null });
+      return JSON.stringify({ auth: false, loggedOut: false, staleSession: false, typed, email: '', displayName: '', agentName: '', avatar: '', quotaText: '', quotaPct: null, quotaDetail: null });
     }
     if (host === 'doubao.com' || host.endsWith('.doubao.com')) {
       if (typeof window.__maamVerifySession === 'function') window.__maamVerifySession();
@@ -1430,26 +1591,161 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
       const staleSession = !(hasLoginInput || hasFocusedInput || Boolean(typed));
       return JSON.stringify({ auth: false, loggedOut: true, staleSession, typed, email: '', avatar: '', quotaText: '', quotaPct: null, quotaDetail: null });
     }
-    if (!hasComposer && typeof window.__maamVerifySession === 'function') {
+    if (!hasComposer && typeof window.__maamVerifySession === 'function' && !isCustom) {
       window.__maamVerifySession();
     }
     if (!hasComposer && (!window.__maamAuthCheck || window.__maamAuthCheck.status !== 'ok')) {
-      return JSON.stringify({ auth: false, loggedOut: false, staleSession: false, typed, email: '', avatar: '', quotaText: '', quotaPct: null, quotaDetail: null });
+      const isAccountPath = /^\/(settings|profile|account)\b/i.test(path);
+      const authEmails = [];
+      if (window.__maamApiEmail) appendRawEmails(String(window.__maamApiEmail), authEmails);
+      if (isAccountPath) {
+        document.querySelectorAll('[data-email],[aria-label*="@"],[title*="@"],a[href^="mailto:"]').forEach((el) => {
+          const raw = (el.getAttribute('data-email') || el.getAttribute('aria-label') || el.getAttribute('title') || el.getAttribute('href') || '').replace(/^mailto:/i, '');
+          appendRawEmails(raw, authEmails);
+        });
+      }
+      const hasAuthSignal = authEmails.some((e) => {
+        const lower = String(e || '').toLowerCase();
+        return lower && !bad.test(lower) && !lower.endsWith('@example.com');
+      });
+      if (!(isCustom || host.endsWith('chatgpt.com')) || !hasAuthSignal) {
+        return JSON.stringify({ auth: false, loggedOut: false, staleSession: false, typed, email: '', displayName: '', agentName: '', avatar: '', quotaText: '', quotaPct: null, quotaDetail: null });
+      }
+    }
+    try {
+      if (Array.isArray(self.__next_f)) {
+        const nfLen = self.__next_f.length;
+        if (window.__maamNextFLen !== nfLen) {
+          window.__maamNextFLen = nfLen;
+          const keyedNameRe = /\\?"(?:display_name|displayName|full_name|fullName|preferred_username)\\?"\s*:\s*\\?"((?:[^"\\]|\\u[0-9a-fA-F]{4}){2,96})\\?"/g;
+          const keyedAgentRe = /\\?"(?:hatchName|hatch_name|companionName|companion_name|agentName|agent_name|characterName|character_name|museName|muse_name)\\?"\s*:\s*\\?"((?:[^"\\]|\\u[0-9a-fA-F]{4}){1,96})\\?"/g;
+          for (let i = 0; i < nfLen; i++) {
+            const entry = self.__next_f[i];
+            const chunkStr = Array.isArray(entry) && typeof entry[1] === 'string' ? entry[1] : (typeof entry === 'string' ? entry : '');
+            if (!chunkStr || chunkStr.length > 180000) continue;
+            if (/hatch|companion|character|agent|museName|muse_name/i.test(chunkStr)) {
+              let am;
+              while ((am = keyedAgentRe.exec(chunkStr)) !== null) {
+                if (typeof window.__maamRecordAgentName === 'function') window.__maamRecordAgentName(am[1]);
+              }
+              keyedAgentRe.lastIndex = 0;
+            }
+            if (!window.__maamNextFName && /user_id|userId|viewer|profile|account|email/i.test(chunkStr)) {
+              const nm = keyedNameRe.exec(chunkStr);
+              keyedNameRe.lastIndex = 0;
+              if (nm && nm[1]) {
+                const cn = unescapeUnicode(nm[1]).replace(/\s+/g, ' ').trim();
+                const badNextFNameRe = /^(?:Meta|Muse|Hark|Cue|Manus|Doubao|ChatGPT|User|Account|Accounts\s*Center|Settings|Profile|Home|Chat|Loading|Unknown|Privacy|Terms|Help|Avatar|待登录账号|已登录账号|通用|设置)$/i;
+                const codeIdRe = /(?:Query|Mutation|Fragment|Subscription|Controller|Component|Module|Action|Screen|Route|Dialog|Modal)$/;
+                if (cn.length >= 2 && cn.length <= 60 && !/@|https?:\/\/|^\d+$/.test(cn) && !badNextFNameRe.test(cn) && !codeIdRe.test(cn)) {
+                  window.__maamNextFName = cn;
+                }
+              }
+            }
+          }
+        }
+      }
+    } catch (_) {}
+    const extractAvatar = () => {
+      const list = document.querySelectorAll('[data-hatch-media-owner="avatar-layer"], [data-hatch-avatar-host] img, [data-hatch-avatar-host] video, [class*="hatch-avatar"] img, [class*="avatar" i] img');
+      for (const el of list) {
+        if (el.closest && el.closest('.landing-rebus-avatar-slot, article, figure, [role="log"], [data-message-id], [data-message-author-role], [class*="message-bubble" i], [data-testid*="message" i]')) continue;
+        const r = el.getBoundingClientRect();
+        if (r.width < 16 || r.height < 16 || r.width > 520) continue;
+        try {
+          const sw = el.tagName === 'VIDEO' ? el.videoWidth : el.naturalWidth;
+          const sh = el.tagName === 'VIDEO' ? el.videoHeight : el.naturalHeight;
+          if (!sw || !sh) continue;
+          const c = document.createElement('canvas');
+          c.width = 72; c.height = 72;
+          const ctx = c.getContext('2d');
+          if (!ctx) continue;
+          const side = Math.min(sw, sh);
+          ctx.drawImage(el, (sw - side) / 2, (sh - side) / 2, side, side, 0, 0, 72, 72);
+          const px = ctx.getImageData(0, 0, 72, 72).data;
+          let vis = 0;
+          for (let i = 3; i < px.length; i += 64) { if (px[i] > 12 && ++vis >= 4) break; }
+          if (vis < 4) continue;
+          const d = c.toDataURL('image/webp', 0.85);
+          if (d && d.startsWith('data:image/')) return d;
+        } catch (_) {}
+      }
+      return '';
+    };
+    if (
+      (host === 'app.hark.com' || host.endsWith('.hark.com')) &&
+      (!window.__maamQuotaFetchedAt || Date.now() - window.__maamQuotaFetchedAt > 300000) &&
+      (!window.__maamQuotaRetryAt || Date.now() >= window.__maamQuotaRetryAt) &&
+      !window.__maamHarkQuotaInflight
+    ) {
+      window.__maamHarkQuotaInflight = true;
+      fetch('/api/billing/summary', { credentials: 'include', headers: { Accept: 'application/json' } })
+        .then((r) => (r && r.ok ? r.json() : null))
+        .then((j) => {
+          if (j && typeof j === 'object') {
+            window.__maamQuotaFetchedAt = Date.now();
+            window.__maamQuotaRetryAt = 0;
+            if (typeof window.__maamInspectText === 'function') window.__maamInspectText(JSON.stringify(j));
+          } else {
+            window.__maamQuotaRetryAt = Date.now() + 15000;
+          }
+        })
+        .catch(() => {
+          window.__maamQuotaRetryAt = Date.now() + 15000;
+        })
+        .finally(() => { window.__maamHarkQuotaInflight = false; });
     }
     let detail = window.__maamQuotaDetail || null;
     if (!detail) {
       try { detail = JSON.parse(localStorage.getItem('__maam_cached_quota_detail_v2__') || 'null'); } catch (_) {}
     }
+    if ((!detail || !detail.planLabel) && host.endsWith('hark.com')) {
+      const mDaily = bodyText.match(/(?:已使用每日上限的\s*(\d+(?:\.\d+)?)\s*%|(\d+(?:\.\d+)?)\s*%\s*of\s*daily\s*limit\s*used)/i);
+      const mMonthly = bodyText.match(/(?:已使用每月上限的\s*(\d+(?:\.\d+)?)\s*%|(\d+(?:\.\d+)?)\s*%\s*of\s*monthly\s*limit\s*used)/i);
+      if (mDaily || mMonthly) {
+        const dPct = mDaily ? Math.max(0, Math.min(100, Math.round(parseFloat(mDaily[1] || mDaily[2])))) : null;
+        const mPct = mMonthly ? Math.max(0, Math.min(100, Math.round(parseFloat(mMonthly[1] || mMonthly[2])))) : null;
+        detail = dPct !== null
+          ? { planLabel: '每日上限', planValue: '已使用 ' + dPct + '%', planSubtext: null, planUsedPercent: dPct, extraLabel: mPct !== null ? '每月上限' : null, extraValue: mPct !== null ? ('已使用 ' + mPct + '%') : null, extraSubtext: null, extraUsedPercent: mPct }
+          : { planLabel: '每月上限', planValue: '已使用 ' + mPct + '%', planSubtext: null, planUsedPercent: mPct, extraLabel: null, extraValue: null, extraSubtext: null, extraUsedPercent: null };
+      }
+    }
     let quotaText = (detail && (detail.planValue || detail.planLabel)) || (window.__maamQuota && window.__maamQuota.text) || '';
     let quotaPct = detail && typeof detail.planUsedPercent === 'number' ? Math.max(0, 100 - detail.planUsedPercent) : (window.__maamQuota ? window.__maamQuota.pct : null);
     const cands = [];
     if (window.__maamApiEmail) cands.push(window.__maamApiEmail);
-    appendRawEmails(bodyText, cands);
+    document.querySelectorAll('[data-email],[aria-label*="@"],[title*="@"],a[href^="mailto:"]').forEach((el) => {
+      const raw = (el.getAttribute('data-email') || el.getAttribute('aria-label') || el.getAttribute('title') || el.getAttribute('href') || '').replace(/^mailto:/i, '');
+      appendRawEmails(raw, cands);
+    });
+    if (!hasComposer) appendRawEmails(bodyText, cands);
     const clean = cands.map((x) => String(x).toLowerCase()).filter((x) => !bad.test(x) && !x.endsWith('@example.com'));
     const foundEmail = clean.find((e) => !providerMail.test(e)) || clean[0] || '';
-    return JSON.stringify({ auth: true, loggedOut: false, staleSession: false, typed, email: foundEmail, avatar: '', quotaText, quotaPct, quotaDetail: detail });
+    const displayName = (window.__maamApiName || window.__maamNextFName || '').trim();
+    const isMuseHost = host === 'muse.ai' || host.endsWith('.muse.ai');
+    const badAgentRe = /^(?:Meta|Muse|Hark|Button|Settings|Profile|Account|User|Avatar|Loading|Unknown|Hatch|Home|Chat|New Chat|Log in|Sign up|待登录账号|已登录账号|通用|设置|空闲中?|待命|在线|已连接|工作中|思考中|已休眠|休眠中?|忙碌|预热中|聊天|通话|邀请|批准记录)$/i;
+    const taskPhraseRe = /(?:预定任务|智能体功能导览|查看所有|任务导览|^每天|^每周|^每月|^定时|^提醒|^任务\s*\d|^(?:正在|努力|仍在|即将|准备|开始|重新)|^(?:预热|连接|重连|启动|初始化|唤醒|加载|思考|工作|搜索|检索|回复|输入|生成|处理|准备|发送|待命|空闲|休眠|同步|刷新|等待|执行|运行|分析|读取|解析|查询)中$)/i;
+    const validAgent = (raw) => {
+      const s = unescapeUnicode(raw || '').replace(/\s+/g, ' ').trim();
+      if (!s || s.length > 40 || s.includes('@') || /^https?:\/\//i.test(s) || /^\d+$/.test(s) || badAgentRe.test(s) || taskPhraseRe.test(s)) return '';
+      if (/^(?:[(（]\d+\+?[)）]\s*)?(?:聊天|chats?)(?:\s*[(（]\d+\+?[)）])?$/i.test(s) || /[，。！？：；、,.!?:;\n\r]/.test(s)) return '';
+      return s;
+    };
+    let agentName = validAgent(window.__maamAgentName || '');
+    if (isMuseHost && !agentName) {
+      for (const el of document.querySelectorAll('[data-testid*="hatch-name" i], [data-testid*="companion-name" i], [data-testid*="agent-name" i], [data-testid*="muse-name" i], [class*="hatch-name" i], [class*="companion-name" i]')) {
+        if (el.closest && el.closest('article, figure, [role="log"], [data-message-id]')) continue;
+        const cand = validAgent(el.innerText || el.textContent || '');
+        if (cand) { agentName = cand; break; }
+      }
+      if (!agentName && hasComposer) {
+        const mTitle = /^(?:[(（]\d+\+?[)）]\s*)?(?:聊天|chats?)(?:\s*[—–]\s*|\s+[|·-]\s+)([^—–|·\r\n]+?)(?:\s+[—–-]\s+Muse)?$/i.exec((document.title || '').trim());
+        if (mTitle) agentName = validAgent(mTitle[1]);
+      }
+    }
+    return JSON.stringify({ auth: true, loggedOut: false, staleSession: false, typed, email: foundEmail, displayName, agentName, avatar: extractAvatar(), quotaText, quotaPct, quotaDetail: detail });
   } catch (_) {
-    return JSON.stringify({ auth: false, loggedOut: false, staleSession: false, typed: '', email: '', avatar: '', quotaText: '', quotaPct: null, quotaDetail: null });
+    return JSON.stringify({ auth: false, loggedOut: false, staleSession: false, typed: '', email: '', displayName: '', agentName: '', avatar: '', quotaText: '', quotaPct: null, quotaDetail: null });
   }
 })();
 """#

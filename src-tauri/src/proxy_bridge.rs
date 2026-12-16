@@ -552,15 +552,23 @@ pub fn update_account_pool_route_if_present(
   };
 }
 
+pub(crate) fn format_host_port(host: &str, port: u16) -> String {
+  let clean = host.trim_matches(['[', ']']);
+  if clean.contains(':') {
+    format!("[{clean}]:{port}")
+  } else {
+    format!("{clean}:{port}")
+  }
+}
+
 pub async fn connect_proxied_tcp(
   proxy_url: Option<&url::Url>,
   target_host: &str,
   target_port: u16,
 ) -> Result<TcpStream, String> {
-  let clean_host = target_host.trim_matches(['[', ']']);
+  let target_authority = format_host_port(target_host, target_port);
   let Some(upstream) = proxy_url else {
-    let addr = format!("{clean_host}:{target_port}");
-    let stream = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(&addr))
+    let stream = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(&target_authority))
       .await
       .map_err(|_| "直连目标主机超时".to_string())?
       .map_err(|e| format!("直连目标主机失败: {e}"))?;
@@ -571,13 +579,17 @@ pub async fn connect_proxied_tcp(
   let effective = resolve_local_http_proxy(upstream)?;
   let mut stream = connect_upstream_tcp(&effective).await?;
   let connect_req = format!(
-    "CONNECT {clean_host}:{target_port} HTTP/1.1\r\nHost: {clean_host}:{target_port}\r\n\r\n"
+    "CONNECT {target_authority} HTTP/1.1\r\nHost: {target_authority}\r\n\r\n"
   );
-  stream
-    .write_all(connect_req.as_bytes())
-    .await
-    .map_err(|e| format!("发送代理 CONNECT 失败: {e}"))?;
-  let (resp_buf, resp_end) = read_http_head(&mut stream).await?;
+  let (resp_buf, resp_end) = tokio::time::timeout(CONNECT_TIMEOUT, async {
+    stream
+      .write_all(connect_req.as_bytes())
+      .await
+      .map_err(|e| format!("发送代理 CONNECT 失败: {e}"))?;
+    read_http_head(&mut stream).await
+  })
+  .await
+  .map_err(|_| "代理 WebSocket CONNECT 握手超时".to_string())??;
   let status_line = std::str::from_utf8(&resp_buf[..resp_end])
     .unwrap_or_default()
     .lines()
@@ -648,24 +660,41 @@ pub async fn sync_all_pool_and_account_routes_awaited(
       } else if let Some((urls, dyn_rot)) = pool_map.get(cur_pid.as_str()) {
         dyn_flag.store(*dyn_rot, Ordering::Relaxed);
         w.update_proxies(None, &cur_pid, urls.to_vec(), None, *dyn_rot);
+      } else {
+        dyn_flag.store(false, Ordering::Relaxed);
+        w.update_proxies(None, &cur_pid, Vec::new(), None, false);
       }
     }
   }
 }
 
+#[cfg(test)]
 pub fn sync_pool_routes(pool_id: &str, proxies: &[url::Url], dynamic_rotating: bool) {
+  let empty = std::collections::HashSet::new();
+  sync_pool_routes_excluding(pool_id, proxies, dynamic_rotating, &empty);
+}
+
+pub fn sync_pool_routes_excluding(
+  pool_id: &str,
+  proxies: &[url::Url],
+  dynamic_rotating: bool,
+  exclude_uuids: &std::collections::HashSet<String>,
+) {
   let Some(map) = POOL_ACCOUNT_MAP.get() else {
     return;
   };
   let Ok(guard) = map.lock() else {
     return;
   };
-  for (_, state_arc, dyn_flag) in guard.values() {
+  for (uuid, (_, state_arc, dyn_flag)) in guard.iter() {
+    if exclude_uuids.contains(uuid.as_str()) {
+      continue;
+    }
     let pid = pool_id.to_string();
     let list = proxies.to_vec();
     match state_arc.try_write() {
       Ok(mut w) => {
-        if w.pool_id == pid {
+        if w.pool_id == pid && !w.manual_pinned {
           dyn_flag.store(dynamic_rotating, Ordering::Relaxed);
           w.update_proxies(None, &pid, list, None, dynamic_rotating);
         }
@@ -675,7 +704,7 @@ pub fn sync_pool_routes(pool_id: &str, proxies: &[url::Url], dynamic_rotating: b
         let dyn_clone = Arc::clone(dyn_flag);
         tauri::async_runtime::spawn(async move {
           let mut w = state_clone.write().await;
-          if w.pool_id == pid {
+          if w.pool_id == pid && !w.manual_pinned {
             dyn_clone.store(dynamic_rotating, Ordering::Relaxed);
             w.update_proxies(None, &pid, list, None, dynamic_rotating);
           }
@@ -809,7 +838,7 @@ async fn connect_upstream_tcp_with_timeout(
 ) -> Result<TcpStream, String> {
   let host = upstream.host_str().ok_or_else(|| "代理缺少主机".to_string())?;
   let port = upstream.port_or_known_default().ok_or_else(|| "代理缺少端口".to_string())?;
-  let addr = format!("{}:{}", host.trim_matches(['[', ']']), port);
+  let addr = format_host_port(host, port);
   let stream = tokio::time::timeout(timeout, TcpStream::connect(&addr))
     .await
     .map_err(|_| "连接代理服务器超时".to_string())?
@@ -988,7 +1017,8 @@ async fn connect_upstream_for_request_with_timeout(
       let (target_host, target_port) = split_host_port(target, 443)?;
       let mut remote = connect_upstream_tcp_with_timeout(upstream, connect_timeout).await?;
       if upstream.scheme() == "http" {
-        let mut req = format!("CONNECT {target_host}:{target_port} HTTP/1.1\r\nHost: {target_host}:{target_port}\r\n");
+        let authority = format_host_port(&target_host, target_port);
+        let mut req = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n");
         if let Some(auth) = build_basic_auth_header(upstream) {
           req.push_str(&format!("Proxy-Authorization: {auth}\r\n"));
         }

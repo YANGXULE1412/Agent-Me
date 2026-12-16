@@ -85,17 +85,18 @@ object AccountSessionCoordinator {
     fun recoverSpecOnActivityRecreate(): AndroidAccountSessionSpec? {
         synchronized(lock) {
             if (!pluginInitialized) {
+                activeSpec = null
                 return null
             }
-            val base = committedSpec ?: return null
-            if (latestSwitchSeq != base.switchSeq) {
-                emitRecreateRequestedLocked(latestSwitchSeq)
+            val base = committedSpec
+            if (base == null) {
+                activeSpec = null
                 return null
             }
-            val refreshed = base.copy(viewInstanceId = localViewBump.incrementAndGet())
-            activeSpec = refreshed
-            committedSpec = refreshed
-            return refreshed
+            val targetSeq = if (latestSwitchSeq != base.switchSeq) latestSwitchSeq else base.switchSeq
+            activeSpec = null
+            emitRecreateRequestedLocked(targetSeq)
+            return null
         }
     }
 
@@ -184,6 +185,8 @@ object AccountSessionCoordinator {
     fun emitIdentityDetected(
         spec: AndroidAccountSessionSpec,
         identity: String,
+        softIdentity: String? = null,
+        agentName: String? = null,
         avatarUrl: String?,
         quotaText: String?,
         quotaPercent: Int?,
@@ -191,9 +194,10 @@ object AccountSessionCoordinator {
     ) {
         val ch = synchronized(lock) {
             if (!isCurrent(spec.switchSeq, spec.viewInstanceId)) return
-            if (identity.isNotEmpty() && activeSpec?.autoAlias == true) {
-                activeSpec = activeSpec?.copy(autoAlias = false, alias = identity)
-                committedSpec = committedSpec?.copy(autoAlias = false, alias = identity)
+            val effectiveLabel = identity.ifEmpty { softIdentity.orEmpty() }
+            if (effectiveLabel.isNotEmpty() && activeSpec?.autoAlias == true) {
+                activeSpec = activeSpec?.copy(autoAlias = false, alias = effectiveLabel)
+                committedSpec = committedSpec?.copy(autoAlias = false, alias = effectiveLabel)
             }
             eventChannel
         } ?: return
@@ -205,6 +209,8 @@ object AccountSessionCoordinator {
             put("switchSeq", spec.switchSeq)
             put("viewInstanceId", spec.viewInstanceId)
             put("identity", identity)
+            if (!softIdentity.isNullOrEmpty()) put("softIdentity", softIdentity)
+            if (!agentName.isNullOrEmpty()) put("agentName", agentName)
             if (!avatarUrl.isNullOrEmpty()) put("avatarUrl", avatarUrl)
             if (!quotaText.isNullOrEmpty()) put("quotaText", quotaText)
             if (quotaPercent != null) put("quotaPercent", quotaPercent)

@@ -455,7 +455,9 @@ impl SessionManager {
             tokio::time::sleep(std::time::Duration::from_millis(350)).await;
             if let Some(probe) = Self::eval_identity_probe(&wv, probe_gate).await {
               if probe.is_auth {
-                let resolved_identity = if !probe.email.is_empty() {
+                let usable_name = is_usable_display_name(&probe.display_name)
+                  .then(|| probe.display_name.trim().to_string());
+                let fallback_email = if !probe.email.is_empty() {
                   Some(probe.email)
                 } else if !probe.typed.is_empty() {
                   Some(probe.typed)
@@ -463,11 +465,8 @@ impl SessionManager {
                   let locked = mgr.inner.lock().await;
                   locked.cookie_identity_hints.get(&key).cloned()
                 };
-                let soft_identity = if resolved_identity.is_none() && !probe.display_name.is_empty() {
-                  Some(probe.display_name)
-                } else {
-                  None
-                };
+                let resolved_identity = usable_name.or(fallback_email);
+                let soft_identity: Option<String> = None;
                 let (just_authenticated, _) = mgr
                   .apply_detected_metadata(
                     &app_handle,
@@ -868,7 +867,11 @@ impl SessionManager {
             });
             self.active_view_id.store(vid, Ordering::SeqCst);
             if let Some(main_win) = app.get_window("main") {
-              let _ = main_win.set_title(&format!("{} · {}", spec.info.short_name, locked.store.accounts[account_idx].alias));
+              let _ = main_win.set_title(&format!(
+                "{} · {}",
+                spec.info.short_name,
+                Self::account_display_name(&locked.store.accounts[account_idx])
+              ));
             }
             Self::apply_desktop_layout_locked(app, &locked);
             let snap = Self::snapshot_from_locked(&locked);
@@ -933,7 +936,11 @@ impl SessionManager {
                 committed: true,
               });
               self.active_view_id.store(vid, Ordering::SeqCst);
-              let title = format!("{} · {}", spec.info.short_name, locked.store.accounts[account_idx].alias);
+              let title = format!(
+                "{} · {}",
+                spec.info.short_name,
+                Self::account_display_name(&locked.store.accounts[account_idx])
+              );
               if let Some(main_win) = app.get_window("main") {
                 let _ = main_win.set_title(&title);
               }
@@ -2939,7 +2946,7 @@ impl SessionManager {
         let short_name = resolve_provider(&key.provider_id)
           .map(|s| s.info.short_name)
           .unwrap_or_else(|| key.provider_id.as_str().to_string());
-        let title = format!("{short_name} · {}", acc.alias);
+        let title = format!("{short_name} · {}", Self::account_display_name(&acc));
         if let Some(main_win) = app.get_window("main") {
           let _ = main_win.set_title(&title);
         }
@@ -3758,7 +3765,7 @@ impl SessionManager {
       provider_id: account.provider_id.as_str().to_string(),
       provider_name: spec.info.short_name,
       uuid: account.uuid.clone(),
-      alias: account.alias.clone(),
+      alias: Self::account_display_name(&account).to_string(),
       auto_alias: account.auto_alias,
       entry_url: target_entry_url,
       allowed_hosts: spec.allowed_hosts,
@@ -4039,6 +4046,8 @@ impl SessionManager {
         switch_seq,
         view_instance_id,
         identity,
+        soft_identity,
+        agent_name,
         avatar_url,
         quota_text,
         quota_percent,
@@ -4054,22 +4063,28 @@ impl SessionManager {
         let parsed_detail = quota_detail_json
           .as_deref()
           .and_then(|s| serde_json::from_str::<QuotaDetail>(s).ok());
+        let key = AccountKey {
+          provider_id: pid,
+          uuid: norm_uuid,
+        };
         self
           .apply_detected_metadata(
             app,
-            AccountKey {
-              provider_id: pid,
-              uuid: norm_uuid,
-            },
+            key.clone(),
             view_instance_id,
             if identity.is_empty() { None } else { Some(identity) },
-            None,
+            soft_identity.filter(|s| !s.trim().is_empty()),
             avatar_url,
             quota_text,
             quota_percent,
             parsed_detail,
           )
           .await;
+        if let Some(raw_agent) = agent_name.filter(|s| !s.trim().is_empty()) {
+          self
+            .apply_detected_agent_name(app, key, view_instance_id, &raw_agent)
+            .await;
+        }
       }
       MobileSessionEvent::SessionFailed {
         switch_seq,
@@ -4212,7 +4227,41 @@ impl SessionManager {
           }
         }
       }
-      MobileSessionEvent::RecreateRequested { previous_switch_seq } => {
+      MobileSessionEvent::RecreateRequested {
+        previous_switch_seq,
+        provider_id,
+        uuid,
+      } => {
+        if let (Some(pid_raw), Some(u_raw)) = (provider_id, uuid) {
+          let Some(pid) = ProviderId::parse(&pid_raw) else {
+            return;
+          };
+          let Some(norm_uuid) = normalize_uuid(&u_raw) else {
+            return;
+          };
+          let is_cur = {
+            let mut locked = self.inner.lock().await;
+            if self.current_seq.load(Ordering::SeqCst) == previous_switch_seq {
+              locked.active_slot = None;
+              true
+            } else {
+              false
+            }
+          };
+          if is_cur {
+            let _ = self
+              .switch_account_internal(
+                app,
+                AccountKey {
+                  provider_id: pid,
+                  uuid: norm_uuid,
+                },
+                false,
+              )
+              .await;
+          }
+          return;
+        }
         let fallback = {
           let mut locked = self.inner.lock().await;
           if self.current_seq.load(Ordering::SeqCst) == previous_switch_seq {
@@ -4329,7 +4378,7 @@ impl SessionManager {
       if let Some(slot) = &mut locked.active_slot {
         slot.committed = true;
       }
-      let title = format!("{} · {}", spec.info.short_name, acc.alias);
+      let title = format!("{} · {}", spec.info.short_name, Self::account_display_name(&acc));
       let _ = crate::platform::mobile::update_account_title(app, expected_seq, &title).await;
       Some(Self::snapshot_from_locked(&locked))
     };
@@ -4404,7 +4453,7 @@ impl SessionManager {
       return;
     };
 
-    let (proxy_raw, profile_dir) = {
+    let (proxy, profile_dir) = {
       let locked = self.inner.lock().await;
       if !Self::is_view_instance_valid(&locked, &key, view_instance_id) {
         return;
@@ -4424,12 +4473,8 @@ impl SessionManager {
       let Ok(proxy_opt) = Self::resolve_account_effective_proxy_strict(&locked.store, acc) else {
         return;
       };
-      let proxy_str = proxy_opt
-        .map(|u| u.to_string())
-        .or_else(|| acc.proxy_url.clone())
-        .unwrap_or_default();
       let p_dir = locked.app_data_dir.join("profiles").join(&key.uuid);
-      (proxy_str, p_dir)
+      (proxy_opt, p_dir)
     };
 
     let root_meta_url = Url::parse("https://www.meta.com/").unwrap_or_else(|_| meta_home_url.clone());
@@ -4479,62 +4524,90 @@ impl SessionManager {
     #[cfg(not(windows))]
     let _ = (has_win_cookies, root_meta_url);
 
-    let Ok(proxy) = platform::parse_account_proxy(&proxy_raw) else {
-      return;
-    };
     let Some(window) = app.get_window("main") else {
       return;
     };
-    let instance_id = self.view_counter.fetch_add(1, Ordering::SeqCst);
-    #[allow(unused_mut)]
-    let mut builder = tauri::webview::WebviewBuilder::new(
-      format!("meta-id-{instance_id}"),
-      tauri::WebviewUrl::External("about:blank".parse().expect("valid blank url")),
-    )
-    .focused(false)
-    .initialization_script(LOGIN_CAPTURE_INIT_JS.replace("__MAAM_AUTO_APPROVE_WATCHER__", ""))
-    .on_navigation(|nav_url| {
-      if nav_url.as_str() == "about:blank" {
-        return true;
-      }
-      if nav_url.scheme() != "https" {
-        return false;
-      }
-      nav_url
-        .host_str()
-        .map(|h| {
-          let low = h.to_ascii_lowercase();
-          low == "meta.com" || low.ends_with(".meta.com")
-        })
-        .unwrap_or(false)
-    });
+    let build_temp_wv = || {
+      let instance_id = self.view_counter.fetch_add(1, Ordering::SeqCst);
+      #[allow(unused_mut)]
+      let mut builder = tauri::webview::WebviewBuilder::new(
+        format!("meta-id-{instance_id}"),
+        tauri::WebviewUrl::External("about:blank".parse().expect("valid blank url")),
+      )
+      .focused(false)
+      .initialization_script(LOGIN_CAPTURE_INIT_JS.replace("__MAAM_AUTO_APPROVE_WATCHER__", ""))
+      .on_navigation(|nav_url| {
+        if nav_url.as_str() == "about:blank" {
+          return true;
+        }
+        if nav_url.scheme() != "https" {
+          return false;
+        }
+        nav_url
+          .host_str()
+          .map(|h| {
+            let low = h.to_ascii_lowercase();
+            low == "meta.com" || low.ends_with(".meta.com")
+          })
+          .unwrap_or(false)
+      });
 
-    #[cfg(target_os = "macos")]
-    {
-      let _ = &proxy;
-      builder = builder
-        .data_store_identifier(*parsed_uuid.as_bytes())
-        .user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15");
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-      builder = builder.data_directory(profile_dir.clone());
-    }
+      #[cfg(target_os = "macos")]
+      {
+        let _ = &proxy;
+        builder = builder
+          .data_store_identifier(*parsed_uuid.as_bytes())
+          .user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15");
+      }
+      #[cfg(not(target_os = "macos"))]
+      {
+        builder = builder.data_directory(profile_dir.clone());
+      }
+      #[cfg(windows)]
+      {
+        builder = platform::with_windows_account_proxy(
+          builder,
+          proxy.as_ref(),
+          &app.config().identifier,
+        )?;
+      }
+      Ok::<_, String>(builder)
+    };
+
     #[cfg(windows)]
-    {
-      let Ok(b) = platform::with_windows_account_proxy(
-        builder,
-        proxy.as_ref(),
-        &app.config().identifier,
-      ) else {
+    let temp_wv = {
+      let mut created = None;
+      for attempt in 0..3u8 {
+        let Ok(builder) = build_temp_wv() else {
+          return;
+        };
+        let (position, size) = Self::initial_hidden_child_rect(&window);
+        match window.add_child(builder, position, size) {
+          Ok(wv) => {
+            created = Some(wv);
+            break;
+          }
+          Err(err) if platform::windows_webview_options_in_use(&err) && attempt < 2 => {
+            tokio::time::sleep(std::time::Duration::from_millis(180 * u64::from(attempt + 1))).await;
+          }
+          Err(_) => return,
+        }
+      }
+      let Some(wv) = created else {
         return;
       };
-      builder = b;
-    }
-
-    let (position, size) = Self::initial_hidden_child_rect(&window);
-    let Ok(temp_wv) = window.add_child(builder, position, size) else {
-      return;
+      wv
+    };
+    #[cfg(not(windows))]
+    let temp_wv = {
+      let Ok(builder) = build_temp_wv() else {
+        return;
+      };
+      let (position, size) = Self::initial_hidden_child_rect(&window);
+      let Ok(wv) = window.add_child(builder, position, size) else {
+        return;
+      };
+      wv
     };
     let _ = temp_wv.hide();
 
@@ -4646,7 +4719,8 @@ impl SessionManager {
       let mut consecutive_page_error: u8 = 0;
       let mut stale_session_reset_done = false;
       let mut has_confirmed_auth = false;
-      let mut meta_center_probed = false;
+      let mut meta_center_probe_attempts: u8 = 0;
+      let meta_center_probe_inflight = Arc::new(std::sync::atomic::AtomicBool::new(false));
       let mut popup_probe = (String::new(), Arc::default());
       let mut next_delay_ms: Option<u64> = None;
       loop {
@@ -4799,7 +4873,12 @@ impl SessionManager {
           consecutive_logged_out = 0;
           consecutive_page_error = 0;
           stale_session_reset_done = false;
-          if key.provider_id.is_muse() && resolved_identity.is_none() && !meta_center_probed {
+          if key.provider_id.is_muse()
+            && resolved_identity.is_none()
+            && !meta_center_probe_inflight.load(Ordering::Acquire)
+            && (meta_center_probe_attempts == 0
+              || (meta_center_probe_attempts == 1 && consecutive_auth_ticks >= 3))
+          {
             let needs_meta_probe = {
               let locked = mgr.inner.lock().await;
               locked.store.accounts.iter().any(|a| {
@@ -4808,15 +4887,22 @@ impl SessionManager {
                   && (a.auto_alias || a.alias == "已登录账号" || a.alias == "待登录账号")
               })
             };
-            if needs_meta_probe {
-              meta_center_probed = true;
-              tauri::async_runtime::spawn(
-                Arc::clone(&mgr).probe_meta_account_center_email(
-                  app.clone(),
-                  key.clone(),
-                  view_instance_id,
-                ),
-              );
+            if needs_meta_probe
+              && meta_center_probe_inflight
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+              meta_center_probe_attempts = meta_center_probe_attempts.saturating_add(1);
+              let mgr_meta = Arc::clone(&mgr);
+              let app_meta = app.clone();
+              let key_meta = key.clone();
+              let inflight_flag = Arc::clone(&meta_center_probe_inflight);
+              tauri::async_runtime::spawn(async move {
+                mgr_meta
+                  .probe_meta_account_center_email(app_meta, key_meta, view_instance_id)
+                  .await;
+                inflight_flag.store(false, Ordering::Release);
+              });
             }
           }
           let (just_authenticated, needs_cookie_check) = mgr
@@ -4863,7 +4949,7 @@ impl SessionManager {
           ).min(if probe.reply_pending { 12_000 } else { u64::MAX }));
         } else if probe.logged_out {
           consecutive_auth_ticks = 0;
-          meta_center_probed = false;
+          meta_center_probe_attempts = 0;
           consecutive_page_error = 0;
           consecutive_logged_out = consecutive_logged_out.saturating_add(1);
           if consecutive_logged_out >= 2 {
@@ -5511,6 +5597,7 @@ impl SessionManager {
 
     let needs_cookie_check =
       became_authenticated || (target.cookie_expires_at_ms.is_none() && !target.cookie_session_only);
+    let display_name = Self::account_display_name(target).to_string();
 
     // A routine quota or profile refresh only needs the changed account. Cloning
     // all conversations here would hold the manager lock for the entire history.
@@ -5521,7 +5608,7 @@ impl SessionManager {
     };
 
     let fg_title = if patch_opt.is_some() {
-      alias_updated.and_then(|new_alias| {
+      alias_updated.and_then(|_| {
         let is_fg = locked
           .active_slot
           .as_ref()
@@ -5531,7 +5618,7 @@ impl SessionManager {
           let short_name = resolve_provider(&key.provider_id)
             .map(|s| s.info.short_name)
             .unwrap_or_else(|| key.provider_id.as_str().to_string());
-          Some(format!("{short_name} · {new_alias}"))
+          Some(format!("{short_name} · {display_name}"))
         } else {
           None
         }
@@ -6004,17 +6091,38 @@ impl SessionManager {
     if !changed {
       return (None, None);
     }
-    let fg_title = alias_updated.and_then(|alias| {
+    let display_name = Self::account_display_name(target).to_string();
+    let fg_title = if alias_updated.is_some()
+      || (key.provider_id.is_muse() && target.agent_name != prev_agent)
+    {
       locked.active_slot.as_ref().and_then(|slot| {
         if slot.committed && slot.account_key == *key {
           resolve_provider(&key.provider_id)
-            .map(|spec| format!("{} · {}", spec.info.short_name, alias))
+            .map(|spec| format!("{} · {}", spec.info.short_name, display_name))
         } else {
           None
         }
       })
-    });
+    } else {
+      None
+    };
     (Self::build_account_meta_patch_locked(locked, key), fg_title)
+  }
+
+  #[cfg_attr(not(desktop), allow(dead_code))]
+  pub(crate) fn account_display_name(acc: &AccountRecord) -> &str {
+    if acc.provider_id.is_muse() {
+      if let Some(agent) = acc.agent_name.as_deref().map(str::trim).filter(|s| {
+        !s.is_empty()
+          && s.chars().count() <= 40
+          && !s.contains('@')
+          && !Self::is_task_like_agent_name(s)
+          && !Self::is_muse_chat_label(s)
+      }) {
+        return agent;
+      }
+    }
+    &acc.alias
   }
 
   #[cfg_attr(not(desktop), allow(dead_code))]
@@ -6025,19 +6133,37 @@ impl SessionManager {
     view_instance_id: u64,
     raw_agent_name: &str,
   ) {
-    let (patch, fg_title) = {
+    let (patch, fg_title, mobile_seq) = {
       let mut locked = self.inner.lock().await;
-      Self::apply_detected_agent_name_locked(&mut locked, &key, view_instance_id, raw_agent_name)
+      let (patch, fg_title) =
+        Self::apply_detected_agent_name_locked(&mut locked, &key, view_instance_id, raw_agent_name);
+      let mobile_seq = fg_title.as_ref().and_then(|_| {
+        locked
+          .active_slot
+          .as_ref()
+          .filter(|s| {
+            s.account_key == key && (view_instance_id == 0 || s.view_instance_id == view_instance_id)
+          })
+          .map(|s| s.switch_seq)
+      });
+      (patch, fg_title, mobile_seq)
     };
     let Some(patch) = patch else { return };
     self.schedule_debounced_store_save();
+    self.emit_account_meta_patch(app, &patch);
     if let Some(title) = fg_title {
       #[cfg(desktop)]
-      if let Some(main_win) = app.get_window("main") {
-        let _ = main_win.set_title(&title);
+      {
+        let _ = mobile_seq;
+        if let Some(main_win) = app.get_window("main") {
+          let _ = main_win.set_title(&title);
+        }
+      }
+      #[cfg(mobile)]
+      if let Some(seq) = mobile_seq {
+        let _ = crate::platform::mobile::update_account_title(app, seq, &title).await;
       }
     }
-    self.emit_account_meta_patch(app, &patch);
   }
 
 }

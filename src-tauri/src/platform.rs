@@ -659,7 +659,7 @@ static WINDOWS_PROXY_OVERRIDES_CACHE: std::sync::OnceLock<Result<(), String>> =
   std::sync::OnceLock::new();
 
 #[cfg(windows)]
-fn check_windows_proxy_overrides(app_id: &str) -> Result<(), String> {
+pub fn check_windows_proxy_overrides(app_id: &str) -> Result<(), String> {
   WINDOWS_PROXY_OVERRIDES_CACHE
     .get_or_init(|| check_windows_proxy_overrides_uncached(app_id))
     .clone()

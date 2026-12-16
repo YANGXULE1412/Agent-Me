@@ -4543,7 +4543,7 @@ function buildCommandPaletteItems(state: ManagerSnapshot, query: string): Comman
     const prov = provMap.get(acc.providerId);
     if (!prov || !prov.enabled) continue;
     const provName = localizeProviderShortName(prov);
-    const alias = localizeAccountAlias(acc.alias);
+    const alias = sidebarAccountName(acc);
     const quotaSuffix = acc.quotaPercent !== null && acc.quotaPercent !== undefined
       ? `${acc.quotaPercent}%`
       : acc.authState === "logged_out"
@@ -4554,9 +4554,9 @@ function buildCommandPaletteItems(state: ManagerSnapshot, query: string): Comman
       id: `acc:${acc.providerId}:${acc.uuid}`,
       group: t("账号直达"),
       label: `${alias}`,
-      sub: `${provName}${acc.agentName && acc.agentName !== acc.alias ? ` · ${acc.agentName}` : ""}${acc.proxyUrl ? ` · ${sanitizeProxyDisplay(acc.proxyUrl)}` : ""}`,
+      sub: `${provName}${acc.agentName && acc.agentName !== alias ? ` · ${acc.agentName}` : ""}${acc.proxyUrl ? ` · ${sanitizeProxyDisplay(acc.proxyUrl)}` : ""}`,
       badge: isCur ? t("当前") : quotaSuffix || undefined,
-      searchText: `${alias} ${acc.agentName ?? ""} ${provName} ${prov.name} ${acc.providerId} ${acc.uuid} ${sanitizeProxyDisplay(acc.proxyUrl)}`.toLowerCase(),
+      searchText: `${alias} ${acc.alias} ${acc.agentName ?? ""} ${provName} ${prov.name} ${acc.providerId} ${acc.uuid} ${sanitizeProxyDisplay(acc.proxyUrl)}`.toLowerCase(),
       run: async () => {
         await switchToAccountAction(acc.providerId, acc.uuid);
       },
@@ -5516,7 +5516,7 @@ function renderAccountRowHtml(
         </div>
         <div class="account-meta">
           <div class="account-alias-row">
-            <span class="account-alias" title="${escapeHtml(localizeAccountAlias(acc.alias))}">${escapeHtml(localizeAccountAlias(acc.alias))}</span>
+            <span class="account-alias" title="${escapeHtml(sidebarAccountName(acc))}">${escapeHtml(sidebarAccountName(acc))}</span>
             ${proxyBadgeHtml}
             ${(() => {
               const kr = resolveAccountKeepReadyBadge(state, acc);
@@ -5534,8 +5534,8 @@ function renderAccountRowHtml(
         <div class="row-ops">
           ${canReorder ? `
             <div class="reorder-stack">
-              <button class="reorder-btn" data-move-uuid="${escapeHtml(acc.uuid)}" data-move-dir="up" title="${tHtml("上移")}" aria-label="${tHtml("上移")}" type="button" ${idx === 0 ? "disabled" : ""}>▲</button>
-              <button class="reorder-btn" data-move-uuid="${escapeHtml(acc.uuid)}" data-move-dir="down" title="${tHtml("下移")}" aria-label="${tHtml("下移")}" type="button" ${idx === totalCount - 1 ? "disabled" : ""}>▼</button>
+              <button class="reorder-btn" data-provider-id="${escapeHtml(acc.providerId)}" data-move-uuid="${escapeHtml(acc.uuid)}" data-move-dir="up" title="${tHtml("上移")}" aria-label="${tHtml("上移")}" type="button" ${idx === 0 ? "disabled" : ""}>▲</button>
+              <button class="reorder-btn" data-provider-id="${escapeHtml(acc.providerId)}" data-move-uuid="${escapeHtml(acc.uuid)}" data-move-dir="down" title="${tHtml("下移")}" aria-label="${tHtml("下移")}" type="button" ${idx === totalCount - 1 ? "disabled" : ""}>▼</button>
             </div>
           ` : ""}
           ${!isMobile ? `
@@ -5703,6 +5703,7 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
     if (
       q &&
       !acc.alias.toLowerCase().includes(q) &&
+      !sidebarAccountName(acc).toLowerCase().includes(q) &&
       !prov.name.toLowerCase().includes(q) &&
       !prov.shortName.toLowerCase().includes(q) &&
       !(acc.quotaText ?? "").toLowerCase().includes(q)
@@ -5735,7 +5736,7 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
                 : t("正在回复…"));
     }
     const providerLabel = localizeProviderShortName(prov);
-    const displayName = localizeAccountAlias(acc.alias);
+    const displayName = sidebarAccountName(acc);
     const modeLabel = `${providerLabel} · ${lightweight ? t("⚡ 协议模式") : t("网页隔离")}`;
 
     const timeText = lastMsg ? formatShortTime(lastMsg.createdAtMs) : "";
@@ -5976,6 +5977,7 @@ function renderMobileContactsTab(state: ManagerSnapshot): string {
         ? allProviderAccs.filter(
             (a) =>
               a.alias.toLowerCase().includes(query) ||
+              sidebarAccountName(a).toLowerCase().includes(query) ||
               (a.quotaText ?? "").toLowerCase().includes(query)
           )
         : allProviderAccs;
@@ -6009,7 +6011,7 @@ function renderMobileContactsTab(state: ManagerSnapshot): string {
                               idx,
                               filteredAccs.length,
                               true,
-                              false,
+                              !query,
                               false,
                               false
                             )
@@ -7009,7 +7011,7 @@ function renderNativeDirectStageCard(
     return renderDirectChatShell(state, {
       providerId: acc.providerId,
       uuid: acc.uuid,
-      displayName: localizeAccountAlias(acc.alias),
+      displayName: sidebarAccountName(acc),
       avatarHtml: headerAvatar,
       badgeHtml: authBadge,
       subHtml,
@@ -7446,10 +7448,27 @@ async function openGroupKnowledgeModal(
 }
 
 async function openExternalAgentsModal(editAgent?: ExternalAgentRecord): Promise<void> {
+  const mobile = Boolean(snapshot && isMobilePlatform(snapshot.platform));
+  if (mobile && editAgent?.kind === "local_cli") {
+    await setModal({
+      kind: "external-agents",
+      editingId: null,
+      formKind: "openai_api",
+      nameDraft: "",
+      baseUrlDraft: "",
+      apiKeyDraft: "",
+      modelDraft: "",
+      commandDraft: "",
+      argsDraft: "",
+      workdirDraft: "",
+      error: t("移动端暂不支持运行或编辑本地 CLI 智能体，请在桌面端使用"),
+    });
+    return;
+  }
   await setModal({
     kind: "external-agents",
     editingId: editAgent?.id ?? null,
-    formKind: editAgent?.kind ?? "openai_api",
+    formKind: mobile ? "openai_api" : (editAgent?.kind ?? "openai_api"),
     nameDraft: editAgent?.name ?? "",
     baseUrlDraft: editAgent?.baseUrl ?? "",
     apiKeyDraft: editAgent?.apiKey ?? "",
@@ -7836,7 +7855,8 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
                         : "";
 
             const canSyncReply = Boolean(
-              senderKey &&
+              !isMobilePlatform(state.platform) &&
+                senderKey &&
                 !meta?.isExternal &&
                 msg.status !== "queued" &&
                 msg.status !== "sending" &&
@@ -8775,6 +8795,10 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   };
 
   const openExternalDirectSession = async (ext: ExternalAgentRecord) => {
+    if (isMobilePlatform(state.platform) && ext.kind === "local_cli") {
+      await openExternalAgentsModal(ext);
+      return;
+    }
     const pid: ProviderId = ext.kind === "openai_api" ? "api" : "cli";
     clearUnreadForTarget(unreadKeyForAccount(pid, ext.id));
     directTopicsOpen = false;
@@ -9543,6 +9567,10 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       const eid = row.dataset.desktopExtId;
       const ext = (state.externalAgents ?? []).find((e) => e.id === eid);
       if (!ext) return;
+      if (isMobilePlatform(state.platform) && ext.kind === "local_cli") {
+        await openExternalAgentsModal(ext);
+        return;
+      }
       const pid: ProviderId = ext.kind === "openai_api" ? "api" : "cli";
       clearUnreadForTarget(unreadKeyForAccount(pid, ext.id));
       directTopicsOpen = false;
@@ -10614,6 +10642,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       );
       groupAutoChannels[gid] = chosenAutoChannels;
     }
+    const effectiveTargetMembers =
+      inline.hasMention && !inline.isAll ? inline.targets : chosen;
     groupSending = true;
     forceChatScrollBottomKeys.add(`group:${gid}`);
     groupDrafts[gid] = "";
@@ -10625,7 +10655,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       ok = await callCommand("send_group_message", {
         groupId: gid,
         content: combinedContent,
-        targetMembers: chosen.length > 0 ? chosen : null,
+        targetMembers: effectiveTargetMembers.length > 0 ? effectiveTargetMembers : null,
         autoChannels: chosenAutoChannels.length > 0 ? chosenAutoChannels : null,
         attachments: uploadAttachments.length > 0 ? uploadAttachments : undefined,
       });
@@ -13869,7 +13899,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       const sKey = `${pid}:${uuid}`;
       if (exportingAccountChatKey === sKey) return;
       const acc = snapshot.accounts.find((a) => a.providerId === pid && a.uuid === uuid);
-      const displayName = acc?.alias || acc?.agentName || uuid;
+      const displayName = (acc ? sidebarAccountName(acc) : "") || uuid;
       const directChat = (snapshot.cueDirectChats ?? []).find(
         (c) => (c.providerId ?? "cue") === pid && c.accountUuid === uuid
       );
@@ -14043,8 +14073,9 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       const uuid = btn.dataset.moveUuid;
       const dir = btn.dataset.moveDir;
       if (!uuid || (dir !== "up" && dir !== "down")) return;
+      const targetPid = resolveElementProviderId(btn, provider.id);
       const ordered = state.accounts
-        .filter((a) => a.providerId === provider.id)
+        .filter((a) => a.providerId === targetPid)
         .map((a) => a.uuid);
       const idx = ordered.indexOf(uuid);
       if (idx === -1) return;
@@ -14052,7 +14083,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       if (targetIdx < 0 || targetIdx >= ordered.length) return;
       [ordered[idx], ordered[targetIdx]] = [ordered[targetIdx], ordered[idx]];
       await callCommand("reorder_accounts", {
-        providerId: provider.id,
+        providerId: targetPid,
         orderedUuids: ordered,
       });
     });
@@ -15477,6 +15508,11 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       const eid = btn.dataset.extDirectId;
       const ext = (state.externalAgents ?? []).find((a) => a.id === eid);
       if (!ext) return;
+      if (isMobilePlatform(state.platform) && ext.kind === "local_cli") {
+        modal.error = t("移动端暂不支持运行或编辑本地 CLI 智能体，请在桌面端使用");
+        render();
+        return;
+      }
       const pid: ProviderId = ext.kind === "openai_api" ? "api" : "cli";
       cueStageError = "";
       viewMode = "provider";
@@ -15494,6 +15530,11 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       const eid = btn.dataset.editExtId;
       const ext = (state.externalAgents ?? []).find((a) => a.id === eid);
       if (!ext) return;
+      if (isMobilePlatform(state.platform) && ext.kind === "local_cli") {
+        modal.error = t("移动端暂不支持运行或编辑本地 CLI 智能体，请在桌面端使用");
+        render();
+        return;
+      }
       modal.editingId = ext.id;
       modal.formKind = ext.kind;
       modal.nameDraft = ext.name;
@@ -17180,7 +17221,7 @@ function flushPendingMetaPatches(): void {
     const presence = resolveAccountPresence(snapshot, acc);
     const quotaState = resolveQuotaState(acc);
     const sidebarQuota = buildSidebarQuotaSummary(acc, presence, quotaState);
-    const displayName = isMobilePlatform(snapshot.platform) ? localizeAccountAlias(acc.alias) : sidebarAccountName(acc);
+    const displayName = sidebarAccountName(acc);
     const isAlertSub = presence.state === "offline" || presence.state === "limited";
 
     const rows = document.querySelectorAll<HTMLElement>(

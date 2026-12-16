@@ -835,7 +835,15 @@ async fn muse_mcp_inner(
   };
 
   let eff_read_only = {
-    let guard = state.browser_relay.slots.lock().await;
+    let mut guard = state.browser_relay.slots.lock().await;
+    let now = now_ms();
+    if let Some(slot) = guard.get(&pairing.user_id) {
+      if now.saturating_sub(slot.last_seen_ms) > SHARE_IDLE_EXPIRY_MS {
+        if let Some(mut stale) = guard.remove(&pairing.user_id) {
+          stale.close();
+        }
+      }
+    }
     guard.get(&pairing.user_id).map_or(pairing.read_only, |slot| slot.read_only)
   };
 

@@ -1159,8 +1159,24 @@ fn attach_builtin_browser_tab_sync(
   #[cfg(not(windows))]
   let _ = proxy_url;
 
+  #[cfg(windows)]
+  let attach_pos = {
+    let offscreen_x = main_win
+      .inner_size()
+      .ok()
+      .zip(main_win.scale_factor().ok())
+      .filter(|(_, s)| *s > 0.0)
+      .map(|(p, s)| (p.width as f64) / s)
+      .unwrap_or(1280.0)
+      .max(2000.0)
+      + 1000.0;
+    tauri::LogicalPosition::new(offscreen_x, init_pos.y)
+  };
+  #[cfg(not(windows))]
+  let attach_pos = init_pos;
+
   let wv = main_win
-    .add_child(builder, init_pos, init_size)
+    .add_child(builder, attach_pos, init_size)
     .map_err(|e| {
       #[cfg(windows)]
       if crate::platform::windows_webview_options_in_use(&e) {
@@ -1168,6 +1184,7 @@ fn attach_builtin_browser_tab_sync(
       }
       format!("挂载内置浏览器视图失败: {e}")
     })?;
+  let _ = wv.hide();
   let _ = wv.set_zoom(zoom_factor);
   Ok(wv)
 }
@@ -1185,6 +1202,40 @@ pub async fn create_builtin_browser_tab_webview(
   proxy_url: Option<&url::Url>,
   zoom_factor: f64,
 ) -> Result<tauri::Webview, String> {
+  #[cfg(windows)]
+  let wv = {
+    let retry_until = tokio::time::Instant::now() + Duration::from_secs(4);
+    let mut attempt: u8 = 0;
+    loop {
+      match attach_builtin_browser_tab_sync(
+        app,
+        app_data_dir,
+        tab_id,
+        tab_label,
+        init_pos,
+        init_size,
+        initial_url,
+        proxy_url,
+        zoom_factor,
+      ) {
+        Ok(wv) => break wv,
+        Err(err) if crate::platform::windows_webview_options_in_use_msg(&err) => {
+          if tokio::time::Instant::now() >= retry_until {
+            return Err(err);
+          }
+          let ms = match attempt {
+            0 => 50,
+            1 => 80,
+            _ => 120,
+          };
+          attempt = attempt.saturating_add(1);
+          tokio::time::sleep(Duration::from_millis(ms)).await;
+        }
+        Err(err) => return Err(err),
+      }
+    }
+  };
+  #[cfg(not(windows))]
   let wv = attach_builtin_browser_tab_sync(
     app,
     app_data_dir,

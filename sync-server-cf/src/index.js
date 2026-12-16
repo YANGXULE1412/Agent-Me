@@ -531,7 +531,12 @@ export class SyncHubDO {
     if (path.startsWith("/v1/auth/devices/") && method === "DELETE") {
       const auth = await this.authenticate(request, url);
       if (auth.err) return auth.err;
-      const targetId = decodeURIComponent(path.slice("/v1/auth/devices/".length)).trim();
+      let targetId;
+      try {
+        targetId = decodeURIComponent(path.slice("/v1/auth/devices/".length)).trim();
+      } catch (_err) {
+        return jsonError(400, "invalid_device_id", "设备标识编码无效");
+      }
       if (!targetId) {
         return jsonError(404, "device_not_found", "未找到目标设备");
       }
@@ -835,7 +840,12 @@ export class SyncHubDO {
     if (path.startsWith("/v1/blobs/")) {
       const auth = await this.authenticate(request, url);
       if (auth.err) return auth.err;
-      const sha256 = decodeURIComponent(path.slice("/v1/blobs/".length)).trim().toLowerCase();
+      let sha256;
+      try {
+        sha256 = decodeURIComponent(path.slice("/v1/blobs/".length)).trim().toLowerCase();
+      } catch (_err) {
+        return jsonError(400, "invalid_sha256", "Blob 标识必须为 64 位小写十六进制 SHA-256");
+      }
       if (!SHA256_HEX_RE.test(sha256)) {
         return jsonError(400, "invalid_sha256", "Blob 标识必须为 64 位小写十六进制 SHA-256");
       }
@@ -997,35 +1007,37 @@ export class SyncHubDO {
           return jsonError(409, "pairing_conflict", "密钥已被其他配对占用，请重新生成密钥后再试");
         }
       }
+      const nowMs = Date.now();
+      try {
+        this.ctx.storage.transactionSync(() => {
+          this.sql.exec("DELETE FROM browser_pairing_members WHERE user_id = ?", auth.userId);
+          this.sql.exec("DELETE FROM browser_pairings WHERE user_id = ?", auth.userId);
+          this.sql.exec(
+            "INSERT INTO browser_pairings (user_id, device_key_hash, muse_key_hash, read_only, background, updated_at_ms) VALUES (?, ?, ?, ?, ?, ?)",
+            auth.userId,
+            devHash,
+            museHash,
+            readOnly ? 1 : 0,
+            background ? 1 : 0,
+            nowMs
+          );
+          for (const m of memberRows) {
+            this.sql.exec(
+              "INSERT INTO browser_pairing_members (user_id, member_account, muse_key_hash, updated_at_ms) VALUES (?, ?, ?, ?)",
+              auth.userId,
+              m.account,
+              m.museHash,
+              nowMs
+            );
+          }
+        });
+      } catch (_err) {
+        return jsonError(409, "pairing_conflict", "保存浏览器插件配对信息失败");
+      }
       const prevSlot = this.browserShares.get(auth.userId);
       if (prevSlot) {
         this.closeBrowserShareSlot(prevSlot);
         this.browserShares.delete(auth.userId);
-      }
-      this.sql.exec("DELETE FROM browser_pairing_members WHERE user_id = ?", auth.userId);
-      this.sql.exec("DELETE FROM browser_pairings WHERE user_id = ?", auth.userId);
-      const nowMs = Date.now();
-      try {
-        this.sql.exec(
-          "INSERT INTO browser_pairings (user_id, device_key_hash, muse_key_hash, read_only, background, updated_at_ms) VALUES (?, ?, ?, ?, ?, ?)",
-          auth.userId,
-          devHash,
-          museHash,
-          readOnly ? 1 : 0,
-          background ? 1 : 0,
-          nowMs
-        );
-        for (const m of memberRows) {
-          this.sql.exec(
-            "INSERT INTO browser_pairing_members (user_id, member_account, muse_key_hash, updated_at_ms) VALUES (?, ?, ?, ?)",
-            auth.userId,
-            m.account,
-            m.museHash,
-            nowMs
-          );
-        }
-      } catch (_err) {
-        return jsonError(409, "pairing_conflict", "保存浏览器插件配对信息失败");
       }
       return jsonResp(200, { ok: true, readOnly, background });
     }
@@ -1204,16 +1216,23 @@ export class SyncHubDO {
           this.closeBrowserShareSlot(prev);
           this.browserShares.delete(pairing.userId);
         }
-        const slot = this.browserShares.get(pairing.userId) ?? {
-          leaseId: lease,
-          hostAccount: typeof body.account === "string" ? body.account : pairing.userId,
-          background: typeof body.background === "boolean" ? body.background : pairing.background,
-          readOnly: typeof body.readOnly === "boolean" ? body.readOnly : pairing.readOnly,
-          lastSeenMs: now,
-          inFlight: new Map(),
-          queue: [],
-          pollResolve: null,
-        };
+        let slot = this.browserShares.get(pairing.userId);
+        if (!slot) {
+          slot = {
+            leaseId: lease,
+            hostAccount: typeof body.account === "string" ? body.account : pairing.userId,
+            background: typeof body.background === "boolean" ? body.background : pairing.background,
+            readOnly: typeof body.readOnly === "boolean" ? body.readOnly : pairing.readOnly,
+            lastSeenMs: now,
+            inFlight: new Map(),
+            queue: [],
+            pollResolve: null,
+          };
+        } else {
+          if (typeof body.account === "string") slot.hostAccount = body.account;
+          if (typeof body.background === "boolean") slot.background = body.background;
+          if (typeof body.readOnly === "boolean") slot.readOnly = body.readOnly;
+        }
         slot.lastSeenMs = now;
         this.browserShares.set(pairing.userId, slot);
         const regMembers = this.sql
@@ -1282,6 +1301,10 @@ export class SyncHubDO {
 
     // MCP endpoint (/browser/mcp or /mcp)
     const protocols = ["2025-11-25", "2025-06-18", "2025-03-26"];
+    const protoHeader = request.headers.get("mcp-protocol-version");
+    if (protoHeader && !protocols.includes(protoHeader)) {
+      return jsonResp(400, { error: "unsupported_protocol_version" });
+    }
     const rpcMethod = typeof body.method === "string" ? body.method : "";
     if (body.jsonrpc !== "2.0" || !rpcMethod) {
       return jsonResp(400, { error: "invalid_jsonrpc" });
@@ -1368,7 +1391,13 @@ export class SyncHubDO {
         Object.keys(args).every((k) => Object.prototype.hasOwnProperty.call(tool.inputSchema.properties, k)) &&
         Object.entries(args).every(([k, v]) => {
           const r = tool.inputSchema.properties[k];
-          return typeof v === "string" && (!r.minLength || v.length >= r.minLength) && (!r.maxLength || v.length <= r.maxLength) && (!r.enum || r.enum.includes(v));
+          return (
+            typeof v === "string" &&
+            (!r.minLength || v.length >= r.minLength) &&
+            (!r.maxLength || v.length <= r.maxLength) &&
+            (!r.enum || r.enum.includes(v)) &&
+            (k !== "observation" || /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(v))
+          );
         });
       if (!argsValid) return rpcErr(-32602, "Unknown tool or invalid arguments.");
       if (!liveSlot) {

@@ -167,7 +167,7 @@ function createMockHarness(envOverrides = {}) {
     };
   }
 
-  return { req, openWs };
+  return { req, openWs, db };
 }
 
 test("first_only lock, login, devices, chunked snapshot, events, ws broadcast, and blobs", async () => {
@@ -724,4 +724,190 @@ test("pairing member keys isolate MCP identities and late dispatched results suc
   });
   const outA = await (await callA).json();
   assert.equal(outA.result.content[0].text, "fresh-cf");
+});
+
+test("pairing registration rollback preserves previous pairing and active share slot", async () => {
+  const { req, db } = createMockHarness({ ALLOW_REGISTER: "true" });
+  const u1 = await (
+    await req("POST", "/v1/auth/register", {
+      json: { username: "cf_rollback", password: "password123" },
+    })
+  ).json();
+
+  const deviceKey1 = "dev_rb1_" + "1111222233334444555566667777";
+  const museKey1 = "muse_rb1_" + "aaaa1111bbbb2222cccc3333dddd";
+  const reg1 = await req("POST", "/v1/browser/device/register", {
+    token: u1.accessToken,
+    json: { deviceKey: deviceKey1, museKey: museKey1, readOnly: true, background: true },
+  });
+  assert.equal(reg1.status, 200);
+
+  const lease = crypto.randomUUID();
+  const startRes = await req("POST", "/browser/device/start", {
+    token: deviceKey1,
+    json: { lease, account: "acc_orig", background: true, readOnly: true },
+  });
+  assert.equal(startRes.status, 200);
+
+  // Force SQLite insert failure mid-transaction on browser_pairing_members after DELETEs + pairing INSERT
+  db.exec(`
+    CREATE TRIGGER fail_member_insert BEFORE INSERT ON browser_pairing_members
+    BEGIN
+      SELECT RAISE(ABORT, 'simulated conflict');
+    END;
+  `);
+  const deviceKey2 = "dev_rb2_" + "9999888877776666555544443333";
+  const museKey2 = "muse_rb2_" + "eeee5555ffff6666aaaa7777bbbb";
+  const reg2 = await req("POST", "/v1/browser/device/register", {
+    token: u1.accessToken,
+    json: {
+      deviceKey: deviceKey2,
+      museKey: museKey2,
+      members: [{ account: "acc_new", museKey: museKey2 }],
+    },
+  });
+  assert.equal(reg2.status, 409);
+  db.exec("DROP TRIGGER fail_member_insert;");
+
+  // Original pairing and live lease must still accept calls and poll.
+  const callP = req("POST", "/mcp", {
+    token: museKey1,
+    json: {
+      jsonrpc: "2.0",
+      id: 9,
+      method: "tools/call",
+      params: { name: "agentme_browser_read", arguments: {} },
+    },
+  });
+  const poll = await req("POST", "/browser/device/poll", {
+    token: deviceKey1,
+    json: { lease },
+  });
+  assert.equal(poll.status, 200);
+  const pollJson = await poll.json();
+  assert.equal(pollJson.job.account, "acc_orig");
+  await req("POST", "/browser/device/result", {
+    token: deviceKey1,
+    json: { lease, id: pollJson.job.id, isError: false, text: "still-alive" },
+  });
+  const callJson = await (await callP).json();
+  assert.equal(callJson.result.content[0].text, "still-alive");
+});
+
+test("/browser/device/start updates existing lease settings and validates protocol/observation/decode", async () => {
+  const { req } = createMockHarness({ ALLOW_REGISTER: "true" });
+  const u1 = await (
+    await req("POST", "/v1/auth/register", {
+      json: { username: "cf_start_upd", password: "password123" },
+    })
+  ).json();
+
+  // Malformed percent-encoding on device DELETE and blob HEAD must return 400
+  const badDev = await req("DELETE", "/v1/auth/devices/%E0%A4%A", { token: u1.accessToken });
+  assert.equal(badDev.status, 400);
+  const badBlob = await req("HEAD", "/v1/blobs/%E0%A4%A", { token: u1.accessToken });
+  assert.equal(badBlob.status, 400);
+
+  const deviceKey = "dev_upd_" + "1111222233334444555566667777";
+  const museKey = "muse_upd_" + "aaaa1111bbbb2222cccc3333dddd";
+  const reg = await req("POST", "/v1/browser/device/register", {
+    token: u1.accessToken,
+    json: { deviceKey, museKey, readOnly: true, background: true },
+  });
+  assert.equal(reg.status, 200);
+
+  const lease = crypto.randomUUID();
+  await req("POST", "/browser/device/start", {
+    token: deviceKey,
+    json: { lease, account: "acc_1", background: true, readOnly: true },
+  });
+  // Update existing lease to readOnly=false, background=false, hostAccount="acc_2"
+  await req("POST", "/browser/device/start", {
+    token: deviceKey,
+    json: { lease, account: "acc_2", background: false, readOnly: false },
+  });
+
+  const toolsAfterStart = await (
+    await req("POST", "/mcp", {
+      token: museKey,
+      json: { jsonrpc: "2.0", id: 10, method: "tools/list", params: {} },
+    })
+  ).json();
+  assert.ok(
+    toolsAfterStart.result.tools.some((t) => t.name === "agentme_browser_click"),
+    "readOnly=false update must expose interactive tools like agentme_browser_click"
+  );
+
+  // Unsupported MCP-Protocol-Version header returns 400
+  const badProto = await req("POST", "/mcp", {
+    token: museKey,
+    headers: { "mcp-protocol-version": "1999-01-01" },
+    json: { jsonrpc: "2.0", id: 1, method: "ping" },
+  });
+  assert.equal(badProto.status, 400);
+
+  // readOnly=false exposes navigate with observation; invalid UUID observation returns -32602
+  const badObs = await (
+    await req("POST", "/mcp", {
+      token: museKey,
+      json: {
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/call",
+        params: {
+          name: "agentme_browser_navigate",
+          arguments: { observation: "not-a-uuid", url: "https://example.com" },
+        },
+      },
+    })
+  ).json();
+  assert.equal(badObs.error.code, -32602);
+
+  // Valid UUID observation must dispatch and succeed under updated readOnly=false lease
+  const validObs = crypto.randomUUID();
+  const navCall = req("POST", "/mcp", {
+    token: museKey,
+    json: {
+      jsonrpc: "2.0",
+      id: 11,
+      method: "tools/call",
+      params: {
+        name: "agentme_browser_navigate",
+        arguments: { observation: validObs, url: "https://example.com" },
+      },
+    },
+  });
+  const navPoll = await (
+    await req("POST", "/browser/device/poll", { token: deviceKey, json: { lease } })
+  ).json();
+  assert.equal(navPoll.job.action, "navigate");
+  assert.equal(navPoll.job.args.observation, validObs);
+  assert.equal(navPoll.job.account, "acc_2");
+  await req("POST", "/browser/device/result", {
+    token: deviceKey,
+    json: { lease, id: navPoll.job.id, isError: false, text: "nav-ok" },
+  });
+  const navOut = await (await navCall).json();
+  assert.equal(navOut.result.content[0].text, "nav-ok");
+
+  // Updated hostAccount is used for dispatching
+  const readCall = req("POST", "/mcp", {
+    token: museKey,
+    json: {
+      jsonrpc: "2.0",
+      id: 3,
+      method: "tools/call",
+      params: { name: "agentme_browser_read", arguments: {} },
+    },
+  });
+  const poll = await (
+    await req("POST", "/browser/device/poll", { token: deviceKey, json: { lease } })
+  ).json();
+  assert.equal(poll.job.account, "acc_2");
+  await req("POST", "/browser/device/result", {
+    token: deviceKey,
+    json: { lease, id: poll.job.id, isError: false, text: "ok-upd" },
+  });
+  const out = await (await readCall).json();
+  assert.equal(out.result.content[0].text, "ok-upd");
 });

@@ -5,12 +5,12 @@ import type { ExternalAgentKind, ManagerSnapshot } from "../types";
 import {
   formatGroupPickerHint,
   isAccountGroupEligible,
-  localizeAccountAlias,
   localizeProviderShortName,
   renderMemberAvatarNode,
   renderProviderLogo,
   resolveMemberMeta,
   sameAccountKey,
+  sidebarAccountName,
 } from "../utils/accountHelpers";
 import { formatCookieExpiry } from "../utils/quota";
 import { GROUP_WORKFLOW_PRESETS } from "./groupWorkflowPresets";
@@ -92,9 +92,9 @@ export function renderGroupModalHtml(
                         ${saving ? "disabled" : ""}
                       >
                         <span class="group-check-box">${checked ? "✓" : ""}</span>
-                        ${renderMemberAvatarNode(state, acc, acc.alias, "mini")}
+                        ${renderMemberAvatarNode(state, acc, sidebarAccountName(acc), "mini")}
                         <span class="group-option-meta">
-                          <span class="group-option-name">${escapeHtml(localizeAccountAlias(acc.alias))}</span>
+                          <span class="group-option-name">${escapeHtml(sidebarAccountName(acc))}</span>
                           ${cookieHint ? `<span class="group-option-sub">${escapeHtml(cookieHint.shortText)}</span>` : ""}
                         </span>
                       </button>

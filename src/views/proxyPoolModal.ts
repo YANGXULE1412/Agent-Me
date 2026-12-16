@@ -12,10 +12,10 @@ import type {
 import {
   isMobilePlatform,
   isSameKey,
-  localizeAccountAlias,
   localizeProviderShortName,
   redactProxyCredentialsInText,
   sanitizeProxyDisplay,
+  sidebarAccountName,
 } from "../utils/accountHelpers";
 
 export interface ProxyPoolModalRenderDeps {
@@ -319,7 +319,7 @@ export function renderProxyPoolModalHtml(
                             <label class="pool-account-item ${checked ? "checked" : ""}">
                               <input type="checkbox" data-pool-account-provider="${escapeHtml(acc.providerId)}" data-pool-account-uuid="${escapeHtml(acc.uuid)}" ${checked ? "checked" : ""} ${saving ? "disabled" : ""} />
                               <span class="pool-acc-tag">${escapeHtml(pShort)}</span>
-                              <span class="pool-acc-name">${escapeHtml(localizeAccountAlias(acc.alias))}</span>
+                              <span class="pool-acc-name">${escapeHtml(sidebarAccountName(acc))}</span>
                               ${badge}
                             </label>
                           `;

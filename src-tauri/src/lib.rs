@@ -370,9 +370,10 @@ fn build_tray_menu(
         .quota_percent
         .map(|pct| format!(" · {pct}%"))
         .unwrap_or_default();
-      let label = format!("{prefix}[{prov_name}] {}{quota_suffix}", acc.alias);
+      let display = crate::session_manager::SessionManager::account_display_name(acc);
+      let label = format!("{prefix}[{prov_name}] {display}{quota_suffix}");
       let id = format!("tray_acc::{}::{}", pair.0, pair.1);
-      picked.push((id, label, acc.alias.clone(), is_active));
+      picked.push((id, label, display.to_string(), is_active));
     };
 
     if let Some(active) = &s.active_account {

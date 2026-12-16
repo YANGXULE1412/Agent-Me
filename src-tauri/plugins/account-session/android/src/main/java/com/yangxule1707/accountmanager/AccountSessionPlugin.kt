@@ -72,6 +72,7 @@ internal object AccountSessionLanguage {
             .replace("小豆 · 豆包", "Xiaodou · Doubao")
             .replace("小豆", "Xiaodou")
             .replace("已登录账号", "Signed-in account")
+            .replace("待登录账号", "Pending sign-in")
     }
 }
 

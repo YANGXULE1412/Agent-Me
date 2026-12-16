@@ -4250,3 +4250,385 @@
     );
     assert!(picked.is_empty());
   }
+
+  #[tokio::test]
+  async fn muse_display_name_and_fg_title_prefer_valid_agent_name() {
+    let temp_dir =
+      std::env::temp_dir().join(format!("maam-muse-display-{}", Uuid::new_v4().simple()));
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    std::fs::create_dir_all(&temp_dir).unwrap();
+    let mgr = SessionManager::new(temp_dir.clone());
+    let u = Uuid::new_v4().to_string();
+    let key = AccountKey {
+      provider_id: ProviderId::muse(),
+      uuid: u.clone(),
+    };
+
+    let mut acc = make_test_account(ProviderId::muse(), &u, "备注名称");
+    acc.auto_alias = false;
+    acc.agent_name = Some("星河".to_string());
+    assert_eq!(SessionManager::account_display_name(&acc), "星河");
+
+    acc.agent_name = Some("(2) 聊天".to_string());
+    assert_eq!(SessionManager::account_display_name(&acc), "备注名称");
+
+    let mut non_muse = make_test_account(ProviderId::cue(), "cue-1", "我的 Cue");
+    non_muse.agent_name = Some("Ignored".to_string());
+    assert_eq!(SessionManager::account_display_name(&non_muse), "我的 Cue");
+
+    {
+      let mut locked = mgr.inner.lock().await;
+      let mut stored = make_test_account(ProviderId::muse(), &u, "备注名称");
+      stored.auto_alias = false;
+      stored.auth_state = AuthState::Authenticated;
+      locked.store.accounts.push(stored);
+      locked.active_slot = Some(ActiveSessionSlot {
+        account_key: key.clone(),
+        view_instance_id: 1,
+        switch_seq: 1,
+        committed: true,
+      });
+
+      let (patch_opt, fg_title) =
+        SessionManager::apply_detected_agent_name_locked(&mut locked, &key, 0, "晨曦");
+      assert!(patch_opt.is_some());
+      assert_eq!(locked.store.accounts[0].alias, "备注名称");
+      assert_eq!(locked.store.accounts[0].agent_name.as_deref(), Some("晨曦"));
+      assert_eq!(fg_title.as_deref(), Some("Muse · 晨曦"));
+
+      let (meta_patch, meta_title) = {
+        let (p, _, _, t, _) = SessionManager::apply_detected_metadata_locked(
+          &mut locked,
+          &key,
+          0,
+          Some("user@example.com".to_string()),
+          None,
+          None,
+          Some("剩余 98%".to_string()),
+          Some(98),
+          None,
+        );
+        (p, t)
+      };
+      let _ = meta_patch;
+      // Since auto_alias is false and alias isn't overwritten, meta_title is None; verify placeholder case emits Muse · agent_name:
+      let _ = meta_title;
+      locked.store.accounts[0].alias = "已登录账号".to_string();
+      locked.store.accounts[0].auto_alias = true;
+      let (p2, _, _, t2, _) = SessionManager::apply_detected_metadata_locked(
+        &mut locked,
+        &key,
+        0,
+        Some("user@example.com".to_string()),
+        None,
+        None,
+        None,
+        None,
+        None,
+      );
+      assert!(p2.is_some());
+      assert_eq!(t2.as_deref(), Some("Muse · 晨曦"));
+    }
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+  }
+
+  #[cfg(desktop)]
+  #[test]
+  fn build_builtin_browser_pool_route_update_preserves_pinned_node() {
+    use crate::storage::ProxyPool;
+
+    let pool = ProxyPool {
+      id: "pool_1".to_string(),
+      name: "主池".to_string(),
+      proxies: vec![
+        "http://127.0.0.1:8001".to_string(),
+        "http://127.0.0.1:8002".to_string(),
+      ],
+      timezone: None,
+      subscription_url: None,
+      node_filter: None,
+      subscription_nodes: Vec::new(),
+      subscription_updated_at_ms: None,
+      updated_at_ms: 0,
+      bypass_tun: false,
+      dynamic_rotating: false,
+    };
+
+    let upd = SessionManager::build_builtin_browser_pool_route_update(
+      &[pool],
+      "pool:pool_1:manual:http://127.0.0.1:8002",
+    )
+    .expect("expected route update");
+    assert_eq!(upd.0, "__builtin_browser__");
+    assert_eq!(upd.1, "pool_1");
+    assert_eq!(upd.2.len(), 2);
+    assert_eq!(upd.3, Some(1));
+  }
+
+  #[test]
+  fn merge_synced_account_identity_protects_real_alias_and_sanitizes_agent_name() {
+    let mut existing = make_test_account(ProviderId::muse(), "sync-u1", "我的主力号");
+    existing.auto_alias = false;
+    existing.agent_name = Some("旧名字".to_string());
+
+    let mut incoming_placeholder = make_test_account(ProviderId::muse(), "sync-u1", "已登录账号");
+    incoming_placeholder.auto_alias = true;
+    incoming_placeholder.agent_name = Some("正在预热".to_string());
+
+    SessionManager::merge_synced_account_identity(&mut existing, &incoming_placeholder, true);
+    assert_eq!(existing.alias, "我的主力号");
+    assert_eq!(existing.agent_name.as_deref(), Some("旧名字"));
+
+    let mut incoming_valid = make_test_account(ProviderId::muse(), "sync-u1", "新昵称");
+    incoming_valid.auto_alias = true;
+    incoming_valid.agent_name = Some("新昵称".to_string());
+    SessionManager::merge_synced_account_identity(&mut existing, &incoming_valid, true);
+    // Manual alias stays protected from incoming auto_alias, while valid agent_name updates.
+    assert_eq!(existing.alias, "我的主力号");
+    assert_eq!(existing.agent_name.as_deref(), Some("新昵称"));
+
+    let mut placeholder_target = make_test_account(ProviderId::muse(), "sync-u2", "已登录账号");
+    placeholder_target.auto_alias = true;
+    SessionManager::merge_synced_account_identity(&mut placeholder_target, &incoming_valid, true);
+    assert_eq!(placeholder_target.alias, "新昵称");
+    assert_eq!(placeholder_target.agent_name.as_deref(), Some("新昵称"));
+  }
+
+  #[tokio::test]
+  async fn build_group_mention_aliases_matches_muse_agent_name_for_single_target() {
+    let temp_dir =
+      std::env::temp_dir().join(format!("maam-mention-alias-{}", Uuid::new_v4().simple()));
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    std::fs::create_dir_all(&temp_dir).unwrap();
+    let mgr = SessionManager::new(temp_dir.clone());
+    let u1 = "00000000-0000-4000-8000-000000000011";
+    let u2 = "00000000-0000-4000-8000-000000000012";
+    let k1 = AccountKey { provider_id: ProviderId::muse(), uuid: u1.to_string() };
+    let k2 = AccountKey { provider_id: ProviderId::muse(), uuid: u2.to_string() };
+
+    let mut a1 = make_test_account(ProviderId::muse(), u1, "工作主号");
+    a1.auto_alias = false;
+    a1.agent_name = Some("山雀".to_string());
+    let mut a2 = make_test_account(ProviderId::muse(), u2, "生活副号");
+    a2.auto_alias = false;
+    a2.agent_name = Some("画眉".to_string());
+
+    let group = GroupChatRecord {
+      id: "g-mention-1".to_string(),
+      name: "并发群".to_string(),
+      members: vec![k1.clone(), k2.clone()],
+      created_at_ms: 1,
+      messages: vec![],
+      shared_context: String::new(),
+      shared_skills: vec![],
+      member_roles: vec![],
+      workflow_mode: GroupWorkflowMode::Parallel,
+      max_relay_hops: 2,
+      commander: None,
+      thread_bindings: vec![],
+    };
+
+    {
+      let mut locked = mgr.inner.lock().await;
+      locked.store.accounts = vec![a1, a2];
+      locked.store.group_chats.push(group.clone());
+      let eligible = vec![
+        (k1.clone(), "山雀".to_string()),
+        (k2.clone(), "画眉".to_string()),
+      ];
+      let aliases = SessionManager::build_group_mention_aliases_locked(&locked, &eligible);
+      assert_eq!(
+        SessionManager::parse_at_mentions("@山雀 请只由你处理", &aliases),
+        (false, vec![k1.clone()])
+      );
+      assert_eq!(
+        SessionManager::parse_at_mentions("@工作主号 请核对", &aliases),
+        (false, vec![k1.clone()])
+      );
+      assert_eq!(
+        SessionManager::parse_at_mentions("@画眉 补充说明", &aliases),
+        (false, vec![k2.clone()])
+      );
+    }
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+  }
+
+  #[test]
+  fn merge_synced_direct_chat_messages_preserves_newest_80_by_timestamp() {
+    let make_msg = |id: &str, ts: i64| -> GroupChatMessage {
+      serde_json::from_value(serde_json::json!({
+        "id": id,
+        "role": "assistant",
+        "content": id,
+        "createdAtMs": ts,
+      }))
+      .unwrap()
+    };
+    let mut existing: Vec<GroupChatMessage> = (1001..=1050)
+      .map(|ts| make_msg(&format!("new-{ts}"), ts as i64))
+      .collect();
+    let incoming: Vec<GroupChatMessage> = (1..=50)
+      .map(|ts| make_msg(&format!("old-{ts}"), ts as i64))
+      .collect();
+
+    SessionManager::merge_synced_direct_chat_messages(&mut existing, incoming);
+    assert_eq!(existing.len(), 80);
+    assert_eq!(existing.first().unwrap().created_at_ms, 21);
+    assert_eq!(existing.last().unwrap().created_at_ms, 1050);
+    assert!(existing.iter().any(|m| m.id == "new-1050"));
+  }
+
+  #[test]
+  fn proxy_bridge_format_host_port_brackets_ipv6() {
+    assert_eq!(
+      crate::proxy_bridge::format_host_port("2001:db8::1", 8080),
+      "[2001:db8::1]:8080"
+    );
+    assert_eq!(
+      crate::proxy_bridge::format_host_port("[::1]", 1080),
+      "[::1]:1080"
+    );
+    assert_eq!(
+      crate::proxy_bridge::format_host_port("127.0.0.1", 7890),
+      "127.0.0.1:7890"
+    );
+  }
+
+  #[cfg(desktop)]
+  #[test]
+  fn muse_native_bridge_endpoint_error_payload_preserves_request_id() {
+    let payload = crate::muse_native_bridge::endpoint_error_payload("req-42", "busy", false);
+    assert_eq!(payload["id"].as_str(), Some("req-42"));
+    assert_eq!(payload["error"]["code"].as_str(), Some("busy"));
+    assert_eq!(payload["error"]["ambiguous_mutation"].as_bool(), Some(false));
+  }
+
+  #[tokio::test]
+  async fn build_group_mention_aliases_prevents_hidden_alias_shadowing_and_ambiguity() {
+    let temp_dir =
+      std::env::temp_dir().join(format!("maam-mention-shadow-{}", Uuid::new_v4().simple()));
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    std::fs::create_dir_all(&temp_dir).unwrap();
+    let mgr = SessionManager::new(temp_dir.clone());
+
+    let k1 = AccountKey { provider_id: ProviderId::muse(), uuid: "00000000-0000-4000-8000-000000000021".to_string() };
+    let k2 = AccountKey { provider_id: ProviderId::muse(), uuid: "00000000-0000-4000-8000-000000000022".to_string() };
+    let k3 = AccountKey { provider_id: ProviderId::muse(), uuid: "00000000-0000-4000-8000-000000000023".to_string() };
+
+    let mut a1 = make_test_account(ProviderId::muse(), &k1.uuid, "工作号");
+    a1.auto_alias = false;
+    a1.agent_name = Some("星河".to_string());
+
+    let mut a2 = make_test_account(ProviderId::muse(), &k2.uuid, "主账号");
+    a2.auto_alias = false;
+    a2.agent_name = Some("工作号".to_string());
+
+    let mut a3 = make_test_account(ProviderId::muse(), &k3.uuid, "共享备注");
+    a3.auto_alias = false;
+    a3.agent_name = Some("晨曦".to_string());
+
+    let mut a1_dup = a1.clone();
+    a1_dup.alias = "共享备注".to_string();
+
+    {
+      let mut locked = mgr.inner.lock().await;
+      locked.store.accounts = vec![a1, a2];
+      let eligible = vec![
+        (k1.clone(), "星河".to_string()),
+        (k2.clone(), "工作号".to_string()),
+      ];
+      let aliases = SessionManager::build_group_mention_aliases_locked(&locked, &eligible);
+      assert_eq!(
+        SessionManager::parse_at_mentions("@工作号 请处理", &aliases),
+        (false, vec![k2.clone()])
+      );
+      assert_eq!(
+        SessionManager::parse_at_mentions("@星河 请处理", &aliases),
+        (false, vec![k1.clone()])
+      );
+
+      // Ambiguous hidden raw aliases shared by two members must be excluded.
+      locked.store.accounts = vec![a1_dup, a3];
+      let eligible2 = vec![
+        (k1.clone(), "星河".to_string()),
+        (k3.clone(), "晨曦".to_string()),
+      ];
+      let aliases2 = SessionManager::build_group_mention_aliases_locked(&locked, &eligible2);
+      assert_eq!(
+        SessionManager::parse_at_mentions("@共享备注 请处理", &aliases2),
+        (false, vec![])
+      );
+    }
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+  }
+
+  #[test]
+  fn merge_synced_account_identity_does_not_copy_invalid_agent_name_to_placeholder_alias() {
+    let mut existing = make_test_account(ProviderId::muse(), "sync-u3", "已登录账号");
+    existing.auto_alias = true;
+    existing.agent_name = Some("正在预热".to_string());
+
+    let mut incoming = make_test_account(ProviderId::muse(), "sync-u3", "待登录账号");
+    incoming.auto_alias = true;
+    incoming.agent_name = Some("正在连接中".to_string());
+
+    SessionManager::merge_synced_account_identity(&mut existing, &incoming, false);
+    assert_eq!(existing.alias, "已登录账号");
+  }
+
+  #[cfg(desktop)]
+  #[test]
+  fn resolve_builtin_browser_proxy_locked_fails_closed_for_empty_or_missing_pool() {
+    use crate::storage::{AccountsStoreFile, ProxyPool};
+    let mut store = AccountsStoreFile::default();
+    store.settings.builtin_browser_proxy_mode = "pool:missing_pool".to_string();
+    assert!(SessionManager::resolve_builtin_browser_proxy_locked(&store, None).is_err());
+
+    store.proxy_pools.push(ProxyPool {
+      id: "empty_pool".to_string(),
+      name: "空池".to_string(),
+      proxies: Vec::new(),
+      timezone: None,
+      subscription_url: None,
+      node_filter: None,
+      subscription_nodes: Vec::new(),
+      subscription_updated_at_ms: None,
+      updated_at_ms: 0,
+      bypass_tun: false,
+      dynamic_rotating: false,
+    });
+    store.settings.builtin_browser_proxy_mode = "pool:empty_pool".to_string();
+    assert!(SessionManager::resolve_builtin_browser_proxy_locked(&store, None).is_err());
+  }
+
+  #[test]
+  fn parse_at_mentions_matches_english_xiaodou_and_custom_provider_tags() {
+    let k_muse = AccountKey {
+      provider_id: ProviderId::muse(),
+      uuid: "00000000-0000-4000-8000-000000000031".to_string(),
+    };
+    let k_xiaodou = AccountKey {
+      provider_id: ProviderId::xiaodou(),
+      uuid: "00000000-0000-4000-8000-000000000032".to_string(),
+    };
+    let k_custom = AccountKey {
+      provider_id: ProviderId::parse("custom-demo").unwrap(),
+      uuid: "00000000-0000-4000-8000-000000000033".to_string(),
+    };
+    let members = vec![
+      (k_muse.clone(), "同名".to_string()),
+      (k_xiaodou.clone(), "同名".to_string()),
+      (k_custom.clone(), "同名".to_string()),
+    ];
+    assert_eq!(
+      SessionManager::parse_at_mentions("@同名(Xiaodou) 请回答", &members),
+      (false, vec![k_xiaodou])
+    );
+    assert_eq!(
+      SessionManager::parse_at_mentions("@同名(custom-demo) 请回答", &members),
+      (false, vec![k_custom])
+    );
+  }

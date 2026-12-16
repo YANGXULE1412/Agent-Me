@@ -178,10 +178,13 @@ export function renderExternalAgentsModalHtml(
   overlayClass: string
 ): string {
   const saving = Boolean(eModal.saving);
+  const mobile = isMobilePlatform(state.platform);
+  const formKind = mobile ? "openai_api" : eModal.formKind;
   const agents = state.externalAgents ?? [];
-  const presetsHtml = EXTERNAL_AGENT_PRESETS.map(
-    (p, idx) =>
-      `<button class="skill-preset-chip" data-ext-preset-idx="${idx}" type="button" ${saving ? "disabled" : ""}>+ ${escapeHtml(t(p.label))}</button>`
+  const presetsHtml = EXTERNAL_AGENT_PRESETS.map((p, idx) =>
+    mobile && p.kind === "local_cli"
+      ? ""
+      : `<button class="skill-preset-chip" data-ext-preset-idx="${idx}" type="button" ${saving ? "disabled" : ""}>+ ${escapeHtml(t(p.label))}</button>`
   ).join("");
   const listHtml =
     agents.length === 0
@@ -202,8 +205,8 @@ export function renderExternalAgentsModalHtml(
                     </div>
                   </div>
                   <div class="skill-card-ops">
-                    <button class="mini-btn primary-text" data-ext-direct-id="${escapeHtml(ext.id)}" type="button" ${saving ? "disabled" : ""}>${tHtml("单聊")}</button>
-                    <button class="mini-btn" data-edit-ext-id="${escapeHtml(ext.id)}" type="button" ${saving ? "disabled" : ""}>${tHtml("编辑")}</button>
+                    <button class="mini-btn primary-text" data-ext-direct-id="${escapeHtml(ext.id)}" type="button" ${saving || (mobile && ext.kind === "local_cli") ? "disabled" : ""}>${tHtml("单聊")}</button>
+                    <button class="mini-btn" data-edit-ext-id="${escapeHtml(ext.id)}" type="button" ${saving || (mobile && ext.kind === "local_cli") ? "disabled" : ""} ${mobile && ext.kind === "local_cli" ? `title="${tHtml("仅桌面端可编辑本地 CLI 智能体")}"` : ""}>${tHtml("编辑")}</button>
                     <button class="mini-btn danger-text" data-delete-ext-id="${escapeHtml(ext.id)}" type="button" ${saving ? "disabled" : ""}>${tHtml("删除")}</button>
                   </div>
                 </div>
@@ -212,7 +215,7 @@ export function renderExternalAgentsModalHtml(
           .join("");
 
   const fieldsHtml =
-    eModal.formKind === "openai_api"
+    formKind === "openai_api"
       ? `
           <input id="ext-agent-url-input" class="modal-input" maxlength="260" placeholder="${tHtml("Base URL（例如 https://api.deepseek.com/v1 或 http://127.0.0.1:11434/v1）")}" value="${escapeHtml(eModal.baseUrlDraft)}" ${saving ? "disabled" : ""} />
           <input id="ext-agent-key-input" class="modal-input" maxlength="512" type="password" placeholder="${tHtml("API Key（本机 Ollama 可留空）")}" value="${escapeHtml(eModal.apiKeyDraft)}" ${saving ? "disabled" : ""} />
@@ -238,8 +241,12 @@ export function renderExternalAgentsModalHtml(
             <div class="ext-form-head">
               <span class="skill-editor-title">${eModal.editingId ? t("编辑成员") : t("新增直连成员")}</span>
               <div class="ext-kind-switch">
-                <button class="mini-btn ${eModal.formKind === "openai_api" ? "primary-text" : ""}" data-ext-kind="openai_api" type="button" ${saving ? "disabled" : ""}>OpenAI API</button>
-                <button class="mini-btn ${eModal.formKind === "local_cli" ? "primary-text" : ""}" data-ext-kind="local_cli" type="button" ${saving ? "disabled" : ""}>${tHtml("本地 CLI")}</button>
+                <button class="mini-btn ${formKind === "openai_api" ? "primary-text" : ""}" data-ext-kind="openai_api" type="button" ${saving ? "disabled" : ""}>OpenAI API</button>
+                ${
+                  mobile
+                    ? ""
+                    : `<button class="mini-btn ${formKind === "local_cli" ? "primary-text" : ""}" data-ext-kind="local_cli" type="button" ${saving ? "disabled" : ""}>${tHtml("本地 CLI")}</button>`
+                }
               </div>
             </div>
             <input id="ext-agent-name-input" class="modal-input" maxlength="40" placeholder="${tHtml("群聊显示名称（如：Claude-Code / DeepSeek）")}" value="${escapeHtml(eModal.nameDraft)}" ${saving ? "disabled" : ""} />

@@ -123,6 +123,8 @@ class AccountWebActivity : AppCompatActivity() {
     private var lastDownloadedMime: String = "*/*"
     private var lastDownloadedFallbackDir: File? = null
     private var proxyOverrideApplied: Boolean = false
+    private var proxyOverridePending: Boolean = false
+    private var proxyOverrideGeneration: Long = 0L
 
     private data class BlobInitMeta(
         val generation: Long,
@@ -201,7 +203,7 @@ class AccountWebActivity : AppCompatActivity() {
                 if (window.__maamNetHooked) return;
                 window.__maamNetHooked = true;
                 const initHost = (location.hostname || '').toLowerCase();
-                const isPrimaryHost = initHost === 'muse.ai' || initHost.endsWith('.muse.ai') || initHost === 'app.hark.com' || initHost.endsWith('.hark.com') || initHost === 'cue.im' || initHost.endsWith('.cue.im') || initHost === 'manus.im' || initHost.endsWith('.manus.im') || initHost === 'doubao.com' || initHost.endsWith('.doubao.com');
+                const isPrimaryHost = Boolean(window.__maamIsCustom) || initHost === 'muse.ai' || initHost.endsWith('.muse.ai') || initHost === 'app.hark.com' || initHost.endsWith('.hark.com') || initHost === 'cue.im' || initHost.endsWith('.cue.im') || initHost === 'manus.im' || initHost.endsWith('.manus.im') || initHost === 'doubao.com' || initHost.endsWith('.doubao.com') || initHost === 'chatgpt.com' || initHost.endsWith('.chatgpt.com');
                 const setQuota = (text, pct) => {
                   if (!text) return;
                   const cleanPct = typeof pct === 'number' && Number.isFinite(pct)
@@ -431,14 +433,46 @@ class AccountWebActivity : AppCompatActivity() {
                     window.__maamQuotaInflight = false;
                   }
                 };
+                const unescapeUnicode = (s) => (typeof s === 'string' && s.includes('\\u')
+                  ? s.replace(/\\u([0-9a-fA-F]{4})/g, (_, h) => String.fromCharCode(parseInt(h, 16)))
+                  : s);
+                const BAD_API_NAME_RE = /^(?:Meta|Muse|Hark|Cue|ChatGPT|Dot|Doubao|豆包|小豆|User|Account|Profile|Settings|Unknown|Loading|Sign\s*in|Log\s*in|待登录账号|已登录账号|通用|设置)$/i;
+                const TASK_PHRASE_RE = /(?:预定任务|智能体功能导览|查看所有|任务导览|^每天|^每周|^每月|^定时|^提醒|^任务\s*\d|^(?:正在|努力|仍在|即将|准备|开始|重新)|^(?:预热|连接|重连|启动|初始化|唤醒|加载|思考|工作|搜索|检索|回复|输入|生成|处理|准备|发送|待命|空闲|休眠|同步|刷新|等待|执行|运行|分析|读取|解析|查询)中$)/i;
+                const CHAT_LABEL_RE = /^(?:[(（]\s*\d+\+?\s*[)）]\s*)?(?:聊天|chats?)(?:\s*[(（]\s*\d+\+?\s*[)）])?$/i;
+                const CODE_ID_NAME_RE = /(?:Query|Mutation|Fragment|Subscription|Controller|Component|Module|Action|Screen|Route|Dialog|Modal)$/;
+                const BAD_EMAIL_RE = /^(?:support|privacy|help|legal|press|noreply|no-reply|info|security|contact|abuse|feedback|sales|terms|hello|team|admin)@/i;
+                const recordApiName = (raw) => {
+                  if (typeof raw !== 'string') return;
+                  const clean = unescapeUnicode(raw).replace(/\s+/g, ' ').trim();
+                  if (clean.length < 2 || clean.length > 60 || clean.includes('@') || /^https?:\/\//i.test(clean) || /^\d+$/.test(clean)) return;
+                  if (BAD_API_NAME_RE.test(clean) || TASK_PHRASE_RE.test(clean) || CODE_ID_NAME_RE.test(clean)) return;
+                  window.__maamApiName = clean;
+                };
+                const recordAgentName = (raw) => {
+                  if (typeof raw !== 'string') return;
+                  const clean = unescapeUnicode(raw).replace(/\s+/g, ' ').trim();
+                  if (!clean || clean.length > 40 || clean.includes('@') || /^https?:\/\//i.test(clean) || /^\d+$/.test(clean)) return;
+                  if (BAD_API_NAME_RE.test(clean) || TASK_PHRASE_RE.test(clean) || CHAT_LABEL_RE.test(clean)) return;
+                  window.__maamAgentName = clean;
+                };
+                window.__maamRecordAgentName = recordAgentName;
                 const inspectNode = (node, depth, skipSub) => {
                   if (!node || typeof node !== 'object' || depth > 6) return;
                   if (Array.isArray(node)) {
                     for (let i = 0; i < node.length && i < 15; i++) inspectNode(node[i], depth + 1, skipSub);
                     return;
                   }
-                  if (typeof node.email === 'string' && /^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$/.test(node.email.trim())) {
-                    window.__maamApiEmail = node.email.trim().toLowerCase();
+                  if (typeof node.email === 'string') {
+                    const candidateEmail = node.email.trim().toLowerCase();
+                    if (/^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$/.test(candidateEmail) && !BAD_EMAIL_RE.test(candidateEmail) && !candidateEmail.endsWith('@example.com')) {
+                      window.__maamApiEmail = candidateEmail;
+                    }
+                  }
+                  for (const nk of ['display_name', 'displayName', 'full_name', 'fullName', 'preferred_username']) {
+                    if (typeof node[nk] === 'string') recordApiName(node[nk]);
+                  }
+                  for (const ak of ['hatchName', 'hatch_name', 'companionName', 'companion_name', 'agentName', 'agent_name', 'characterName', 'character_name', 'museName', 'muse_name']) {
+                    if (typeof node[ak] === 'string') recordAgentName(node[ak]);
                   }
                   let nextSkipSub = Boolean(skipSub);
                   if (!nextSkipSub) {
@@ -469,7 +503,17 @@ class AccountWebActivity : AppCompatActivity() {
                 };
                 const inspectText = (txt) => {
                   if (typeof txt !== 'string' || txt.length < 2 || txt.length > 600000) return;
-                  if (!/percent_used|percentUsed|quota_status|quotaStatus|usage_row_value_label|usageRowValueLabel|topup_balance|topupBalance|remaining_credits|credit_balance|out_of_credits|UNLIMITED|email|credits|allowance|balance|usage|tokens|billing|subscription|harkTokens|dailyLimit|dailyUsed|poolLimit|poolUsed|dailyResetsAt|poolResetsAt|meters/i.test(txt)) return;
+                  if (/email|user_id|userId|viewer|profile|account/i.test(txt)) {
+                    const keyedNameRe = /\\?"(?:display_name|displayName|full_name|fullName|preferred_username)\\?"\s*:\s*\\?"((?:[^"\\]|\\u[0-9a-fA-F]{4}){2,96})\\?"/g;
+                    let nm;
+                    while ((nm = keyedNameRe.exec(txt)) !== null) recordApiName(nm[1]);
+                  }
+                  if (/hatch|companion|character|agent|museName|muse_name/i.test(txt)) {
+                    const keyedAgentRe = /\\?"(?:hatchName|hatch_name|companionName|companion_name|agentName|agent_name|characterName|character_name|museName|muse_name)\\?"\s*:\s*\\?"((?:[^"\\]|\\u[0-9a-fA-F]{4}){1,96})\\?"/g;
+                    let am;
+                    while ((am = keyedAgentRe.exec(txt)) !== null) recordAgentName(am[1]);
+                  }
+                  if (!/percent_used|percentUsed|quota_status|quotaStatus|usage_row_value_label|usageRowValueLabel|topup_balance|topupBalance|remaining_credits|credit_balance|out_of_credits|UNLIMITED|email|credits|allowance|balance|usage|tokens|billing|subscription|harkTokens|dailyLimit|dailyUsed|poolLimit|poolUsed|dailyResetsAt|poolResetsAt|meters|displayName|display_name|hatch|companion|character|museName|muse_name|agentName|agent_name/i.test(txt)) return;
                   try {
                     inspectNode(JSON.parse(txt), 0, false);
                     return;
@@ -494,8 +538,17 @@ class AccountWebActivity : AppCompatActivity() {
                       const p = origFetch.apply(this, args);
                       p.then((res) => {
                         try {
+                          const parsedUrl = new URL(reqUrl || '', location.origin);
+                          const reqPath = (parsedUrl.origin === location.origin || parsedUrl.hostname === 'api.manus.im') ? parsedUrl.pathname : '';
+                          if (res.status === 401 || (res.status === 403 && initHost.endsWith('muse.ai'))) {
+                            if (reqPath === '/api/auth/check' || reqPath === '/api/client-version' || reqPath === '/api/profile' || reqPath === '/api/billing/summary' || reqPath === '/user.v1.UserService/UserInfo') {
+                              window.__maamHttpAuthInvalid = Date.now();
+                            }
+                          } else if (res.ok && (reqPath === '/api/auth/check' || reqPath === '/api/client-version' || reqPath === '/api/profile' || reqPath === '/api/billing/summary' || reqPath === '/user.v1.UserService/UserInfo')) {
+                            window.__maamHttpAuthInvalid = 0;
+                          }
                           const ct = (res.headers && res.headers.get('content-type')) || '';
-                          if (!ct.includes('event-stream') && !ct.includes('ndjson') && !ct.includes('stream') && (ct.includes('json') || ct.includes('text'))) {
+                          if (res.ok && !ct.includes('event-stream') && !ct.includes('ndjson') && !ct.includes('stream') && (ct.includes('json') || ct.includes('text'))) {
                             res.clone().text().then(inspectText).catch(() => {});
                           }
                           if (reqUrl.includes('/api/messages') && initHost.endsWith('hark.com')) {
@@ -686,7 +739,8 @@ class AccountWebActivity : AppCompatActivity() {
                 const customBase = isCustom ? baseDomain(customHost) : '';
                 const isPrimary = isCustom
                   ? (matchesDomain(host, customHost) || matchesDomain(host, customBase))
-                  : (host === 'muse.ai' || host.endsWith('.muse.ai') || host === 'app.hark.com' || host.endsWith('.hark.com') || host === 'cue.im' || host.endsWith('.cue.im') || host === 'manus.im' || host.endsWith('.manus.im') || host === 'doubao.com' || host.endsWith('.doubao.com'));
+                  : (host === 'muse.ai' || host.endsWith('.muse.ai') || host === 'app.hark.com' || host.endsWith('.hark.com') || host === 'cue.im' || host.endsWith('.cue.im') || host === 'manus.im' || host.endsWith('.manus.im') || host === 'doubao.com' || host.endsWith('.doubao.com') || host === 'chatgpt.com' || host.endsWith('.chatgpt.com'));
+                const isMetaCenter = host === 'accountscenter.meta.com';
                 const isExternalLoginHost =
                   host === 'meta.com' || host.endsWith('.meta.com') ||
                   host === 'facebook.com' || host.endsWith('.facebook.com') ||
@@ -700,6 +754,17 @@ class AccountWebActivity : AppCompatActivity() {
                     matchesDomain(host, 'login.live.com') ||
                     matchesDomain(host, 'accounts.google.com')
                   ));
+                const unescapeUnicode = (s) => (typeof s === 'string' && s.includes('\\u')
+                  ? s.replace(/\\u([0-9a-fA-F]{4})/g, (_, h) => String.fromCharCode(parseInt(h, 16)))
+                  : s);
+                const bad = /^(support|privacy|help|legal|press|noreply|no-reply|info|security|contact|abuse|feedback|sales|terms|hello|team|admin)@/i;
+                const providerMail = /@(?:[a-z0-9-]+\.)?(?:muse\.ai|hark\.com|cue\.im|manus\.im|meta\.com|facebook\.com)$/i;
+                const appendRawEmails = (raw, out) => {
+                  if (typeof raw !== 'string' || !raw.includes('@')) return;
+                  const address = /(?:^|[^a-zA-Z0-9._%+-])([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})/g;
+                  let match;
+                  while ((match = address.exec(raw)) !== null) out.push(match[1]);
+                };
                 const makeLoggedOut = () => {
                   window.__maamQuota = null;
                   window.__maamQuotaDetail = null;
@@ -707,13 +772,13 @@ class AccountWebActivity : AppCompatActivity() {
                     localStorage.removeItem('__maam_cached_quota__');
                     localStorage.removeItem('__maam_cached_quota_detail_v2__');
                   } catch (_) {}
-                  return JSON.stringify({ auth: false, loggedOut: true, typed, email: '' });
+                  return JSON.stringify({ auth: false, loggedOut: true, typed, email: '', displayName: '', agentName: '' });
                 };
-                const makeLoading = () => JSON.stringify({ auth: false, loggedOut: false, typed, email: '' });
+                const makeLoading = () => JSON.stringify({ auth: false, loggedOut: false, typed, email: '', displayName: '', agentName: '' });
                 if (document.readyState === 'loading') {
                   return makeLoading();
                 }
-                const loginInputs = document.querySelectorAll('input[type="email"], input[type="password"], input[autocomplete="one-time-code"], input[placeholder*="邮箱"], input[placeholder*="手机"], input[placeholder*="email" i], input[placeholder*="phone" i]');
+                const loginInputs = document.querySelectorAll('input[type="email"], input[type="password"], input[type="tel"], input[autocomplete="one-time-code"], input[autocomplete*="email" i], input[inputmode="email"], input[inputmode="numeric"], input[name*="email" i], input[name*="phone" i], input[name*="code" i], input[name*="otp" i], input[maxlength="1"], input[maxlength="6"], input[placeholder*="邮箱"], input[placeholder*="手机"], input[placeholder*="验证码"], input[placeholder*="email" i], input[placeholder*="phone" i], input[placeholder*="code" i]');
                 const hasVisibleLoginInput = () => {
                   for (const inp of loginInputs) {
                     if (inp.disabled || inp.readOnly) continue;
@@ -727,7 +792,48 @@ class AccountWebActivity : AppCompatActivity() {
                   const r = el.getBoundingClientRect();
                   return r.width > 120 && r.height > 20;
                 });
+                const bodyText = (document.body && document.body.innerText) || '';
                 if (isExternalLoginHost) {
+                  if (isMetaCenter) {
+                    const metaCands = [];
+                    document.querySelectorAll('[data-email],[aria-label*="@"],[title*="@"],a[href^="mailto:"]').forEach((el) => {
+                      const raw = (el.getAttribute('data-email') || el.getAttribute('aria-label') || el.getAttribute('title') || el.getAttribute('href') || '').replace(/^mailto:/i, '');
+                      appendRawEmails(raw, metaCands);
+                    });
+                    appendRawEmails(bodyText, metaCands);
+                    const validMeta = metaCands.map((x) => String(x).toLowerCase()).filter((x) => !bad.test(x) && !x.endsWith('@example.com') && !x.endsWith('@sentry.io'));
+                    const metaEmail = validMeta.find((e) => !providerMail.test(e)) || validMeta[0] || '';
+                    if (!metaEmail && /Log in to Meta|登录\s*Meta|Create a Meta account|创建\s*Meta\s*账户|Sign up for Meta/i.test(bodyText)) {
+                      return makeLoggedOut();
+                    }
+                    const badMetaRe = /^(?:Meta|Accounts\s*Center|Account\s*Center|Meta\s*Accounts\s*Center|账户中心|账号中心|隐私政策|条款|帮助|Settings|设置|Security|Password|Personal\s*details|Manage|Log\s*in|Log\s*out|Create|Continue|Submit|Cancel|Save|Next|Back|Facebook|Instagram|Threads|WhatsApp|Messenger)$/i;
+                    const codeIdRe = /(?:Query|Mutation|Fragment|Subscription|Controller|Component|Module|Action|Screen|Route|Dialog|Modal)$/;
+                    const cleanMetaName = (raw) => {
+                      const s = unescapeUnicode(raw || '').replace(/\s+/g, ' ').trim();
+                      if (!s || s.length < 2 || s.length > 60 || /@|https?:\/\/|^\d+$/.test(s) || badMetaRe.test(s) || codeIdRe.test(s)) return '';
+                      return s;
+                    };
+                    let metaDisplayName = cleanMetaName(window.__maamApiName || window.__maamMetaJsonName || '');
+                    if (!metaDisplayName) {
+                      const metaNameRe = /\\?"(?:display_name|displayName|full_name|fullName|profile_name|profileName|actor_name|actorName|account_name|accountName|user_name|userName)\\?"\s*:\s*\\?"((?:[^"\\]|\\u[0-9a-fA-F]{4}){2,96})\\?"/g;
+                      for (const sc of document.querySelectorAll('script[type="application/json"], script:not([src])')) {
+                        const txt = sc.textContent || '';
+                        if (!txt || txt.length > 400000 || !/display_name|full_name|profile_name|actor_name|viewer|account/i.test(txt)) continue;
+                        metaNameRe.lastIndex = 0;
+                        let mm;
+                        while ((mm = metaNameRe.exec(txt)) !== null) {
+                          const cand = cleanMetaName(mm[1]);
+                          if (cand && (!metaEmail || cand.toLowerCase() !== metaEmail.toLowerCase())) {
+                            metaDisplayName = cand;
+                            window.__maamMetaJsonName = cand;
+                            break;
+                          }
+                        }
+                        if (metaDisplayName) break;
+                      }
+                    }
+                    return JSON.stringify({ auth: false, loggedOut: false, typed, email: metaEmail, displayName: metaDisplayName, agentName: '' });
+                  }
                   if (/^\/(login|signin|signup|auth)\b/.test(path) || hasVisibleLoginInput()) {
                     return makeLoggedOut();
                   }
@@ -735,6 +841,9 @@ class AccountWebActivity : AppCompatActivity() {
                 }
                 if (!isPrimary) {
                   return makeLoading();
+                }
+                if (window.__maamHttpAuthInvalid && Date.now() - window.__maamHttpAuthInvalid < 15000 && !hasChatComposer) {
+                  return makeLoggedOut();
                 }
                 if (host === 'cue.im' || host.endsWith('.cue.im')) {
                   const hasCueTok = /(?:^|;\s*)(?:cue_session_id|session_id)=[^;]+/.test(document.cookie || '');
@@ -750,7 +859,6 @@ class AccountWebActivity : AppCompatActivity() {
                 if (/^\/(login|signin|signup|auth|sso|verify-phone)(?:\/|$)/.test(path)) {
                   return makeLoggedOut();
                 }
-                const bodyText = (document.body && document.body.innerText) || '';
                 const isDomLoginSuspected =
                   (!hasChatComposer && !/^\/(settings|profile|account)\b/.test(path) && hasVisibleLoginInput()) ||
                   (!hasChatComposer && /登录或创建账户|Log in or sign up|Sign in to|登录以继续|通过 Google 继续|Continue with Google|通过 Apple 继续|Continue with Apple/i.test(bodyText));
@@ -791,6 +899,24 @@ class AccountWebActivity : AppCompatActivity() {
                 if (document.readyState !== 'complete') {
                   return makeLoading();
                 }
+                if (!hasChatComposer && (isCustom || host.endsWith('chatgpt.com')) && (!window.__maamAuthCheck || window.__maamAuthCheck.status !== 'ok')) {
+                  const isAccountPath = /^\/(settings|profile|account)\b/i.test(path);
+                  const authEmails = [];
+                  if (window.__maamApiEmail) appendRawEmails(String(window.__maamApiEmail), authEmails);
+                  if (isAccountPath) {
+                    document.querySelectorAll('[data-email],[aria-label*="@"],[title*="@"],a[href^="mailto:"]').forEach((el) => {
+                      const raw = (el.getAttribute('data-email') || el.getAttribute('aria-label') || el.getAttribute('title') || el.getAttribute('href') || '').replace(/^mailto:/i, '');
+                      appendRawEmails(raw, authEmails);
+                    });
+                  }
+                  const hasAuthSignal = authEmails.some((e) => {
+                    const lower = String(e || '').toLowerCase();
+                    return lower && !bad.test(lower) && !lower.endsWith('@example.com');
+                  });
+                  if (!hasAuthSignal) {
+                    return makeLoading();
+                  }
+                }
                 if (host === 'doubao.com' || host.endsWith('.doubao.com')) {
                   const dbState = window.__maamDoubaoAuth || (window.__maamDoubaoAuth = { status: 'unknown', checkedAt: 0, inflight: false, name: '', avatar: '' });
                   const nowTs = Date.now();
@@ -822,16 +948,42 @@ class AccountWebActivity : AppCompatActivity() {
                   if (dbState.status !== 'ok') {
                     return makeLoading();
                   }
-                  return JSON.stringify({ auth: true, loggedOut: false, typed: dbState.name || typed, email: '', avatar: dbState.avatar || '', quotaText: '', quotaPct: null, quotaDetail: '' });
+                  return JSON.stringify({ auth: true, loggedOut: false, typed: dbState.name || typed, email: '', displayName: dbState.name || '', agentName: '', avatar: dbState.avatar || '', quotaText: '', quotaPct: null, quotaDetail: '' });
                 }
-                const bad = /^(support|privacy|help|legal|press|noreply|no-reply|info|security|contact|abuse|feedback|sales|terms)@/i;
-                const appendRawEmails = (raw, out) => {
-                  if (typeof raw !== 'string' || !raw.includes('@')) return;
-                  // Start at a token boundary so long inline media is scanned only once.
-                  const address = /(?:^|[^a-zA-Z0-9._%+-])([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})/g;
-                  let match;
-                  while ((match = address.exec(raw)) !== null) out.push(match[1]);
-                };
+                try {
+                  if (Array.isArray(self.__next_f)) {
+                    const nfLen = self.__next_f.length;
+                    if (window.__maamNextFLen !== nfLen) {
+                      window.__maamNextFLen = nfLen;
+                      const keyedNameRe = /\\?"(?:display_name|displayName|full_name|fullName|preferred_username)\\?"\s*:\s*\\?"((?:[^"\\]|\\u[0-9a-fA-F]{4}){2,96})\\?"/g;
+                      const keyedAgentRe = /\\?"(?:hatchName|hatch_name|companionName|companion_name|agentName|agent_name|characterName|character_name|museName|muse_name)\\?"\s*:\s*\\?"((?:[^"\\]|\\u[0-9a-fA-F]{4}){1,96})\\?"/g;
+                      for (let i = 0; i < nfLen; i++) {
+                        const entry = self.__next_f[i];
+                        const chunkStr = Array.isArray(entry) && typeof entry[1] === 'string' ? entry[1] : (typeof entry === 'string' ? entry : '');
+                        if (!chunkStr || chunkStr.length > 180000) continue;
+                        if (/hatch|companion|character|agent|museName|muse_name/i.test(chunkStr)) {
+                          let am;
+                          while ((am = keyedAgentRe.exec(chunkStr)) !== null) {
+                            if (typeof window.__maamRecordAgentName === 'function') window.__maamRecordAgentName(am[1]);
+                          }
+                          keyedAgentRe.lastIndex = 0;
+                        }
+                        if (!window.__maamNextFName && /user_id|userId|viewer|profile|account|email/i.test(chunkStr)) {
+                          const nm = keyedNameRe.exec(chunkStr);
+                          keyedNameRe.lastIndex = 0;
+                          if (nm && nm[1]) {
+                            const cn = unescapeUnicode(nm[1]).replace(/\s+/g, ' ').trim();
+                            const badNextFNameRe = /^(?:Meta|Muse|Hark|Cue|Manus|Doubao|ChatGPT|User|Account|Accounts\s*Center|Settings|Profile|Home|Chat|Loading|Unknown|Privacy|Terms|Help|Avatar|待登录账号|已登录账号|通用|设置)$/i;
+                            const codeIdRe = /(?:Query|Mutation|Fragment|Subscription|Controller|Component|Module|Action|Screen|Route|Dialog|Modal)$/;
+                            if (cn.length >= 2 && cn.length <= 60 && !/@|https?:\/\/|^\d+$/.test(cn) && !badNextFNameRe.test(cn) && !codeIdRe.test(cn)) {
+                              window.__maamNextFName = cn;
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                } catch (_) {}
                 const candidates = [];
                 if (window.__maamApiEmail) candidates.push(window.__maamApiEmail);
                 document.querySelectorAll('[data-email],[aria-label*="@"],[title*="@"],a[href^="mailto:"]').forEach((el) => {
@@ -847,11 +999,11 @@ class AccountWebActivity : AppCompatActivity() {
                     }
                   }
                 } catch (_) {}
-                appendRawEmails(bodyText, candidates);
+                if (!hasChatComposer) appendRawEmails(bodyText, candidates);
                 const extractAvatar = () => {
                   const list = document.querySelectorAll('[data-hatch-media-owner="avatar-layer"], [data-hatch-avatar-host] img, [data-hatch-avatar-host] video, [class*="hatch-avatar"] img, [class*="avatar" i] img');
                   for (const el of list) {
-                    if (el.closest && el.closest('.landing-rebus-avatar-slot')) continue;
+                    if (el.closest && el.closest('.landing-rebus-avatar-slot, article, figure, [role="log"], [data-message-id], [data-message-author-role], [class*="message-bubble" i], [data-testid*="message" i]')) continue;
                     const r = el.getBoundingClientRect();
                     if (r.width < 16 || r.height < 16 || r.width > 520) continue;
                     try {
@@ -1069,15 +1221,33 @@ class AccountWebActivity : AppCompatActivity() {
                   }
                 }
                 const av = extractAvatar();
-                for (const c of candidates) {
-                  const clean = c.toLowerCase();
-                  if (!bad.test(clean) && !clean.endsWith('@example.com') && !clean.endsWith('@sentry.io')) {
-                    return JSON.stringify({ auth: true, loggedOut: false, typed, email: clean, avatar: av, quotaText: qText, quotaPct: qPct, quotaDetail: qDetailStr });
+                const displayName = (window.__maamApiName || window.__maamNextFName || '').trim();
+                const isMuseHost = host === 'muse.ai' || host.endsWith('.muse.ai');
+                const badAgentRe = /^(?:Meta|Muse|Hark|Button|Settings|Profile|Account|User|Avatar|Loading|Unknown|Hatch|Home|Chat|New Chat|Log in|Sign up|待登录账号|已登录账号|通用|设置|空闲中?|待命|在线|已连接|工作中|思考中|已休眠|休眠中?|忙碌|预热中|聊天|通话|邀请|批准记录)$/i;
+                const taskPhraseRe = /(?:预定任务|智能体功能导览|查看所有|任务导览|^每天|^每周|^每月|^定时|^提醒|^任务\s*\d|^(?:正在|努力|仍在|即将|准备|开始|重新)|^(?:预热|连接|重连|启动|初始化|唤醒|加载|思考|工作|搜索|检索|回复|输入|生成|处理|准备|发送|待命|空闲|休眠|同步|刷新|等待|执行|运行|分析|读取|解析|查询)中$)/i;
+                const validAgent = (raw) => {
+                  const s = unescapeUnicode(raw || '').replace(/\s+/g, ' ').trim();
+                  if (!s || s.length > 40 || s.includes('@') || /^https?:\/\//i.test(s) || /^\d+$/.test(s) || badAgentRe.test(s) || taskPhraseRe.test(s)) return '';
+                  if (/^(?:[(（]\d+\+?[)）]\s*)?(?:聊天|chats?)(?:\s*[(（]\d+\+?[)）])?$/i.test(s) || /[，。！？：；、,.!?:;\n\r]/.test(s)) return '';
+                  return s;
+                };
+                let agentName = validAgent(window.__maamAgentName || '');
+                if (isMuseHost && !agentName) {
+                  for (const el of document.querySelectorAll('[data-testid*="hatch-name" i], [data-testid*="companion-name" i], [data-testid*="agent-name" i], [data-testid*="muse-name" i], [class*="hatch-name" i], [class*="companion-name" i]')) {
+                    if (el.closest && el.closest('article, figure, [role="log"], [data-message-id]')) continue;
+                    const cand = validAgent(el.innerText || el.textContent || '');
+                    if (cand) { agentName = cand; break; }
+                  }
+                  if (!agentName && hasChatComposer) {
+                    const mTitle = /^(?:[(（]\d+\+?[)）]\s*)?(?:聊天|chats?)(?:\s*[—–]\s*|\s+[|·-]\s+)([^—–|·\r\n]+?)(?:\s+[—–-]\s+Muse)?$/i.exec((document.title || '').trim());
+                    if (mTitle) agentName = validAgent(mTitle[1]);
                   }
                 }
-                return JSON.stringify({ auth: true, loggedOut: false, typed, email: '', avatar: av, quotaText: qText, quotaPct: qPct, quotaDetail: qDetailStr });
+                const cleanEmails = candidates.map((c) => String(c).toLowerCase()).filter((clean) => !bad.test(clean) && !clean.endsWith('@example.com') && !clean.endsWith('@sentry.io'));
+                const foundEmail = cleanEmails.find((e) => !providerMail.test(e)) || cleanEmails[0] || '';
+                return JSON.stringify({ auth: true, loggedOut: false, typed, email: foundEmail, displayName, agentName, avatar: av, quotaText: qText, quotaPct: qPct, quotaDetail: qDetailStr });
               } catch (_) {
-                return JSON.stringify({ auth: false, loggedOut: false, typed: '', email: '' });
+                return JSON.stringify({ auth: false, loggedOut: false, typed: '', email: '', displayName: '', agentName: '' });
               }
             })()
         """
@@ -1134,11 +1304,15 @@ class AccountWebActivity : AppCompatActivity() {
         super.onResume()
         val spec = currentSpec
         val proxyRaw = spec?.proxyUrl?.trim().orEmpty()
+        if (proxyRaw.isNotEmpty() && proxyOverridePending) {
+            return
+        }
         if (proxyRaw.isNotEmpty() && !proxyOverrideApplied) {
             applyAndroidProxyIfNeeded(
                 proxyUrl = proxyRaw,
                 onReady = {
                     if (isDestroyed || isFinishing || currentSpec !== spec) return@applyAndroidProxyIfNeeded
+                    if (!lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)) return@applyAndroidProxyIfNeeded
                     mainWebView?.onResume()
                     popupWebView?.onResume()
                     if (mainInputEnabled) spec?.let(::startIdentityProbeLoop)
@@ -1731,13 +1905,23 @@ class AccountWebActivity : AppCompatActivity() {
                 proxyUrl = spec.proxyUrl,
                 onReady = {
                     if (isDestroyed || isFinishing || currentSpec !== spec) return@applyAndroidProxyIfNeeded
+                    val isResumed = lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)
                     if (restoredUrl == null) {
                         created.loadUrl(spec.entryUrl)
+                        if (isResumed) {
+                            created.onResume()
+                            popupWebView?.onResume()
+                            if (mainInputEnabled) startIdentityProbeLoop(spec)
+                        }
                     } else {
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                             created.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
                         }
-                        created.onResume()
+                        if (isResumed) {
+                            created.onResume()
+                            popupWebView?.onResume()
+                            if (mainInputEnabled) startIdentityProbeLoop(spec)
+                        }
                         spec.timezoneInitScript?.takeIf { it.isNotBlank() }?.let { tzScript ->
                             created.evaluateJavascript(tzScript, null)
                         }
@@ -1810,6 +1994,7 @@ class AccountWebActivity : AppCompatActivity() {
             return
         }
         val executor = java.util.concurrent.Executor { r -> uiHandler.post(r) }
+        val hadPrevOverride = proxyOverrideApplied
         try {
             if (cleaned.isNotEmpty()) {
                 if (!isSupportedAndroidProxyRule(cleaned)) {
@@ -1829,16 +2014,39 @@ class AccountWebActivity : AppCompatActivity() {
                     .addBypassRule("tauri.localhost")
                     .addBypassRule("*.localhost")
                     .build()
-                proxyOverrideApplied = true
-                ProxyController.getInstance().setProxyOverride(cfg, executor) { onReady() }
-            } else if (proxyOverrideApplied) {
-                proxyOverrideApplied = false
-                ProxyController.getInstance().clearProxyOverride(executor) { onReady() }
+                val gen = ++proxyOverrideGeneration
+                proxyOverridePending = true
+                ProxyController.getInstance().setProxyOverride(cfg, executor) {
+                    if (isDestroyed || isFinishing) {
+                        runCatching { ProxyController.getInstance().clearProxyOverride({ it.run() }, {}) }
+                        return@setProxyOverride
+                    }
+                    if (gen != proxyOverrideGeneration) return@setProxyOverride
+                    proxyOverridePending = false
+                    proxyOverrideApplied = true
+                    onReady()
+                }
+            } else if (proxyOverrideApplied || proxyOverridePending) {
+                val gen = ++proxyOverrideGeneration
+                proxyOverridePending = true
+                ProxyController.getInstance().clearProxyOverride(executor) {
+                    if (gen != proxyOverrideGeneration) return@clearProxyOverride
+                    proxyOverridePending = false
+                    proxyOverrideApplied = false
+                    onReady()
+                }
             } else {
                 onReady()
             }
         } catch (t: Throwable) {
-            proxyOverrideApplied = false
+            proxyOverrideGeneration += 1
+            proxyOverridePending = false
+            if (hadPrevOverride) {
+                proxyOverrideApplied = true
+                clearAndroidProxyOverride()
+            } else {
+                proxyOverrideApplied = false
+            }
             if (cleaned.isNotEmpty()) {
                 val detail = t.message ?: t.javaClass.simpleName
                 onError(
@@ -1854,10 +2062,13 @@ class AccountWebActivity : AppCompatActivity() {
     }
 
     private fun clearAndroidProxyOverride() {
-        if (!proxyOverrideApplied || !WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) {
+        proxyOverrideGeneration += 1
+        if ((!proxyOverrideApplied && !proxyOverridePending) || !WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) {
+            proxyOverridePending = false
             return
         }
         proxyOverrideApplied = false
+        proxyOverridePending = false
         try {
             ProxyController.getInstance().clearProxyOverride({ it.run() }, {})
         } catch (_: Throwable) {
@@ -2027,6 +2238,8 @@ class AccountWebActivity : AppCompatActivity() {
         val loggedOut: Boolean,
         val typed: String,
         val email: String,
+        val displayName: String,
+        val agentName: String,
         val avatar: String,
         val quotaText: String,
         val quotaPct: Int?,
@@ -2034,7 +2247,7 @@ class AccountWebActivity : AppCompatActivity() {
     )
 
     private fun buildProbeScript(spec: AndroidAccountSessionSpec): String {
-        val isCustom = spec.providerId != "muse" && spec.providerId != "hark"
+        val isCustom = spec.providerId !in setOf("muse", "hark", "cue", "xiaodou", "dot")
         if (!isCustom) return IDENTITY_PROBE_SCRIPT
         val customHost = runCatching { Uri.parse(spec.entryUrl).host?.lowercase().orEmpty() }.getOrDefault("")
         return "window.__maamIsCustom = true; window.__maamCustomHost = ${JSONObject.quote(customHost)};\n$IDENTITY_PROBE_SCRIPT"
@@ -2087,7 +2300,9 @@ class AccountWebActivity : AppCompatActivity() {
                     }
                     val parsed = parseProbeOutput(raw)
                     if (parsed != null) {
-                        if (parsed.typed.isNotEmpty()) {
+                        if (parsed.email.isNotEmpty() && !parsed.auth) {
+                            capturedIdentityHint = parsed.email
+                        } else if (parsed.typed.isNotEmpty()) {
                             capturedIdentityHint = parsed.typed
                         }
                         if (parsed.auth) {
@@ -2098,6 +2313,8 @@ class AccountWebActivity : AppCompatActivity() {
                             AccountSessionCoordinator.emitIdentityDetected(
                                 spec,
                                 resolved,
+                                parsed.displayName.ifEmpty { null },
+                                parsed.agentName.ifEmpty { null },
                                 parsed.avatar.ifEmpty { null },
                                 parsed.quotaText.ifEmpty { null },
                                 parsed.quotaPct,
@@ -2140,6 +2357,8 @@ class AccountWebActivity : AppCompatActivity() {
                 loggedOut = obj.optBoolean("loggedOut", false),
                 typed = obj.optString("typed", ""),
                 email = obj.optString("email", ""),
+                displayName = obj.optString("displayName", ""),
+                agentName = obj.optString("agentName", ""),
                 avatar = obj.optString("avatar", ""),
                 quotaText = obj.optString("quotaText", ""),
                 quotaPct = if (pctRaw in 0..100) pctRaw else null,
@@ -2269,20 +2488,36 @@ class AccountWebActivity : AppCompatActivity() {
                 }
             }
             if (!isPopup && WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+                val hookOrigins = mutableSetOf(
+                    "https://muse.ai",
+                    "https://*.muse.ai",
+                    "https://app.hark.com",
+                    "https://*.hark.com",
+                    "https://cue.im",
+                    "https://*.cue.im",
+                    "https://manus.im",
+                    "https://*.manus.im",
+                    "https://doubao.com",
+                    "https://*.doubao.com",
+                    "https://chatgpt.com",
+                    "https://*.chatgpt.com",
+                )
+                val isCustomSpec = spec.providerId !in setOf("muse", "hark", "cue", "xiaodou", "dot")
+                val hookScript = if (isCustomSpec) {
+                    val cHost = runCatching { Uri.parse(spec.entryUrl).host?.lowercase().orEmpty() }.getOrDefault("")
+                    if (cHost.isNotEmpty()) {
+                        hookOrigins.add("https://$cHost")
+                        hookOrigins.add("https://*.$cHost")
+                    }
+                    "window.__maamIsCustom = true; window.__maamCustomHost = ${JSONObject.quote(cHost)};\n$QUOTA_HOOK_INIT_SCRIPT"
+                } else {
+                    QUOTA_HOOK_INIT_SCRIPT
+                }
                 runCatching {
                     WebViewCompat.addDocumentStartJavaScript(
                         wv,
-                        QUOTA_HOOK_INIT_SCRIPT,
-                        setOf(
-                            "https://muse.ai",
-                            "https://*.muse.ai",
-                            "https://app.hark.com",
-                            "https://*.hark.com",
-                            "https://cue.im",
-                            "https://*.cue.im",
-                            "https://manus.im",
-                            "https://*.manus.im",
-                        ),
+                        hookScript,
+                        hookOrigins,
                     )
                 }
             }
@@ -2483,7 +2718,18 @@ class AccountWebActivity : AppCompatActivity() {
         refererUrl: String?,
         profileCookieManager: android.webkit.CookieManager?,
     ) {
+        val hasExplicitProxy = !spec.proxyUrl.isNullOrBlank()
         val downloadProxy = resolveJavaNetProxy(spec.proxyUrl)
+        if (hasExplicitProxy && downloadProxy == null) {
+            onDownloadFailed(
+                sessionGen,
+                AccountSessionLanguage.text(
+                    "下载代理配置无效，已阻止直连",
+                    "Invalid download proxy configuration; blocked direct download",
+                ),
+            )
+            return
+        }
         showDownloadStatus(
             AccountSessionLanguage.text("正在下载：$initialName…", "Downloading $initialName…"),
             canOpen = false, showDir = false, isError = false, autoHide = false,

@@ -9,6 +9,7 @@ import android.view.ViewGroup
 import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.TextView
+import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
@@ -125,6 +126,15 @@ class QrScannerActivity : AppCompatActivity() {
                 }
             }
         })
+
+        onBackPressedDispatcher.addCallback(
+            this,
+            object : OnBackPressedCallback(true) {
+                override fun handleOnBackPressed() {
+                    finishWith(null, true, null)
+                }
+            },
+        )
     }
 
     override fun onResume() {
@@ -141,9 +151,12 @@ class QrScannerActivity : AppCompatActivity() {
         super.onPause()
     }
 
-    @Deprecated("Deprecated in Java")
-    override fun onBackPressed() {
-        finishWith(null, true, null)
+    override fun onDestroy() {
+        if (!finished && isFinishing) {
+            finished = true
+            QrScannerBridge.complete(null, true, null)
+        }
+        super.onDestroy()
     }
 
     private fun finishWith(content: String?, cancelled: Boolean, error: String?) {
