@@ -2715,16 +2715,26 @@ impl SessionManager {
 
     let mut listener_opt: Option<(tokio::net::TcpListener, u16)> = None;
     let mut last_bind_err = String::new();
-    for port in crate::protocol_dot::DOT_OAUTH_PORTS {
-      match tokio::net::TcpListener::bind(("127.0.0.1", port)).await {
-        Ok(l) => {
-          listener_opt = Some((l, port));
-          break;
-        }
-        Err(e) => {
-          last_bind_err = format!("127.0.0.1:{port}: {e}");
+    for attempt in 0..8 {
+      let mut any_addr_in_use = false;
+      for port in crate::protocol_dot::DOT_OAUTH_PORTS {
+        match tokio::net::TcpListener::bind(("127.0.0.1", port)).await {
+          Ok(l) => {
+            listener_opt = Some((l, port));
+            break;
+          }
+          Err(e) => {
+            if e.kind() == std::io::ErrorKind::AddrInUse {
+              any_addr_in_use = true;
+            }
+            last_bind_err = format!("127.0.0.1:{port}: {e}");
+          }
         }
       }
+      if listener_opt.is_some() || !any_addr_in_use || attempt == 7 {
+        break;
+      }
+      tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
     let (listener, port) = listener_opt.ok_or_else(|| {
       format!("无法监听本机 OAuth 回调端口 (1455/1457)，请先关闭占用端口的程序（如 Codex CLI）后重试：{last_bind_err}")
@@ -2846,6 +2856,12 @@ impl SessionManager {
           );
           let _ = stream.write_all(resp.as_bytes()).await;
           let _ = stream.shutdown().await;
+          {
+            let mut guard = mgr_task.dot_oauth_pending.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.as_ref().is_some_and(|p| p.uuid == uuid_task && p.state == expected_state) {
+              *guard = None;
+            }
+          }
           let mut locked = mgr_task.inner.lock().await;
           if locked.dot_browser_waiting_uuid.as_deref() == Some(uuid_task.as_str()) {
             locked.dot_browser_waiting_uuid = None;
@@ -2925,6 +2941,12 @@ impl SessionManager {
             );
             let _ = stream.write_all(resp.as_bytes()).await;
             let _ = stream.shutdown().await;
+            {
+              let mut guard = mgr_task.dot_oauth_pending.lock().unwrap_or_else(|e| e.into_inner());
+              if guard.as_ref().is_some_and(|p| p.uuid == uuid_task && p.state == expected_state) {
+                *guard = None;
+              }
+            }
             let mut locked = mgr_task.inner.lock().await;
             if locked.dot_browser_waiting_uuid.as_deref() == Some(uuid_task.as_str()) {
               locked.dot_browser_waiting_uuid = None;
@@ -2940,18 +2962,36 @@ impl SessionManager {
       }
     });
 
-    #[cfg(desktop)]
-    {
-      let open_url = auth_url.clone();
-      tokio::task::spawn_blocking(move || platform::open_external_browser(&open_url))
-        .await
-        .map_err(|e| format!("拉起系统浏览器失败: {e}"))??;
-    }
-    #[cfg(mobile)]
-    {
-      if let Err(err) = platform::mobile::open_external_url(app, &auth_url).await {
-        return Err(err);
+    let open_res: Result<(), String> = {
+      #[cfg(desktop)]
+      {
+        let open_url = auth_url.clone();
+        match tokio::task::spawn_blocking(move || platform::open_external_browser(&open_url)).await {
+          Ok(res) => res,
+          Err(e) => Err(format!("拉起系统浏览器失败: {e}")),
+        }
       }
+      #[cfg(mobile)]
+      {
+        platform::mobile::open_external_url(app, &auth_url).await
+      }
+    };
+    if let Err(err) = open_res {
+      self.cancel_pending_dot_oauth_for_uuid(&uuid);
+      let snap_opt = {
+        let mut locked = self.inner.lock().await;
+        if locked.dot_browser_waiting_uuid.as_deref() == Some(uuid.as_str()) {
+          locked.dot_browser_waiting_uuid = None;
+          locked.dot_oauth_authorize_url = None;
+          Some(Self::snapshot_from_locked(&locked))
+        } else {
+          None
+        }
+      };
+      if let Some(snap) = snap_opt {
+        self.emit_snapshot(app, &snap);
+      }
+      return Err(err);
     }
 
     Ok(self.get_snapshot().await)

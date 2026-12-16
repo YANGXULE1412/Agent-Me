@@ -363,12 +363,22 @@ final class AccountSessionCoordinator {
   }
 
   func emitSessionFailed(spec: MobileAccountSessionSpec, reason: String) {
-    sendEvent(switchSeq: spec.switchSeq, viewInstanceId: spec.viewInstanceId, [
+    lock.lock()
+    let valid = activeSpec != nil
+      && latestSwitchSeq == spec.switchSeq
+      && activeSpec?.switchSeq == spec.switchSeq
+      && activeSpec?.viewInstanceId == spec.viewInstanceId
+    let ch = valid ? eventChannel : nil
+    if valid {
+      activeSpec = nil
+    }
+    lock.unlock()
+    ch?.send(.dictionary([
       "kind": "sessionFailed",
       "switchSeq": spec.switchSeq,
       "viewInstanceId": spec.viewInstanceId,
       "reason": reason,
-    ])
+    ]))
   }
 
   func emitExternalAuthUnavailable(spec: MobileAccountSessionSpec, reason: String, url: String? = nil) {
@@ -457,10 +467,28 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
     fatalError("init(coder:) has not been implemented")
   }
 
+  private var pendingDismissOnAppear = false
+
   override func viewDidLoad() {
     super.viewDidLoad()
     setupUI()
     bindSessionSpec(currentSpec)
+  }
+
+  override func viewDidAppear(_ animated: Bool) {
+    super.viewDidAppear(animated)
+    if pendingDismissOnAppear {
+      pendingDismissOnAppear = false
+      dismiss(animated: true)
+    }
+  }
+
+  private func dismissSafely() {
+    if isBeingPresented || view.window == nil {
+      pendingDismissOnAppear = true
+    } else {
+      dismiss(animated: true)
+    }
   }
 
   override func didReceiveMemoryWarning() {
@@ -601,6 +629,7 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
     nextRoutineProbe = 0
     committedSent = false
     failedBeforeCommit = false
+    pendingDismissOnAppear = false
     consecutiveLoggedOutCount = 0
     capturedTypedIdentity = ""
     staleResetDone = false
@@ -620,7 +649,7 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
         spec: spec,
         reason: AccountSessionLanguage.text("iOS 多资料隔离初始化失败", "Failed to initialize iOS isolated profile")
       )
-      dismiss(animated: true)
+      dismissSafely()
       return
     }
 
@@ -635,7 +664,7 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
             spec: spec,
             reason: AccountSessionLanguage.text("账号代理配置无效，已阻止加载页面", "Invalid account proxy configuration; blocked navigation")
           )
-          dismiss(animated: true)
+          dismissSafely()
           return
         }
       } else {
@@ -648,7 +677,7 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
           spec: spec,
           reason: AccountSessionLanguage.text("iOS 17 以下系统不支持独立账号代理，已阻止加载页面", "iOS < 17 does not support per-account proxy; blocked navigation")
         )
-        dismiss(animated: true)
+        dismissSafely()
         return
       }
       dataStore = WKWebsiteDataStore.nonPersistent()
@@ -749,7 +778,7 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
     closePopupWebView()
     mainWebView?.stopLoading()
     if presentingViewController != nil {
-      dismiss(animated: true)
+      dismissSafely()
     }
   }
 
@@ -1113,6 +1142,8 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
           }
           self.hasConfirmedAuth = false
         }
+      } else {
+        self.consecutiveLoggedOutCount = 0
       }
     }
   }

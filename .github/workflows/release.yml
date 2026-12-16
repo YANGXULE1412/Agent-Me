@@ -290,6 +290,7 @@ jobs:
           save-if: ${{ github.ref_type == 'branch' }}
       - run: npm ci
       - run: npm run tauri -- android init --ci --skip-targets-install
+      - run: node scripts/sync-android-resources.mjs
       - name: Harden Android Gradle repositories
         run: |
           if [ -f src-tauri/gen/android/buildSrc/build.gradle.kts ] && ! grep -q "mavenCentral" src-tauri/gen/android/buildSrc/build.gradle.kts; then
@@ -467,6 +468,7 @@ jobs:
           path: ${{ runner.temp }}/artifacts/ios
       - name: Prepare release assets and latest.json
         env:
+          GH_TOKEN: ${{ github.token }}
           BUILT_MACOS: ${{ needs.macos_universal.result == 'success' && '1' || '0' }}
           BUILT_WINDOWS: ${{ needs.windows.result == 'success' && '1' || '0' }}
           BUILT_ANDROID: ${{ needs.android.result == 'success' && '1' || '0' }}
@@ -487,11 +489,26 @@ jobs:
 
           base_url="https://github.com/${GITHUB_REPOSITORY}/releases/download/${tag}"
           platforms_json="{}"
-          if [ -f updates/latest.json ]; then
-            existing_ver=$(jq -r '.version // ""' updates/latest.json 2>/dev/null || echo "")
+          seed_platforms_from_json() {
+            raw="$1"
+            [ -n "$raw" ] || return 1
+            existing_ver=$(printf '%s' "$raw" | jq -r '.version // ""' 2>/dev/null || echo "")
             if [ "$existing_ver" = "$version" ]; then
-              platforms_json=$(jq -c '.platforms // {}' updates/latest.json 2>/dev/null || echo "{}")
+              platforms_json=$(printf '%s' "$raw" | jq -c '.platforms // {}' 2>/dev/null || echo "{}")
+              return 0
             fi
+            return 1
+          }
+          if [ "$platforms_json" = "{}" ]; then
+            rel_latest=$(gh release download "$tag" -p latest.json -O - 2>/dev/null || true)
+            seed_platforms_from_json "$rel_latest" || true
+          fi
+          if [ "$platforms_json" = "{}" ]; then
+            main_latest=$(gh api "repos/${GITHUB_REPOSITORY}/contents/updates/latest.json?ref=main" --jq '.content' 2>/dev/null | base64 -d 2>/dev/null || true)
+            seed_platforms_from_json "$main_latest" || true
+          fi
+          if [ "$platforms_json" = "{}" ] && [ -f updates/latest.json ]; then
+            seed_platforms_from_json "$(cat updates/latest.json 2>/dev/null || true)" || true
           fi
 
           if [ "$BUILT_MACOS" = "1" ]; then

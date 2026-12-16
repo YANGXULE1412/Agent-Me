@@ -1006,7 +1006,7 @@ struct MuseNoiseConn {
   recv_nonce: u64,
   assemblies: HashMap<u64, HashMap<usize, Vec<u8>>>,
   next_stream_id: u64,
-  sub_line_buf: String,
+  sub_line_buf: Vec<u8>,
   queued_sub_lines: VecDeque<String>,
   ended_stream_ids: HashSet<u64>,
   subscribed: bool,
@@ -1516,18 +1516,22 @@ impl MuseNoiseConn {
     if bytes.is_empty() {
       return;
     }
-    self.sub_line_buf.push_str(&String::from_utf8_lossy(bytes));
-    while let Some(pos) = self.sub_line_buf.find('\n') {
-      let line: String = self.sub_line_buf.drain(..=pos).collect();
-      let trimmed = line.trim();
+    self.sub_line_buf.extend_from_slice(bytes);
+    while let Some(pos) = self.sub_line_buf.iter().position(|&b| b == b'\n') {
+      let line_bytes: Vec<u8> = self.sub_line_buf.drain(..=pos).collect();
+      let decoded = String::from_utf8_lossy(&line_bytes);
+      let trimmed = decoded.trim();
       if !trimmed.is_empty() {
         self.queued_sub_lines.push_back(trimmed.to_string());
       }
     }
-    let trimmed = self.sub_line_buf.trim();
-    if !trimmed.is_empty() && trimmed.ends_with('}') && serde_json::from_str::<Value>(trimmed).is_ok() {
-      let whole = std::mem::take(&mut self.sub_line_buf);
-      self.queued_sub_lines.push_back(whole.trim().to_string());
+    if let Ok(decoded) = std::str::from_utf8(&self.sub_line_buf) {
+      let trimmed = decoded.trim();
+      if !trimmed.is_empty() && trimmed.ends_with('}') && serde_json::from_str::<Value>(trimmed).is_ok() {
+        let line = trimmed.to_string();
+        self.sub_line_buf.clear();
+        self.queued_sub_lines.push_back(line);
+      }
     }
   }
 
@@ -1545,14 +1549,13 @@ impl MuseNoiseConn {
         }
         Ok(MuseStreamEvent::Response {
           stream_id,
-          body,
+          body: _,
           end_body,
           ..
         }) => {
           if end_body {
             self.ended_stream_ids.insert(stream_id);
           }
-          self.push_sub_bytes(&body);
         }
         Ok(MuseStreamEvent::BodyChunk {
           stream_id,
@@ -1562,7 +1565,9 @@ impl MuseNoiseConn {
           if end_body {
             self.ended_stream_ids.insert(stream_id);
           }
-          self.push_sub_bytes(&data);
+          if stream_id == 1 {
+            self.push_sub_bytes(&data);
+          }
         }
         Ok(MuseStreamEvent::Reset { stream_id: 1, .. }) | Err(_) => break,
         Ok(MuseStreamEvent::Reset { stream_id, .. }) => {
@@ -1615,7 +1620,9 @@ impl MuseNoiseConn {
             if end_body {
               self.ended_stream_ids.insert(stream_id);
             }
-            self.push_sub_bytes(&body);
+            if stream_id == 1 {
+              self.push_sub_bytes(&body);
+            }
           }
         }
         MuseStreamEvent::BodyChunk {
@@ -1632,7 +1639,9 @@ impl MuseNoiseConn {
             if end_body {
               self.ended_stream_ids.insert(stream_id);
             }
-            self.push_sub_bytes(&data);
+            if stream_id == 1 {
+              self.push_sub_bytes(&data);
+            }
           }
         }
         MuseStreamEvent::Reset {
@@ -2288,7 +2297,7 @@ async fn connect_muse_noise(
     recv_nonce: 0,
     assemblies: HashMap::new(),
     next_stream_id: 2,
-    sub_line_buf: String::new(),
+    sub_line_buf: Vec::new(),
     queued_sub_lines: VecDeque::new(),
     ended_stream_ids: HashSet::new(),
     subscribed: false,
@@ -2421,7 +2430,9 @@ impl MuseExtensionNoiseConn {
           if end_body {
             self.inner.ended_stream_ids.insert(stream_id);
           }
-          self.inner.push_sub_bytes(&body);
+          if stream_id == 1 {
+            self.inner.push_sub_bytes(&body);
+          }
         }
         Ok(MuseStreamEvent::BodyChunk {
           stream_id,
@@ -2431,7 +2442,9 @@ impl MuseExtensionNoiseConn {
           if end_body {
             self.inner.ended_stream_ids.insert(stream_id);
           }
-          self.inner.push_sub_bytes(&data);
+          if stream_id == 1 {
+            self.inner.push_sub_bytes(&data);
+          }
         }
         Ok(MuseStreamEvent::Reset {
           stream_id: 1,
@@ -2473,7 +2486,9 @@ impl MuseExtensionNoiseConn {
           if end_body {
             self.inner.ended_stream_ids.insert(stream_id);
           }
-          self.inner.push_sub_bytes(&body);
+          if stream_id == 1 {
+            self.inner.push_sub_bytes(&body);
+          }
         }
         Ok(MuseStreamEvent::BodyChunk {
           stream_id,
@@ -2483,7 +2498,9 @@ impl MuseExtensionNoiseConn {
           if end_body {
             self.inner.ended_stream_ids.insert(stream_id);
           }
-          self.inner.push_sub_bytes(&data);
+          if stream_id == 1 {
+            self.inner.push_sub_bytes(&data);
+          }
         }
         Ok(MuseStreamEvent::Reset {
           stream_id: 1,
@@ -6039,7 +6056,7 @@ mod tests {
       recv_nonce: 0,
       assemblies: HashMap::new(),
       next_stream_id: 2,
-      sub_line_buf: String::new(),
+      sub_line_buf: Vec::new(),
       queued_sub_lines: VecDeque::new(),
       ended_stream_ids: HashSet::new(),
       subscribed: true,

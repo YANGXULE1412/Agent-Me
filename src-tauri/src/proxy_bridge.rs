@@ -2,20 +2,57 @@ use base64::Engine as _;
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::RwLock;
+use tokio::sync::{watch, RwLock};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const POOL_FAILOVER_CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
 const MAX_HEADER_BYTES: usize = 32 * 1024;
 const POOL_FAIL_THRESHOLD: u8 = 2;
 const POOL_COOLDOWN: Duration = Duration::from_secs(120);
+const MAX_BRIDGE_MAP_ENTRIES: usize = 128;
 
-static BRIDGE_MAP: OnceLock<Mutex<HashMap<String, url::Url>>> = OnceLock::new();
+struct CachedBridge {
+  local_url: url::Url,
+  last_activity_seq: Arc<AtomicU64>,
+  active_conns: Arc<AtomicUsize>,
+  shutdown_tx: watch::Sender<bool>,
+}
+
+pub struct EphemeralProxyBridge {
+  local_url: url::Url,
+  shutdown_tx: Option<watch::Sender<bool>>,
+}
+
+impl EphemeralProxyBridge {
+  pub fn url(&self) -> &url::Url {
+    &self.local_url
+  }
+}
+
+impl Drop for EphemeralProxyBridge {
+  fn drop(&mut self) {
+    if let Some(tx) = self.shutdown_tx.take() {
+      let _ = tx.send(true);
+    }
+  }
+}
+
+struct ActiveConnGuard(Arc<AtomicUsize>);
+
+impl Drop for ActiveConnGuard {
+  fn drop(&mut self) {
+    self.0.fetch_sub(1, Ordering::Relaxed);
+  }
+}
+
+static BRIDGE_MAP: OnceLock<Mutex<HashMap<String, CachedBridge>>> = OnceLock::new();
+static BRIDGE_USE_SEQ: AtomicU64 = AtomicU64::new(1);
+static ROUTE_UPDATE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 fn register_bridge_listener(listener: std::net::TcpListener) -> Result<TcpListener, String> {
   // Register before publishing the address, including when called outside a Tokio task.
@@ -59,6 +96,7 @@ pub fn hash_pool_node_index(account_uuid: &str, len: usize) -> usize {
 #[derive(Debug, Clone)]
 pub struct PoolRouteState {
   route_revision: u64,
+  update_seq: u64,
   pub pool_id: String,
   pub proxies: Vec<url::Url>,
   pub pinned_index: usize,
@@ -85,6 +123,7 @@ impl PoolRouteState {
     };
     Self {
       route_revision: 0,
+      update_seq: 0,
       pool_id: pool_id.to_string(),
       fail_counts: vec![0; proxies.len()],
       cooldown_until: vec![None; proxies.len()],
@@ -287,9 +326,15 @@ impl PoolRouteState {
   }
 }
 
+#[derive(Debug, Clone)]
+struct ChainedUpstreamState {
+  seq: u64,
+  upstream: Option<url::Url>,
+}
+
 type PoolListenerEntry = (url::Url, Arc<RwLock<PoolRouteState>>, Arc<AtomicBool>);
 static POOL_ACCOUNT_MAP: OnceLock<Mutex<HashMap<String, PoolListenerEntry>>> = OnceLock::new();
-type ChainedListenerEntry = (url::Url, Arc<RwLock<Option<url::Url>>>);
+type ChainedListenerEntry = (url::Url, Arc<RwLock<ChainedUpstreamState>>);
 static CHAINED_ACCOUNT_MAP: OnceLock<Mutex<HashMap<String, ChainedListenerEntry>>> = OnceLock::new();
 
 pub fn get_account_active_pool_proxy(account_uuid: &str) -> Option<url::Url> {
@@ -316,8 +361,12 @@ pub fn resolve_chained_account_http_proxy(
   if let Some((local_url, upstream_lock)) = guard.get(account_uuid) {
     let url_clone = local_url.clone();
     let lock_clone = Arc::clone(upstream_lock);
+    let seq = ROUTE_UPDATE_SEQ.fetch_add(1, Ordering::SeqCst);
     let wrote = if let Ok(mut w) = lock_clone.try_write() {
-      *w = Some(upstream.clone());
+      if seq > w.seq {
+        w.seq = seq;
+        w.upstream = Some(upstream.clone());
+      }
       true
     } else {
       false
@@ -325,7 +374,10 @@ pub fn resolve_chained_account_http_proxy(
     if !wrote {
       tauri::async_runtime::spawn(async move {
         let mut w = lock_clone.write().await;
-        *w = Some(upstream);
+        if seq > w.seq {
+          w.seq = seq;
+          w.upstream = Some(upstream);
+        }
       });
     }
     return Ok(url_clone);
@@ -343,7 +395,11 @@ pub fn resolve_chained_account_http_proxy(
     .map_err(|e| format!("生成链式代理地址失败: {e}"))?;
 
   let listener = register_bridge_listener(std_listener)?;
-  let upstream_lock = Arc::new(RwLock::new(Some(upstream)));
+  let init_seq = ROUTE_UPDATE_SEQ.fetch_add(1, Ordering::SeqCst);
+  let upstream_lock = Arc::new(RwLock::new(ChainedUpstreamState {
+    seq: init_seq,
+    upstream: Some(upstream),
+  }));
   let upstream_for_task = Arc::clone(&upstream_lock);
   tauri::async_runtime::spawn(async move {
     loop {
@@ -363,7 +419,7 @@ pub fn sync_all_chained_account_upstreams(next_upstreams: &HashMap<String, url::
   let Some(map) = CHAINED_ACCOUNT_MAP.get() else {
     return;
   };
-  let entries: Vec<(String, Arc<RwLock<Option<url::Url>>>)> = {
+  let entries: Vec<(String, Arc<RwLock<ChainedUpstreamState>>)> = {
     let Ok(guard) = map.lock() else {
       return;
     };
@@ -372,10 +428,14 @@ pub fn sync_all_chained_account_upstreams(next_upstreams: &HashMap<String, url::
       .map(|(uuid, (_, lock))| (uuid.clone(), Arc::clone(lock)))
       .collect()
   };
+  let seq = ROUTE_UPDATE_SEQ.fetch_add(1, Ordering::SeqCst);
   for (uuid, lock) in entries {
     let next_val = next_upstreams.get(&uuid).cloned();
     let wrote = if let Ok(mut w) = lock.try_write() {
-      *w = next_val.clone();
+      if seq > w.seq {
+        w.seq = seq;
+        w.upstream = next_val.clone();
+      }
       true
     } else {
       false
@@ -383,7 +443,10 @@ pub fn sync_all_chained_account_upstreams(next_upstreams: &HashMap<String, url::
     if !wrote {
       tauri::async_runtime::spawn(async move {
         let mut w = lock.write().await;
-        *w = next_val;
+        if seq > w.seq {
+          w.seq = seq;
+          w.upstream = next_val;
+        }
       });
     }
   }
@@ -395,7 +458,7 @@ pub async fn sync_all_chained_account_upstreams_awaited(
   let Some(map) = CHAINED_ACCOUNT_MAP.get() else {
     return;
   };
-  let entries: Vec<(String, Arc<RwLock<Option<url::Url>>>)> = {
+  let entries: Vec<(String, Arc<RwLock<ChainedUpstreamState>>)> = {
     let Ok(guard) = map.lock() else {
       return;
     };
@@ -404,10 +467,14 @@ pub async fn sync_all_chained_account_upstreams_awaited(
       .map(|(uuid, (_, lock))| (uuid.clone(), Arc::clone(lock)))
       .collect()
   };
+  let seq = ROUTE_UPDATE_SEQ.fetch_add(1, Ordering::SeqCst);
   for (uuid, lock) in entries {
     let next_val = next_upstreams.get(&uuid).cloned();
     let mut w = lock.write().await;
-    *w = next_val;
+    if seq > w.seq {
+      w.seq = seq;
+      w.upstream = next_val;
+    }
   }
 }
 
@@ -439,22 +506,15 @@ pub fn resolve_pool_http_proxy(
   let map = POOL_ACCOUNT_MAP.get_or_init(|| Mutex::new(HashMap::new()));
   let mut guard = map.lock().map_err(|_| "代理池路由锁异常".to_string())?;
   if let Some((local_url, state_arc, dyn_flag)) = guard.get(account_uuid) {
-    dyn_flag.store(dynamic_rotating, Ordering::Relaxed);
     let url_clone = local_url.clone();
     let pid = pool_id.to_string();
     let uuid_owned = account_uuid.to_string();
+    let seq = ROUTE_UPDATE_SEQ.fetch_add(1, Ordering::SeqCst);
     match state_arc.try_write() {
-      Ok(mut w) => w.update_proxies(
-        Some(&uuid_owned),
-        &pid,
-        proxies,
-        Some(preferred_index),
-        dynamic_rotating,
-      ),
-      Err(_) => {
-        let state_clone = Arc::clone(state_arc);
-        tauri::async_runtime::spawn(async move {
-          let mut w = state_clone.write().await;
+      Ok(mut w) => {
+        if seq > w.update_seq {
+          w.update_seq = seq;
+          dyn_flag.store(dynamic_rotating, Ordering::Relaxed);
           w.update_proxies(
             Some(&uuid_owned),
             &pid,
@@ -462,6 +522,24 @@ pub fn resolve_pool_http_proxy(
             Some(preferred_index),
             dynamic_rotating,
           );
+        }
+      }
+      Err(_) => {
+        let state_clone = Arc::clone(state_arc);
+        let dyn_clone = Arc::clone(dyn_flag);
+        tauri::async_runtime::spawn(async move {
+          let mut w = state_clone.write().await;
+          if seq > w.update_seq {
+            w.update_seq = seq;
+            dyn_clone.store(dynamic_rotating, Ordering::Relaxed);
+            w.update_proxies(
+              Some(&uuid_owned),
+              &pid,
+              proxies,
+              Some(preferred_index),
+              dynamic_rotating,
+            );
+          }
         });
       }
     }
@@ -525,21 +603,14 @@ pub fn update_account_pool_route_if_present(
     };
     (Arc::clone(state_arc), Arc::clone(dyn_flag))
   };
-  dyn_flag.store(dynamic_rotating, Ordering::Relaxed);
   let pid = pool_id.to_string();
   let uuid_owned = account_uuid.to_string();
+  let seq = ROUTE_UPDATE_SEQ.fetch_add(1, Ordering::SeqCst);
   match state_arc.try_write() {
-    Ok(mut w) => w.update_proxies(
-      Some(&uuid_owned),
-      &pid,
-      proxies,
-      Some(preferred_index),
-      dynamic_rotating,
-    ),
-    Err(_) => {
-      let state_clone = Arc::clone(&state_arc);
-      tauri::async_runtime::spawn(async move {
-        let mut w = state_clone.write().await;
+    Ok(mut w) => {
+      if seq > w.update_seq {
+        w.update_seq = seq;
+        dyn_flag.store(dynamic_rotating, Ordering::Relaxed);
         w.update_proxies(
           Some(&uuid_owned),
           &pid,
@@ -547,6 +618,24 @@ pub fn update_account_pool_route_if_present(
           Some(preferred_index),
           dynamic_rotating,
         );
+      }
+    }
+    Err(_) => {
+      let state_clone = Arc::clone(&state_arc);
+      let dyn_clone = Arc::clone(&dyn_flag);
+      tauri::async_runtime::spawn(async move {
+        let mut w = state_clone.write().await;
+        if seq > w.update_seq {
+          w.update_seq = seq;
+          dyn_clone.store(dynamic_rotating, Ordering::Relaxed);
+          w.update_proxies(
+            Some(&uuid_owned),
+            &pid,
+            proxies,
+            Some(preferred_index),
+            dynamic_rotating,
+          );
+        }
       });
     }
   };
@@ -646,23 +735,30 @@ pub async fn sync_all_pool_and_account_routes_awaited(
     .map(|(pid, urls, dyn_rot)| (pid.as_str(), (urls.as_slice(), *dyn_rot)))
     .collect();
 
+  let seq = ROUTE_UPDATE_SEQ.fetch_add(1, Ordering::SeqCst);
   for (uuid, state_arc, dyn_flag) in entries {
     if let Some((pid, urls, pref, dyn_rot)) = acc_map.get(uuid.as_str()) {
-      dyn_flag.store(*dyn_rot, Ordering::Relaxed);
       let mut w = state_arc.write().await;
-      w.update_proxies(Some(&uuid), pid, urls.to_vec(), Some(*pref), *dyn_rot);
+      if seq > w.update_seq {
+        w.update_seq = seq;
+        dyn_flag.store(*dyn_rot, Ordering::Relaxed);
+        w.update_proxies(Some(&uuid), pid, urls.to_vec(), Some(*pref), *dyn_rot);
+      }
     } else {
       let mut w = state_arc.write().await;
-      let cur_pid = w.pool_id.clone();
-      if w.manual_pinned {
-        dyn_flag.store(false, Ordering::Relaxed);
-        w.update_proxies(Some(&uuid), &cur_pid, Vec::new(), Some(Some(0)), false);
-      } else if let Some((urls, dyn_rot)) = pool_map.get(cur_pid.as_str()) {
-        dyn_flag.store(*dyn_rot, Ordering::Relaxed);
-        w.update_proxies(None, &cur_pid, urls.to_vec(), None, *dyn_rot);
-      } else {
-        dyn_flag.store(false, Ordering::Relaxed);
-        w.update_proxies(None, &cur_pid, Vec::new(), None, false);
+      if seq > w.update_seq {
+        w.update_seq = seq;
+        let cur_pid = w.pool_id.clone();
+        if w.manual_pinned {
+          dyn_flag.store(false, Ordering::Relaxed);
+          w.update_proxies(Some(&uuid), &cur_pid, Vec::new(), Some(Some(0)), false);
+        } else if let Some((urls, dyn_rot)) = pool_map.get(cur_pid.as_str()) {
+          dyn_flag.store(*dyn_rot, Ordering::Relaxed);
+          w.update_proxies(None, &cur_pid, urls.to_vec(), None, *dyn_rot);
+        } else {
+          dyn_flag.store(false, Ordering::Relaxed);
+          w.update_proxies(None, &cur_pid, Vec::new(), None, false);
+        }
       }
     }
   }
@@ -686,6 +782,7 @@ pub fn sync_pool_routes_excluding(
   let Ok(guard) = map.lock() else {
     return;
   };
+  let seq = ROUTE_UPDATE_SEQ.fetch_add(1, Ordering::SeqCst);
   for (uuid, (_, state_arc, dyn_flag)) in guard.iter() {
     if exclude_uuids.contains(uuid.as_str()) {
       continue;
@@ -694,7 +791,8 @@ pub fn sync_pool_routes_excluding(
     let list = proxies.to_vec();
     match state_arc.try_write() {
       Ok(mut w) => {
-        if w.pool_id == pid && !w.manual_pinned {
+        if seq > w.update_seq && w.pool_id == pid && !w.manual_pinned {
+          w.update_seq = seq;
           dyn_flag.store(dynamic_rotating, Ordering::Relaxed);
           w.update_proxies(None, &pid, list, None, dynamic_rotating);
         }
@@ -704,7 +802,8 @@ pub fn sync_pool_routes_excluding(
         let dyn_clone = Arc::clone(dyn_flag);
         tauri::async_runtime::spawn(async move {
           let mut w = state_clone.write().await;
-          if w.pool_id == pid && !w.manual_pinned {
+          if seq > w.update_seq && w.pool_id == pid && !w.manual_pinned {
+            w.update_seq = seq;
             dyn_clone.store(dynamic_rotating, Ordering::Relaxed);
             w.update_proxies(None, &pid, list, None, dynamic_rotating);
           }
@@ -722,6 +821,52 @@ fn needs_local_bridge(proxy: &url::Url) -> bool {
   }
 }
 
+pub fn resolve_ephemeral_local_http_proxy(upstream: &url::Url) -> Result<EphemeralProxyBridge, String> {
+  if !needs_local_bridge(upstream) {
+    return Ok(EphemeralProxyBridge {
+      local_url: upstream.clone(),
+      shutdown_tx: None,
+    });
+  }
+
+  let std_listener = std::net::TcpListener::bind("127.0.0.1:0")
+    .map_err(|e| format!("启动临时本地代理转发失败: {e}"))?;
+  std_listener
+    .set_nonblocking(true)
+    .map_err(|e| format!("配置临时本地代理监听失败: {e}"))?;
+  let local_addr = std_listener
+    .local_addr()
+    .map_err(|e| format!("获取临时本地代理端口失败: {e}"))?;
+  let local_url = url::Url::parse(&format!("http://127.0.0.1:{}", local_addr.port()))
+    .map_err(|e| format!("生成临时本地代理地址失败: {e}"))?;
+
+  let listener = register_bridge_listener(std_listener)?;
+  let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+  let upstream_owned = upstream.clone();
+  tauri::async_runtime::spawn(async move {
+    loop {
+      tokio::select! {
+        res = shutdown_rx.changed() => {
+          if res.is_err() || *shutdown_rx.borrow() {
+            break;
+          }
+        }
+        stream = accept_bridge_client(|| listener.accept()) => {
+          let upstream_clone = upstream_owned.clone();
+          tauri::async_runtime::spawn(async move {
+            let _ = handle_client(stream, upstream_clone).await;
+          });
+        }
+      }
+    }
+  });
+
+  Ok(EphemeralProxyBridge {
+    local_url,
+    shutdown_tx: Some(shutdown_tx),
+  })
+}
+
 pub fn resolve_local_http_proxy(upstream: &url::Url) -> Result<url::Url, String> {
   if !needs_local_bridge(upstream) {
     return Ok(upstream.clone());
@@ -730,8 +875,10 @@ pub fn resolve_local_http_proxy(upstream: &url::Url) -> Result<url::Url, String>
   let key = upstream.as_str().to_string();
   let map = BRIDGE_MAP.get_or_init(|| Mutex::new(HashMap::new()));
   let mut guard = map.lock().map_err(|_| "代理桥接缓存锁异常".to_string())?;
-  if let Some(existing) = guard.get(&key) {
-    return Ok(existing.clone());
+  let use_seq = BRIDGE_USE_SEQ.fetch_add(1, Ordering::Relaxed);
+  if let Some(existing) = guard.get_mut(&key) {
+    existing.last_activity_seq.store(use_seq, Ordering::Relaxed);
+    return Ok(existing.local_url.clone());
   }
 
   let std_listener = std::net::TcpListener::bind("127.0.0.1:0")
@@ -746,18 +893,56 @@ pub fn resolve_local_http_proxy(upstream: &url::Url) -> Result<url::Url, String>
     .map_err(|e| format!("生成本地代理地址失败: {e}"))?;
 
   let listener = register_bridge_listener(std_listener)?;
+  let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+  let last_activity_seq = Arc::new(AtomicU64::new(use_seq));
+  let active_conns = Arc::new(AtomicUsize::new(0));
   let upstream_owned = upstream.clone();
+  let seq_for_task = Arc::clone(&last_activity_seq);
+  let active_for_task = Arc::clone(&active_conns);
   tauri::async_runtime::spawn(async move {
     loop {
-      let stream = accept_bridge_client(|| listener.accept()).await;
-      let upstream_clone = upstream_owned.clone();
-      tauri::async_runtime::spawn(async move {
-        let _ = handle_client(stream, upstream_clone).await;
-      });
+      tokio::select! {
+        res = shutdown_rx.changed() => {
+          if res.is_err() || *shutdown_rx.borrow() {
+            break;
+          }
+        }
+        stream = accept_bridge_client(|| listener.accept()) => {
+          seq_for_task.store(BRIDGE_USE_SEQ.fetch_add(1, Ordering::Relaxed), Ordering::Relaxed);
+          active_for_task.fetch_add(1, Ordering::Relaxed);
+          let conn_guard = ActiveConnGuard(Arc::clone(&active_for_task));
+          let upstream_clone = upstream_owned.clone();
+          tauri::async_runtime::spawn(async move {
+            let _conn_guard = conn_guard;
+            let _ = handle_client(stream, upstream_clone).await;
+          });
+        }
+      }
     }
   });
 
-  guard.insert(key, local_url.clone());
+  if guard.len() >= MAX_BRIDGE_MAP_ENTRIES {
+    if let Some(oldest_idle_key) = guard
+      .iter()
+      .filter(|(_, entry)| entry.active_conns.load(Ordering::Relaxed) == 0)
+      .min_by_key(|(_, entry)| entry.last_activity_seq.load(Ordering::Relaxed))
+      .map(|(k, _)| k.clone())
+    {
+      if let Some(evicted) = guard.remove(&oldest_idle_key) {
+        let _ = evicted.shutdown_tx.send(true);
+      }
+    }
+  }
+
+  guard.insert(
+    key,
+    CachedBridge {
+      local_url: local_url.clone(),
+      last_activity_seq,
+      active_conns,
+      shutdown_tx,
+    },
+  );
   Ok(local_url)
 }
 
@@ -1158,7 +1343,7 @@ async fn handle_client(mut client: TcpStream, upstream: url::Url) -> Result<(), 
 
 async fn handle_chained_client(
   mut client: TcpStream,
-  upstream_lock: Arc<RwLock<Option<url::Url>>>,
+  upstream_lock: Arc<RwLock<ChainedUpstreamState>>,
 ) -> Result<(), String> {
   let _ = client.set_nodelay(true);
   let (buf, head_end) = read_http_head(&mut client).await?;
@@ -1170,7 +1355,7 @@ async fn handle_chained_client(
   let version = parts.next().unwrap_or("HTTP/1.1");
   let extra_bytes = &buf[head_end..];
 
-  let upstream = { upstream_lock.read().await.clone() };
+  let upstream = { upstream_lock.read().await.upstream.clone() };
   let Some(upstream) = upstream else {
     let _ = client
       .write_all(b"HTTP/1.1 502 Bad Gateway\r\nX-Proxy-Chain-Error: upstream-unready\r\n\r\n")

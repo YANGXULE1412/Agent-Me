@@ -277,7 +277,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
     .allow_headers(Any)
     .expose_headers([axum::http::header::HeaderName::from_static("mcp-session-id")]);
 
-  Router::new()
+  let core_router = Router::new()
     .route("/health", get(health_handler))
     .route("/v1/auth/register", post(register_handler))
     .route("/v1/auth/login", post(login_handler))
@@ -295,6 +295,9 @@ pub fn build_router(state: Arc<AppState>) -> Router {
       "/v1/browser/device/register",
       post(browser_relay::register_browser_device_handler),
     )
+    .layer(DefaultBodyLimit::max(max_body));
+
+  let browser_relay_router = Router::new()
     .route("/browser/device/start", post(browser_relay::device_start_handler))
     .route("/browser/device/poll", post(browser_relay::device_poll_handler))
     .route("/browser/device/result", post(browser_relay::device_result_handler))
@@ -303,7 +306,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
     .route("/browser/mcp/:caller", post(browser_relay::muse_mcp_caller_handler))
     .route("/mcp", post(browser_relay::muse_mcp_handler))
     .route("/mcp/:caller", post(browser_relay::muse_mcp_caller_handler))
-    .layer(DefaultBodyLimit::max(max_body))
+    .layer(DefaultBodyLimit::max(96 * 1024));
+
+  core_router
+    .merge(browser_relay_router)
     .layer(cors)
     .with_state(state)
 }
@@ -648,25 +654,35 @@ async fn login_handler(
     Ok(u) => u,
     Err(resp) => return resp,
   };
+  let row: Option<(String, String)> = {
+    let conn = match state.db.lock() {
+      Ok(c) => c,
+      Err(_) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_lock", "服务繁忙"),
+    };
+    conn
+      .query_row(
+        "SELECT id, password_hash FROM users WHERE username = ?1",
+        params![username],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+      )
+      .optional()
+      .ok()
+      .flatten()
+  };
+  let Some((user_id, pwd_hash)) = row else {
+    return json_error(StatusCode::UNAUTHORIZED, "invalid_credentials", "用户名或密码错误");
+  };
+  let raw_password = req.password;
+  let verified = tokio::task::spawn_blocking(move || verify_password(&raw_password, &pwd_hash))
+    .await
+    .unwrap_or(false);
+  if !verified {
+    return json_error(StatusCode::UNAUTHORIZED, "invalid_credentials", "用户名或密码错误");
+  }
   let conn = match state.db.lock() {
     Ok(c) => c,
     Err(_) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "db_lock", "服务繁忙"),
   };
-  let row: Option<(String, String)> = conn
-    .query_row(
-      "SELECT id, password_hash FROM users WHERE username = ?1",
-      params![username],
-      |r| Ok((r.get(0)?, r.get(1)?)),
-    )
-    .optional()
-    .ok()
-    .flatten();
-  let Some((user_id, pwd_hash)) = row else {
-    return json_error(StatusCode::UNAUTHORIZED, "invalid_credentials", "用户名或密码错误");
-  };
-  if !verify_password(&req.password, &pwd_hash) {
-    return json_error(StatusCode::UNAUTHORIZED, "invalid_credentials", "用户名或密码错误");
-  }
   let Ok((device_id, token)) = insert_device_session(
     &conn,
     &user_id,

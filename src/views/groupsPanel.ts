@@ -17,11 +17,13 @@ function workflowModeLabel(mode?: string): string {
     case "parallel":
       return t("并行");
     case "sequential":
+    case "a2a_relay":
       return t("接力");
     case "review":
       return t("审校");
     case "router":
-      return t("路由");
+    case "commander":
+      return t("指挥官");
     default:
       return t("群聊");
   }

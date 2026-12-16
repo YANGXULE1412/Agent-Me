@@ -1262,11 +1262,17 @@ pub async fn create_builtin_browser_tab_webview(
     // about:blank 也必须显式跳转一次：tauri-runtime-wry 创建视图时会跳过 about:blank，
     // 视图于是从未加载；而 wry 在首次导航提交前只把脚本排队、丢掉回调，
     // 所有 eval_with_callback 都会立刻报「通道中断」，Muse 新建的空白标签因此读不了页。
-    let target_url: url::Url = start_url_str
-      .parse()
-      .map_err(|_| "内置浏览器初始地址无效".to_string())?;
-    wv.navigate(target_url)
-      .map_err(|e| format!("内置浏览器导航失败: {e}"))?;
+    let target_url: url::Url = match start_url_str.parse() {
+      Ok(u) => u,
+      Err(_) => {
+        let _ = wv.close();
+        return Err("内置浏览器初始地址无效".to_string());
+      }
+    };
+    if let Err(err) = wv.navigate(target_url) {
+      let _ = wv.close();
+      return Err(format!("内置浏览器导航失败: {err}"));
+    }
     if start_url_str == "about:blank" {
       // 空白标签几毫秒内就会提交；等它提交后再交给调用方，避免 Muse 的首次读页抢在前面。
       wait_for_first_document_commit(&wv, Duration::from_secs(2)).await;

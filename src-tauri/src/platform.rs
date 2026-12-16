@@ -755,12 +755,15 @@ struct WindowsNavigation {
 
 #[cfg(any(windows, test))]
 impl WindowsNavigation {
-  fn start(&self, id: u64, redirected: bool, cancelled: bool) {
+  fn start(&self, id: u64, redirected: bool, cancelled: bool) -> Option<u64> {
     // A redirect retains the original WebView2 navigation ID. A denied
     // navigation (including app commands) must not invalidate the page.
     if !redirected && !cancelled {
       self.active.set(Some(id));
-      self.generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+      let next = self.generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+      Some(next)
+    } else {
+      None
     }
   }
 
@@ -769,7 +772,8 @@ impl WindowsNavigation {
       return None;
     }
     self.active.set(None);
-    Some(self.generation.load(std::sync::atomic::Ordering::SeqCst))
+    let next = self.generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+    Some(next)
   }
 }
 
@@ -777,6 +781,7 @@ impl WindowsNavigation {
 pub async fn on_windows_navigation_completed(
   webview: &tauri::Webview,
   generation: std::sync::Arc<std::sync::atomic::AtomicU64>,
+  on_started: impl Fn(u64) + Send + 'static,
   on_completed: impl Fn(u64, Result<url::Url, &'static str>) + Send + 'static,
 ) -> Result<(), String> {
   use webview2_com::Microsoft::Web::WebView2::Win32::{
@@ -808,7 +813,9 @@ pub async fn on_windows_navigation_completed(
             args.NavigationId(&mut id)?;
             args.IsRedirected(&mut redirected)?;
             args.Cancel(&mut cancelled)?;
-            starting.start(id, redirected.as_bool(), cancelled.as_bool());
+            if let Some(started_gen) = starting.start(id, redirected.as_bool(), cancelled.as_bool()) {
+              on_started(started_gen);
+            }
           }
           Ok(())
         }));
@@ -3856,10 +3863,12 @@ pub async fn test_account_proxy(target_url: &str, raw_proxy: &str) -> Result<Pro
     .pool_max_idle_per_host(1)
     .redirect(reqwest::redirect::Policy::none());
 
+  let mut _proxy_bridge = None;
   if let Some(ref proxy_url) = proxy_opt {
-    let effective = crate::proxy_bridge::resolve_local_http_proxy(proxy_url)?;
-    let proxy = reqwest::Proxy::all(effective.as_str())
+    let bridge = crate::proxy_bridge::resolve_ephemeral_local_http_proxy(proxy_url)?;
+    let proxy = reqwest::Proxy::all(bridge.url().as_str())
       .map_err(|e| format!("构造代理客户端失败: {e}"))?;
+    _proxy_bridge = Some(bridge);
     builder = builder.proxy(proxy);
   }
 
@@ -4150,10 +4159,12 @@ pub async fn test_proxy_node_latency(raw_proxy: &str) -> Result<ProxyTestResult,
     .pool_max_idle_per_host(1)
     .redirect(reqwest::redirect::Policy::none());
 
+  let mut _proxy_bridge = None;
   if let Some(ref proxy_url) = proxy_opt {
-    let effective = crate::proxy_bridge::resolve_local_http_proxy(proxy_url)?;
-    let proxy = reqwest::Proxy::all(effective.as_str())
+    let bridge = crate::proxy_bridge::resolve_ephemeral_local_http_proxy(proxy_url)?;
+    let proxy = reqwest::Proxy::all(bridge.url().as_str())
       .map_err(|e| format!("构造代理客户端失败: {e}"))?;
+    _proxy_bridge = Some(bridge);
     builder = builder.proxy(proxy);
   }
 
@@ -4174,14 +4185,17 @@ pub async fn test_proxy_node_latency(raw_proxy: &str) -> Result<ProxyTestResult,
 
 pub async fn probe_proxy_exit_ip(raw_proxy: &str) -> Option<(String, Option<String>)> {
   let proxy_opt = parse_account_proxy(raw_proxy).ok()?;
+  let _proxy_bridge = match proxy_opt.as_ref() {
+    Some(proxy_url) => Some(crate::proxy_bridge::resolve_ephemeral_local_http_proxy(proxy_url).ok()?),
+    None => None,
+  };
   let mut builder = new_reqwest_client_builder()
     .user_agent("curl/8.7.1")
     .connect_timeout(std::time::Duration::from_secs(3))
     .timeout(std::time::Duration::from_millis(3500))
     .redirect(reqwest::redirect::Policy::none());
-  if let Some(ref proxy_url) = proxy_opt {
-    let effective = crate::proxy_bridge::resolve_local_http_proxy(proxy_url).ok()?;
-    let proxy = reqwest::Proxy::all(effective.as_str()).ok()?;
+  if let Some(ref bridge) = _proxy_bridge {
+    let proxy = reqwest::Proxy::all(bridge.url().as_str()).ok()?;
     builder = builder.proxy(proxy);
   }
   let client = builder.build().ok()?;
@@ -4209,9 +4223,8 @@ pub async fn probe_proxy_exit_ip(raw_proxy: &str) -> Option<(String, Option<Stri
     .connect_timeout(std::time::Duration::from_secs(3))
     .timeout(std::time::Duration::from_secs(3))
     .redirect(reqwest::redirect::Policy::none());
-  if let Some(ref proxy_url) = proxy_opt {
-    let effective = crate::proxy_bridge::resolve_local_http_proxy(proxy_url).ok()?;
-    let proxy = reqwest::Proxy::all(effective.as_str()).ok()?;
+  if let Some(ref bridge) = _proxy_bridge {
+    let proxy = reqwest::Proxy::all(bridge.url().as_str()).ok()?;
     fallback_builder = fallback_builder.proxy(proxy);
   }
   let fallback_client = fallback_builder.build().ok()?;
@@ -4238,18 +4251,22 @@ mod tests {
   fn windows_navigation_ignores_displaced_loads_and_preserves_redirects() {
     let nav = WindowsNavigation { active: Default::default(), generation: Default::default() };
     assert_eq!(nav.complete(1), None); // initial about:blank
-    nav.start(2, false, false);
-    nav.start(3, false, false);
-    nav.start(2, true, false);
+    assert_eq!(nav.start(2, false, false), Some(1));
+    let started = nav.start(3, false, false).unwrap();
+    assert_eq!(started, 2);
+    assert_eq!(nav.start(2, true, false), None);
     assert_eq!(nav.complete(2), None);
-    nav.start(3, true, false);
-    nav.start(4, false, true);
+    assert_eq!(nav.start(3, true, false), None);
+    assert_eq!(nav.start(4, false, true), None);
     assert_eq!(nav.complete(4), None);
     let queued = nav.complete(3).unwrap();
-    assert_eq!(queued, 2);
+    assert_eq!(queued, 3);
+    assert_ne!(started, queued);
     assert_eq!(nav.complete(3), None);
-    nav.start(5, false, false);
-    assert_ne!(nav.complete(5).unwrap(), queued);
+    assert_eq!(nav.start(5, false, false), Some(4));
+    let next_done = nav.complete(5).unwrap();
+    assert_eq!(next_done, 5);
+    assert_ne!(next_done, queued);
   }
 
   #[test]

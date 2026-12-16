@@ -470,15 +470,12 @@
     return false;
   }
 
+  var SENSITIVE_ATTR_RE =
+    /(?:autocomplete\s*=\s*["'][^"']*(?:one-time-code|current-password|new-password|cc-[a-z0-9-]+)[^"']*["']|(?:name|id|aria-label|placeholder|data-testid)\s*=\s*["'][^"']*(?:password|passwd|pwd|otp|totp|2fa|mfa|passcode|one[-_ ]?time[-_ ]?code|verification[-_ ]?code|security[-_ ]?code|cvv|cvc|csc|pan|iban|card[-_ ]?(?:num|number|no|code|exp|expiry|pin)|credit[-_ ]?card|debit[-_ ]?card|routing[-_ ]?num|密码|验证码|校验码|动态码|口令|银行卡|卡号|信用卡|安全码|有效期)[^"']*["'])/i;
+
   function redactSensitiveHtml(html) {
-    return String(html || "").replace(/<input\b[^>]*>/gi, function (tagHtml) {
-      if (
-        /type\s*=\s*["']?password["']?/i.test(tagHtml) ||
-        /autocomplete\s*=\s*["'][^"']*(?:one-time-code|current-password|new-password|cc-[a-z0-9-]+)[^"']*["']/i.test(tagHtml) ||
-        /(?:name|id|aria-label|placeholder|data-testid)\s*=\s*["'][^"']*(?:password|passwd|pwd|otp|totp|2fa|mfa|passcode|one[-_ ]?time[-_ ]?code|verification[-_ ]?code|security[-_ ]?code|cvv|cvc|csc|pan|iban|card[-_ ]?(?:num|number|no|code|exp|expiry|pin)|credit[-_ ]?card|debit[-_ ]?card|routing[-_ ]?num|密码|验证码|校验码|动态码|口令|银行卡|卡号|信用卡|安全码|有效期)[^"']*["']/i.test(
-          tagHtml
-        )
-      ) {
+    var out = String(html || "").replace(/<input\b[^>]*>/gi, function (tagHtml) {
+      if (/type\s*=\s*["']?password["']?/i.test(tagHtml) || SENSITIVE_ATTR_RE.test(tagHtml)) {
         return tagHtml
           .replace(/(\bvalue\s*=\s*)"[^"]*"/gi, '$1"[REDACTED]"')
           .replace(/(\bvalue\s*=\s*)'[^']*'/gi, "$1'[REDACTED]'")
@@ -486,6 +483,16 @@
       }
       return tagHtml;
     });
+    out = out.replace(/(<textarea\b[^>]*>)([\s\S]*?)(<\/textarea>)/gi, function (full, open, _inner, close) {
+      return SENSITIVE_ATTR_RE.test(open) ? open + "[REDACTED]" + close : full;
+    });
+    out = out.replace(
+      /(<([a-z0-9-]+)\b[^>]*\bcontenteditable\b[^>]*>)([\s\S]*?)(<\/\2>)/gi,
+      function (full, open, _tag, _inner, close) {
+        return SENSITIVE_ATTR_RE.test(open) ? open + "[REDACTED]" + close : full;
+      }
+    );
+    return out;
   }
 
   function readOneElementField(el, readSpec) {
@@ -498,7 +505,22 @@
     var sensitive = isSensitiveField(el);
     if (kind === "html") {
       if (sensitive) return { kind: "html", value: "[REDACTED]" };
-      return { kind: "html", value: redactSensitiveHtml(String(el.innerHTML || "")).slice(0, 32000) };
+      try {
+        var clone = el.cloneNode(true);
+        var nodes = clone.querySelectorAll ? clone.querySelectorAll("input, textarea, [contenteditable]") : [];
+        for (var i = 0; i < nodes.length; i++) {
+          var node = nodes[i];
+          if (!isSensitiveField(node)) continue;
+          if (node.tagName === "INPUT") {
+            node.setAttribute("value", "[REDACTED]");
+          } else {
+            node.textContent = "[REDACTED]";
+          }
+        }
+        return { kind: "html", value: redactSensitiveHtml(String(clone.innerHTML || "")).slice(0, 32000) };
+      } catch (_e) {
+        return { kind: "html", value: redactSensitiveHtml(String(el.innerHTML || "")).slice(0, 32000) };
+      }
     }
     if (kind === "value") {
       var v = "value" in el ? String(el.value || "") : String(el.textContent || "");

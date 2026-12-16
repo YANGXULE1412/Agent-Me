@@ -75,6 +75,7 @@ import java.net.URLDecoder
 import java.util.UUID
 import java.util.WeakHashMap
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
 class AccountWebActivity : AppCompatActivity() {
@@ -124,7 +125,7 @@ class AccountWebActivity : AppCompatActivity() {
     private var lastDownloadedFallbackDir: File? = null
     private var proxyOverrideApplied: Boolean = false
     private var proxyOverridePending: Boolean = false
-    private var proxyOverrideGeneration: Long = 0L
+    private var lastActivityProxyGen: Long = 0L
 
     private data class BlobInitMeta(
         val generation: Long,
@@ -195,6 +196,8 @@ class AccountWebActivity : AppCompatActivity() {
     }
 
     companion object {
+        private val globalProxyOverrideGeneration = AtomicLong(0L)
+        private val globalProxyOverrideActive = AtomicBoolean(false)
         private const val QUOTA_HOOK_INIT_SCRIPT = """
             (() => {
               try {
@@ -204,6 +207,16 @@ class AccountWebActivity : AppCompatActivity() {
                 window.__maamNetHooked = true;
                 const initHost = (location.hostname || '').toLowerCase();
                 const isPrimaryHost = Boolean(window.__maamIsCustom) || initHost === 'muse.ai' || initHost.endsWith('.muse.ai') || initHost === 'app.hark.com' || initHost.endsWith('.hark.com') || initHost === 'cue.im' || initHost.endsWith('.cue.im') || initHost === 'manus.im' || initHost.endsWith('.manus.im') || initHost === 'doubao.com' || initHost.endsWith('.doubao.com') || initHost === 'chatgpt.com' || initHost.endsWith('.chatgpt.com');
+                const authCheck = window.__maamAuthCheck || { status: 'unknown', checkedAt: 0, inflight: false };
+                window.__maamAuthCheck = authCheck;
+                const markAuthInvalid = () => {
+                  authCheck.status = 'invalid';
+                  authCheck.checkedAt = Date.now();
+                };
+                const markAuthOk = () => {
+                  authCheck.status = 'ok';
+                  authCheck.checkedAt = Date.now();
+                };
                 const setQuota = (text, pct) => {
                   if (!text) return;
                   const cleanPct = typeof pct === 'number' && Number.isFinite(pct)
@@ -540,12 +553,14 @@ class AccountWebActivity : AppCompatActivity() {
                         try {
                           const parsedUrl = new URL(reqUrl || '', location.origin);
                           const reqPath = (parsedUrl.origin === location.origin || parsedUrl.hostname === 'api.manus.im') ? parsedUrl.pathname : '';
-                          if (res.status === 401 || (res.status === 403 && initHost.endsWith('muse.ai'))) {
-                            if (reqPath === '/api/auth/check' || reqPath === '/api/client-version' || reqPath === '/api/profile' || reqPath === '/api/billing/summary' || reqPath === '/user.v1.UserService/UserInfo') {
+                          if (res.status === 401 || (res.status === 403 && (initHost.endsWith('muse.ai') || initHost.endsWith('chatgpt.com') || Boolean(window.__maamIsCustom)))) {
+                            if (reqPath === '/api/auth/check' || reqPath === '/api/client-version' || reqPath === '/api/profile' || reqPath === '/api/billing/summary' || reqPath === '/user.v1.UserService/UserInfo' || reqPath.startsWith('/agents.v1.AgentsService/') || reqPath.startsWith('/api/chat') || (initHost.endsWith('chatgpt.com') && reqPath.startsWith('/backend-api/'))) {
                               window.__maamHttpAuthInvalid = Date.now();
+                              markAuthInvalid();
                             }
-                          } else if (res.ok && (reqPath === '/api/auth/check' || reqPath === '/api/client-version' || reqPath === '/api/profile' || reqPath === '/api/billing/summary' || reqPath === '/user.v1.UserService/UserInfo')) {
+                          } else if (res.ok && (reqPath === '/api/auth/check' || reqPath === '/api/client-version' || reqPath === '/api/profile' || reqPath === '/api/billing/summary' || reqPath === '/user.v1.UserService/UserInfo' || reqPath.startsWith('/agents.v1.AgentsService/') || reqPath.startsWith('/api/chat') || (initHost.endsWith('chatgpt.com') && reqPath.startsWith('/backend-api/')))) {
                             window.__maamHttpAuthInvalid = 0;
+                            markAuthOk();
                           }
                           const ct = (res.headers && res.headers.get('content-type')) || '';
                           if (res.ok && !ct.includes('event-stream') && !ct.includes('ndjson') && !ct.includes('stream') && (ct.includes('json') || ct.includes('text'))) {
@@ -1710,12 +1725,18 @@ class AccountWebActivity : AppCompatActivity() {
             )
 
             var mainLoadFailed = false
+            var mainLoadErrorReason: String? = null
+            var mainPageCommitted = false
+            var initialSessionCommitted = false
+            var sessionFailedEmitted = false
             created.webViewClient = object : WebViewClient() {
                 override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {
                     if (view !== mainWebView || currentSpec !== spec) return
                     pendingIdentityProbes.remove(view)
                     refreshAfterProbe = false
                     mainLoadFailed = false
+                    mainLoadErrorReason = null
+                    mainPageCommitted = false
                     committedAuthority = null
                     spec.timezoneInitScript?.takeIf { it.isNotBlank() }?.let { tzScript ->
                         view.evaluateJavascript(tzScript, null)
@@ -1726,13 +1747,28 @@ class AccountWebActivity : AppCompatActivity() {
                     if (view === mainWebView && currentSpec === spec && request.isForMainFrame) {
                         mainLoadFailed = true
                         committedAuthority = null
+                        val desc = runCatching {
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) error.description?.toString() else null
+                        }.getOrNull().orEmpty().trim()
+                        mainLoadErrorReason = if (desc.isNotEmpty()) {
+                            AccountSessionLanguage.text("页面加载失败：$desc", "Page failed to load: $desc")
+                        } else {
+                            AccountSessionLanguage.text("页面加载失败，请检查网络或代理设置", "Page failed to load; check your network or proxy")
+                        }
                     }
                 }
 
                 override fun onReceivedHttpError(view: WebView, request: WebResourceRequest, errorResponse: WebResourceResponse) {
                     if (view === mainWebView && currentSpec === spec && request.isForMainFrame) {
-                        mainLoadFailed = true
-                        committedAuthority = null
+                        val code = errorResponse.statusCode
+                        if (code >= 500) {
+                            mainLoadFailed = true
+                            committedAuthority = null
+                            mainLoadErrorReason = AccountSessionLanguage.text(
+                                "服务暂不可用（HTTP $code）",
+                                "Service temporarily unavailable (HTTP $code)",
+                            )
+                        }
                     }
                 }
 
@@ -1754,6 +1790,26 @@ class AccountWebActivity : AppCompatActivity() {
 
                 override fun onPageCommitVisible(view: WebView, url: String) {
                     if (!ownsMainView(view, spec)) return
+                    if (mainLoadFailed) {
+                        if (!initialSessionCommitted && !mainInputEnabled) {
+                            if (!sessionFailedEmitted) {
+                                sessionFailedEmitted = true
+                                AccountSessionCoordinator.emitSessionFailed(
+                                    spec.switchSeq,
+                                    spec.viewInstanceId,
+                                    mainLoadErrorReason ?: AccountSessionLanguage.text(
+                                        "页面加载失败，请检查网络或代理设置",
+                                        "Page failed to load; check your network or proxy",
+                                    ),
+                                )
+                            }
+                            closeAndFinishFromManager()
+                        } else {
+                            committedAuthority = null
+                        }
+                        return
+                    }
+
                     val boundName = try {
                         WebViewCompat.getProfile(view).name
                     } catch (ignored: Throwable) {
@@ -1763,24 +1819,46 @@ class AccountWebActivity : AppCompatActivity() {
                     if (boundName != spec.uuid ||
                         !AccountSessionCoordinator.hostMatchesAllowed(uri, spec.allowedHosts)
                     ) {
-                        AccountSessionCoordinator.emitSessionFailed(
-                            spec.switchSeq,
-                            spec.viewInstanceId,
-                            AccountSessionLanguage.text(
-                                "顶层页面来源或资料归属核验未通过，已回退管理页",
-                                "Top-level page origin or profile ownership check failed",
-                            ),
-                        )
+                        if (!sessionFailedEmitted) {
+                            sessionFailedEmitted = true
+                            AccountSessionCoordinator.emitSessionFailed(
+                                spec.switchSeq,
+                                spec.viewInstanceId,
+                                AccountSessionLanguage.text(
+                                    "顶层页面来源或资料归属核验未通过，已回退管理页",
+                                    "Top-level page origin or profile ownership check failed",
+                                ),
+                            )
+                        }
                         closeAndFinishFromManager()
                         return
                     }
 
-                    committedAuthority = if (mainLoadFailed) null else uri.encodedAuthority
+                    initialSessionCommitted = true
+                    mainPageCommitted = true
+                    committedAuthority = uri.encodedAuthority
                     AccountSessionCoordinator.emitPageCommitVisible(spec, url)
                 }
 
                 override fun onPageFinished(view: WebView, url: String?) {
                     if (!ownsMainView(view, spec)) return
+                    if (mainLoadFailed && !mainPageCommitted) {
+                        if (!initialSessionCommitted && !mainInputEnabled) {
+                            if (!sessionFailedEmitted) {
+                                sessionFailedEmitted = true
+                                AccountSessionCoordinator.emitSessionFailed(
+                                    spec.switchSeq,
+                                    spec.viewInstanceId,
+                                    mainLoadErrorReason ?: AccountSessionLanguage.text(
+                                        "页面加载失败，请检查网络或代理设置",
+                                        "Page failed to load; check your network or proxy",
+                                    ),
+                                )
+                            }
+                            closeAndFinishFromManager()
+                        }
+                        return
+                    }
                     val runnable = identityProbeRunnable
                     if (runnable != null && mainInputEnabled &&
                         lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) &&
@@ -1925,6 +2003,7 @@ class AccountWebActivity : AppCompatActivity() {
                         spec.timezoneInitScript?.takeIf { it.isNotBlank() }?.let { tzScript ->
                             created.evaluateJavascript(tzScript, null)
                         }
+                        initialSessionCommitted = true
                         committedAuthority = Uri.parse(restoredUrl).encodedAuthority
                         AccountSessionCoordinator.emitPageCommitVisible(spec, restoredUrl)
                     }
@@ -1994,7 +2073,7 @@ class AccountWebActivity : AppCompatActivity() {
             return
         }
         val executor = java.util.concurrent.Executor { r -> uiHandler.post(r) }
-        val hadPrevOverride = proxyOverrideApplied
+        val hadGlobalOverride = proxyOverrideApplied || proxyOverridePending || globalProxyOverrideActive.get()
         try {
             if (cleaned.isNotEmpty()) {
                 if (!isSupportedAndroidProxyRule(cleaned)) {
@@ -2014,23 +2093,30 @@ class AccountWebActivity : AppCompatActivity() {
                     .addBypassRule("tauri.localhost")
                     .addBypassRule("*.localhost")
                     .build()
-                val gen = ++proxyOverrideGeneration
+                val gen = globalProxyOverrideGeneration.incrementAndGet()
+                lastActivityProxyGen = gen
                 proxyOverridePending = true
+                globalProxyOverrideActive.set(true)
                 ProxyController.getInstance().setProxyOverride(cfg, executor) {
                     if (isDestroyed || isFinishing) {
-                        runCatching { ProxyController.getInstance().clearProxyOverride({ it.run() }, {}) }
+                        if (gen == globalProxyOverrideGeneration.get()) {
+                            globalProxyOverrideActive.set(false)
+                            runCatching { ProxyController.getInstance().clearProxyOverride({ it.run() }, {}) }
+                        }
                         return@setProxyOverride
                     }
-                    if (gen != proxyOverrideGeneration) return@setProxyOverride
+                    if (gen != globalProxyOverrideGeneration.get()) return@setProxyOverride
                     proxyOverridePending = false
                     proxyOverrideApplied = true
                     onReady()
                 }
-            } else if (proxyOverrideApplied || proxyOverridePending) {
-                val gen = ++proxyOverrideGeneration
+            } else if (proxyOverrideApplied || proxyOverridePending || globalProxyOverrideActive.get()) {
+                val gen = globalProxyOverrideGeneration.incrementAndGet()
+                lastActivityProxyGen = gen
                 proxyOverridePending = true
                 ProxyController.getInstance().clearProxyOverride(executor) {
-                    if (gen != proxyOverrideGeneration) return@clearProxyOverride
+                    if (gen != globalProxyOverrideGeneration.get()) return@clearProxyOverride
+                    globalProxyOverrideActive.set(false)
                     proxyOverridePending = false
                     proxyOverrideApplied = false
                     onReady()
@@ -2039,13 +2125,14 @@ class AccountWebActivity : AppCompatActivity() {
                 onReady()
             }
         } catch (t: Throwable) {
-            proxyOverrideGeneration += 1
+            val ownsOrHadGlobal = hadGlobalOverride ||
+                (lastActivityProxyGen != 0L && lastActivityProxyGen == globalProxyOverrideGeneration.get())
+            globalProxyOverrideGeneration.incrementAndGet()
             proxyOverridePending = false
-            if (hadPrevOverride) {
-                proxyOverrideApplied = true
-                clearAndroidProxyOverride()
-            } else {
-                proxyOverrideApplied = false
+            proxyOverrideApplied = false
+            if (ownsOrHadGlobal) {
+                globalProxyOverrideActive.set(false)
+                runCatching { ProxyController.getInstance().clearProxyOverride({ it.run() }, {}) }
             }
             if (cleaned.isNotEmpty()) {
                 val detail = t.message ?: t.javaClass.simpleName
@@ -2062,11 +2149,14 @@ class AccountWebActivity : AppCompatActivity() {
     }
 
     private fun clearAndroidProxyOverride() {
-        proxyOverrideGeneration += 1
-        if ((!proxyOverrideApplied && !proxyOverridePending) || !WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) {
+        val ownsGlobal = lastActivityProxyGen != 0L && lastActivityProxyGen == globalProxyOverrideGeneration.get()
+        if (!ownsGlobal || (!proxyOverrideApplied && !proxyOverridePending && !globalProxyOverrideActive.get()) || !WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) {
             proxyOverridePending = false
+            proxyOverrideApplied = false
             return
         }
+        globalProxyOverrideGeneration.incrementAndGet()
+        globalProxyOverrideActive.set(false)
         proxyOverrideApplied = false
         proxyOverridePending = false
         try {

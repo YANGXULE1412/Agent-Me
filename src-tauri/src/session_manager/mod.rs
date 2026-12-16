@@ -1190,6 +1190,14 @@ pub(crate) struct PlannedAccountProxyProbe {
 
 const INITIAL_SWITCH_SEQ: u64 = 1;
 
+#[cfg(desktop)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum PrewarmMode {
+  Background,
+  KeepReady,
+  GroupChat,
+}
+
 pub struct SessionManager {
   current_seq: Arc<AtomicU64>,
   active_view_id: Arc<AtomicU64>,
@@ -3980,7 +3988,54 @@ impl SessionManager {
             }
             (has_kr, needs_sb, fg_loading, in_flight, at_cap)
           };
-          if !has_cold_kr || at_cap {
+          if !has_cold_kr {
+            break;
+          }
+          if at_cap {
+            let snap_opt = {
+              let mut locked = mgr_prewarm.inner.lock().await;
+              let configured_max = Self::effective_max_warm_views(&locked.store.settings);
+              let max_warm = Self::runtime_warm_pool_cap(&locked.store.settings);
+              if locked.warm_pool.len() >= max_warm {
+                let reason = if max_warm < configured_max {
+                  "系统内存紧张，暂缓预热，内存恢复后自动预热".to_string()
+                } else {
+                  format!("后台窗口数已达上限（{max_warm} 个），等待空位后自动预热")
+                };
+                let pending_kr_keys: Vec<AccountKey> = locked
+                  .store
+                  .accounts
+                  .iter()
+                  .filter(|a| {
+                    a.keep_ready
+                      && !Self::uses_native_direct_stage(a)
+                      && resolve_provider(&a.provider_id).is_some_and(|s| s.info.enabled)
+                  })
+                  .map(|a| AccountKey {
+                    provider_id: a.provider_id.clone(),
+                    uuid: a.uuid.clone(),
+                  })
+                  .filter(|k| {
+                    !locked.warm_pool.contains_key(k)
+                      && !locked.store.profile_cleanup_pending(k)
+                      && !locked.prewarm_failed.contains(k)
+                      && !locked.keep_ready_errors.contains_key(k)
+                      && !locked.keep_ready_waiting_reasons.contains_key(k)
+                  })
+                  .collect();
+                let mut changed = false;
+                for k in pending_kr_keys {
+                  locked.keep_ready_waiting_reasons.insert(k, reason.clone());
+                  changed = true;
+                }
+                changed.then(|| Self::snapshot_from_locked(&locked))
+              } else {
+                None
+              }
+            };
+            if let Some(snap) = snap_opt {
+              mgr_prewarm.emit_snapshot(&app_prewarm, &snap);
+            }
             break;
           }
           if kr_needs_singbox && !mgr_prewarm.singbox_ready.load(Ordering::Acquire) {
@@ -4446,7 +4501,9 @@ impl SessionManager {
           .collect()
       };
       for acc in waiting_accounts {
-        let _ = mgr.prewarm_desktop_account_with_limit(&app_h, acc, true).await;
+        let _ = mgr
+          .prewarm_desktop_account_with_mode(&app_h, acc, PrewarmMode::KeepReady)
+          .await;
       }
     });
   }
@@ -6165,6 +6222,19 @@ impl SessionManager {
         .iter()
         .position(|a| a.provider_id == provider_id && a.uuid == uuid)
       else {
+        #[cfg(desktop)]
+        let rollback = needs_singbox_sync.then(|| {
+          (
+            locked.store.proxy_pools.clone(),
+            locked.store.settings.relay_proxy.clone(),
+            locked.store.accounts.clone(),
+          )
+        });
+        drop(locked);
+        #[cfg(desktop)]
+        if let Some((pools, relay, accounts)) = rollback {
+          let _ = crate::singbox_sidecar::sync_runtime(app, &pools, &relay, &accounts).await;
+        }
         return Err("未找到匹配的账号记录".to_string());
       };
       let next_keep_ready_gen = if keep_ready_changed || lightweight_changed || proxy_changed {
@@ -6379,6 +6449,7 @@ impl SessionManager {
 
     let snap = Self::snapshot_from_locked(&locked);
     drop(locked);
+    self.mark_store_dirty();
     drop(_proxy_guard);
     drop(_account_edit_guard);
 
@@ -6671,26 +6742,10 @@ impl SessionManager {
       }
       #[cfg(desktop)]
       if let Err(err) = Self::validate_all_keep_ready_accounts(&locked.store) {
-        if let Some(old_pool) = prev_pool {
-          if let Some(pos) = locked.store.proxy_pools.iter().position(|p| p.id == resolved_id) {
-            locked.store.proxy_pools[pos] = old_pool;
-          }
-        } else {
-          locked.store.proxy_pools.retain(|p| p.id != resolved_id);
-        }
-        for (pid, uid, old_pid, old_nid, old_url, old_tz) in prev_bindings {
-          if let Some(cur) = locked
-            .store
-            .accounts
-            .iter_mut()
-            .find(|a| a.provider_id == pid && a.uuid == uid)
-          {
-            cur.proxy_pool_id = old_pid;
-            cur.proxy_pool_node_id = old_nid;
-            cur.proxy_url = old_url;
-            cur.timezone = old_tz;
-          }
-        }
+        let (rollback_pools, rollback_relay, rollback_accs) =
+          Self::rollback_proxy_pool_save_locked(&mut locked, &resolved_id, prev_pool, prev_bindings);
+        drop(locked);
+        let _ = crate::singbox_sidecar::sync_runtime(app, &rollback_pools, &rollback_relay, &rollback_accs).await;
         return Err(err);
       }
       if version_drifted {
@@ -6699,7 +6754,14 @@ impl SessionManager {
         let a = locked.store.accounts.clone();
         drop(locked);
         #[cfg(desktop)]
-        crate::singbox_sidecar::sync_runtime(app, &p, &r, &a).await?;
+        if let Err(err) = crate::singbox_sidecar::sync_runtime(app, &p, &r, &a).await {
+          let (rollback_pools, rollback_relay, rollback_accs) = {
+            let mut locked = self.inner.lock().await;
+            Self::rollback_proxy_pool_save_locked(&mut locked, &resolved_id, prev_pool, prev_bindings)
+          };
+          let _ = crate::singbox_sidecar::sync_runtime(app, &rollback_pools, &rollback_relay, &rollback_accs).await;
+          return Err(err);
+        }
       }
       (prev_pool, prev_bindings)
     };
@@ -6726,31 +6788,7 @@ impl SessionManager {
     if let Err(err) = self.persist_store_serialized(save_rev).await {
       let (rollback_pools, rollback_relay, rollback_accs) = {
         let mut locked = self.inner.lock().await;
-        if let Some(old_pool) = prev_pool {
-          if let Some(pos) = locked.store.proxy_pools.iter().position(|p| p.id == resolved_id) {
-            locked.store.proxy_pools[pos] = old_pool;
-          }
-        } else {
-          locked.store.proxy_pools.retain(|p| p.id != resolved_id);
-        }
-        for (pid, uid, old_pid, old_nid, old_url, old_tz) in prev_bindings {
-          if let Some(cur) = locked
-            .store
-            .accounts
-            .iter_mut()
-            .find(|a| a.provider_id == pid && a.uuid == uid)
-          {
-            cur.proxy_pool_id = old_pid;
-            cur.proxy_pool_node_id = old_nid;
-            cur.proxy_url = old_url;
-            cur.timezone = old_tz;
-          }
-        }
-        (
-          locked.store.proxy_pools.clone(),
-          locked.store.settings.relay_proxy.clone(),
-          locked.store.accounts.clone(),
-        )
+        Self::rollback_proxy_pool_save_locked(&mut locked, &resolved_id, prev_pool, prev_bindings)
       };
       #[cfg(desktop)]
       let _ = crate::singbox_sidecar::sync_runtime(app, &rollback_pools, &rollback_relay, &rollback_accs).await;
@@ -7013,6 +7051,7 @@ impl SessionManager {
     locked.notice = Some(notice_text);
     let snap = Self::snapshot_from_locked(&locked);
     drop(locked);
+    self.mark_store_dirty();
     drop(_proxy_guard);
     drop(_account_edit_guard);
     if final_acc.keep_ready {
@@ -9113,6 +9152,47 @@ impl SessionManager {
     Ok(self.get_snapshot().await)
   }
 
+  #[allow(clippy::type_complexity)]
+  fn rollback_proxy_pool_save_locked(
+    locked: &mut InnerState,
+    resolved_id: &str,
+    prev_pool: Option<ProxyPool>,
+    prev_bindings: Vec<(
+      ProviderId,
+      String,
+      Option<String>,
+      Option<String>,
+      Option<String>,
+      Option<String>,
+    )>,
+  ) -> (Vec<ProxyPool>, crate::storage::RelayProxyConfig, Vec<AccountRecord>) {
+    if let Some(old_pool) = prev_pool {
+      if let Some(pos) = locked.store.proxy_pools.iter().position(|p| p.id == resolved_id) {
+        locked.store.proxy_pools[pos] = old_pool;
+      }
+    } else {
+      locked.store.proxy_pools.retain(|p| p.id != resolved_id);
+    }
+    for (pid, uid, old_pid, old_nid, old_url, old_tz) in prev_bindings {
+      if let Some(cur) = locked
+        .store
+        .accounts
+        .iter_mut()
+        .find(|a| a.provider_id == pid && a.uuid == uid)
+      {
+        cur.proxy_pool_id = old_pid;
+        cur.proxy_pool_node_id = old_nid;
+        cur.proxy_url = old_url;
+        cur.timezone = old_tz;
+      }
+    }
+    (
+      locked.store.proxy_pools.clone(),
+      locked.store.settings.relay_proxy.clone(),
+      locked.store.accounts.clone(),
+    )
+  }
+
   pub async fn reorder_accounts(
     &self,
     raw_provider: &str,
@@ -9176,6 +9256,7 @@ impl SessionManager {
       Self::restore_provider_account_order_locked(&mut locked.store.accounts, &provider_id, &previous_order);
       return Err(err);
     }
+    self.mark_store_dirty();
     let locked = self.inner.lock().await;
     Ok(Self::snapshot_from_locked(&locked))
   }
@@ -9985,7 +10066,7 @@ impl SessionManager {
         };
         if should_prewarm {
           let _ = mgr_pw
-            .prewarm_desktop_account_with_limit(&app_pw, acc_pw, true)
+            .prewarm_desktop_account_with_mode(&app_pw, acc_pw, PrewarmMode::KeepReady)
             .await;
         }
       });
@@ -10253,6 +10334,7 @@ impl SessionManager {
       let save_rev = self.bump_store_disk_revision();
       drop(locked);
       self.persist_store_serialized(save_rev).await?;
+      self.mark_store_dirty();
       let mut locked = self.inner.lock().await;
 
       #[cfg(desktop)]
@@ -10302,6 +10384,7 @@ impl SessionManager {
           self.bump_store_disk_revision()
         };
         self.persist_store_serialized(save_rev).await?;
+        self.mark_store_dirty();
         drop(profile_guard);
         let snap = self.get_snapshot().await;
         if was_active {

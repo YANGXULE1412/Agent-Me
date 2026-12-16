@@ -6,8 +6,12 @@ final class QrScannerViewController: UIViewController, AVCaptureMetadataOutputOb
   private var captureSession: AVCaptureSession?
   private var previewLayer: AVCaptureVideoPreviewLayer?
   private var handled = false
+  private var finished = false
   private let reticleView = UIView()
   private let hintLabel = UILabel()
+
+  private var hasRequestedCamera = false
+  private var pendingFinish: (() -> Void)?
 
   init(onFinish: @escaping (String?, Bool, String?) -> Void) {
     self.onFinish = onFinish
@@ -24,7 +28,19 @@ final class QrScannerViewController: UIViewController, AVCaptureMetadataOutputOb
     super.viewDidLoad()
     view.backgroundColor = .black
     setupChrome()
-    requestCameraAndStart()
+  }
+
+  override func viewDidAppear(_ animated: Bool) {
+    super.viewDidAppear(animated)
+    if let pending = pendingFinish {
+      pendingFinish = nil
+      pending()
+      return
+    }
+    if !hasRequestedCamera {
+      hasRequestedCamera = true
+      requestCameraAndStart()
+    }
   }
 
   override func viewDidLayoutSubviews() {
@@ -101,7 +117,7 @@ final class QrScannerViewController: UIViewController, AVCaptureMetadataOutputOb
     case .notDetermined:
       AVCaptureDevice.requestAccess(for: .video) { [weak self] granted in
         DispatchQueue.main.async {
-          guard let self = self else { return }
+          guard let self = self, !self.handled else { return }
           if granted {
             self.startCapture()
           } else {
@@ -121,6 +137,7 @@ final class QrScannerViewController: UIViewController, AVCaptureMetadataOutputOb
   }
 
   private func startCapture() {
+    guard !handled else { return }
     guard let device = AVCaptureDevice.default(for: .video),
           let input = try? AVCaptureDeviceInput(device: device) else {
       finish(content: nil, cancelled: false, error: AccountSessionLanguage.text(
@@ -196,9 +213,23 @@ final class QrScannerViewController: UIViewController, AVCaptureMetadataOutputOb
   }
 
   private func finish(content: String?, cancelled: Bool, error: String?) {
+    guard !finished else { return }
+    finished = true
+    handled = true
     stopSession()
-    dismiss(animated: true) { [onFinish] in
-      onFinish(content, cancelled, error)
+    let runDismiss = { [weak self, onFinish] in
+      guard let self = self else {
+        onFinish(content, cancelled, error)
+        return
+      }
+      self.dismiss(animated: true) {
+        onFinish(content, cancelled, error)
+      }
+    }
+    if isBeingPresented || view.window == nil {
+      pendingFinish = runDismiss
+    } else {
+      runDismiss()
     }
   }
 }

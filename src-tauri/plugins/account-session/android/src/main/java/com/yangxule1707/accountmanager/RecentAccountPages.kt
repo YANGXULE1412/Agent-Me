@@ -20,7 +20,12 @@ import androidx.webkit.WebViewCompat
 internal object RecentAccountPages : ComponentCallbacks2 {
     private const val MAX_ACCOUNT_PAGES = 2
     private const val IDLE_TIMEOUT_MS = 120_000L
-    private data class Entry(val view: WebView, val expiresAt: Long, val initScript: String?)
+    private data class Entry(
+        val view: WebView,
+        val expiresAt: Long,
+        val initScript: String?,
+        val proxyUrl: String?,
+    )
 
     private val pages = linkedMapOf<Pair<String, String>, Entry>()
     private val handler = Handler(Looper.getMainLooper())
@@ -62,6 +67,9 @@ internal object RecentAccountPages : ComponentCallbacks2 {
             runCatching { WebViewCompat.getProfile(view).name == spec.uuid }.getOrDefault(false)
     }
 
+    private fun normalizedProxyUrl(raw: String?): String? =
+        raw?.trim()?.ifEmpty { null }
+
     fun take(context: Context, spec: AndroidAccountSessionSpec): WebView? {
         val budget = pageBudget(context)
         if (budget == 0) {
@@ -72,8 +80,12 @@ internal object RecentAccountPages : ComponentCallbacks2 {
         val entry = pages.remove(spec.providerId to spec.uuid)
         trim(budget - 1)
         val view = entry?.view ?: return null
-        // Document-start scripts stay installed for the lifetime of the WebView.
-        if (spec.isColdStart || entry.initScript != spec.timezoneInitScript || !isReusable(view, spec)) {
+        // Document-start scripts and effective proxy routes bind at page entry time.
+        if (spec.isColdStart ||
+            entry.initScript != spec.timezoneInitScript ||
+            entry.proxyUrl != normalizedProxyUrl(spec.proxyUrl) ||
+            !isReusable(view, spec)
+        ) {
             view.destroy()
             return null
         }
@@ -100,7 +112,12 @@ internal object RecentAccountPages : ComponentCallbacks2 {
         context.baseContext = context.applicationContext
         val key = spec.providerId to spec.uuid
         pages.remove(key)?.view?.destroy()
-        pages[key] = Entry(view, SystemClock.elapsedRealtime() + IDLE_TIMEOUT_MS, spec.timezoneInitScript)
+        pages[key] = Entry(
+            view,
+            SystemClock.elapsedRealtime() + IDLE_TIMEOUT_MS,
+            spec.timezoneInitScript,
+            normalizedProxyUrl(spec.proxyUrl),
+        )
         trim(budget)
     }
 

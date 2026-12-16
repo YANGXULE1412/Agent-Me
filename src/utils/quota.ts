@@ -403,6 +403,71 @@ export function resolveAccountPresence(
   };
 }
 
+export type AccountReadinessState = "ready" | "warming" | "error" | "sleeping";
+
+export function resolveAccountReadinessPip(
+  state: ManagerSnapshot,
+  acc: AccountRecord
+): {
+  state: AccountReadinessState;
+  title: string;
+} {
+  const pageError = findAccountPageError(state, acc);
+  const kr = (state.keepReadyStatuses ?? []).find(
+    (s) => s.providerId === acc.providerId && s.uuid === acc.uuid
+  );
+  if (acc.authState === "logged_out" || Boolean(pageError) || kr?.state === "failed") {
+    const title =
+      acc.authState === "logged_out"
+        ? t("需重新登录")
+        : pageError
+          ? t("页面异常：{0}", tBackend(pageError))
+          : kr?.detail
+            ? t("常驻预热失败：{0}", tBackend(kr.detail))
+            : t("常驻预热失败");
+    return { state: "error", title };
+  }
+  const switching =
+    state.switchingAccount?.providerId === acc.providerId &&
+    state.switchingAccount?.uuid === acc.uuid;
+  if (switching || kr?.state === "waiting") {
+    return {
+      state: "warming",
+      title: kr?.detail ? t("预热中：{0}", tBackend(kr.detail)) : t("正在预热 / 等待就绪"),
+    };
+  }
+  const isMobile = state.platform === "android" || state.platform === "ios";
+  const authed = acc.authState === "authenticated";
+  const active =
+    authed &&
+    !isMobile &&
+    state.activeAccount?.providerId === acc.providerId &&
+    state.activeAccount?.uuid === acc.uuid;
+  const warm =
+    authed &&
+    (state.warmAccounts ?? []).some(
+      (w) => w.providerId === acc.providerId && w.uuid === acc.uuid
+    );
+  const protocolReady =
+    authed &&
+    (acc.providerId === "cue" ||
+      acc.providerId === "xiaodou" ||
+      acc.providerId === "dot" ||
+      Boolean(acc.lightweightChat));
+  if ((authed && kr?.state === "ready") || warm || active || protocolReady) {
+    return {
+      state: "ready",
+      title: acc.keepReady ? t("常驻已就绪 · 切换免重载") : t("后台已就绪 · 可秒切"),
+    };
+  }
+  return { state: "sleeping", title: "" };
+}
+
+export function renderReadinessPip(pip: { state: AccountReadinessState; title: string }): string {
+  if (pip.state === "sleeping") return "";
+  return `<span class="wx-presence-dot ${pip.state}" title="${escapeHtml(pip.title)}"></span>`;
+}
+
 export function renderPresencePip(presence: { state: AccountPresenceState; label: string; resetText: string }): string {
   const title = presence.resetText
     ? `${presence.label} · ${presence.resetText}`
@@ -411,7 +476,7 @@ export function renderPresencePip(presence: { state: AccountPresenceState; label
     return `<span class="wx-presence-dot limited" title="${escapeHtml(title)}">${tHtml("限")}</span>`;
   }
   if (presence.state === "offline") {
-    return `<span class="wx-presence-dot offline" title="${escapeHtml(title)}">!</span>`;
+    return `<span class="wx-presence-dot offline" title="${escapeHtml(title)}"></span>`;
   }
   if (presence.state === "low") {
     return `<span class="wx-presence-dot low" title="${escapeHtml(title)}"></span>`;

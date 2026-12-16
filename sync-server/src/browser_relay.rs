@@ -86,7 +86,7 @@ impl BrowserShareSlot {
     }
   }
 
-  fn drain_queued_jobs(&mut self, now: u64, jobs_only: bool) -> Vec<Value> {
+  fn take_next_poll_batch(&mut self, now: u64, jobs_only: bool) -> Vec<QueuedBrowserCall> {
     self.prune_stale_in_flight(now);
     let mut batch = Vec::new();
     let mut bytes = if jobs_only { br#"{"jobs":[]}"#.len() } else { br#"{"jobs":[],"job":}"#.len() };
@@ -102,7 +102,15 @@ impl BrowserShareSlot {
         break;
       }
       bytes += cost;
-      batch.push(call.job);
+      batch.push(call);
+    }
+    batch
+  }
+
+  fn commit_in_flight_batch(&mut self, batch: Vec<QueuedBrowserCall>) -> Vec<Value> {
+    let mut jobs = Vec::with_capacity(batch.len());
+    for call in batch {
+      jobs.push(call.job);
       self.in_flight.insert(
         call.id,
         InFlightBrowserCall {
@@ -111,7 +119,12 @@ impl BrowserShareSlot {
         },
       );
     }
-    batch
+    jobs
+  }
+
+  fn drain_queued_jobs(&mut self, now: u64, jobs_only: bool) -> Vec<Value> {
+    let batch = self.take_next_poll_batch(now, jobs_only);
+    self.commit_in_flight_batch(batch)
   }
 
   fn wake(&mut self, now: u64) {
@@ -120,8 +133,22 @@ impl BrowserShareSlot {
         if tx.is_closed() {
           return;
         }
-        let batch = self.drain_queued_jobs(now, jobs_only);
-        let _ = tx.send(batch);
+        let batch = self.take_next_poll_batch(now, jobs_only);
+        if batch.is_empty() {
+          self.poll_waiter = Some(PendingPoll { tx, jobs_only });
+          return;
+        }
+        let jobs: Vec<Value> = batch.iter().map(|c| c.job.clone()).collect();
+        match tx.send(jobs) {
+          Ok(()) => {
+            let _ = self.commit_in_flight_batch(batch);
+          }
+          Err(_) => {
+            for call in batch.into_iter().rev() {
+              self.queue.push_front(call);
+            }
+          }
+        }
       }
     }
   }
@@ -524,6 +551,21 @@ pub async fn device_start_handler(
   Json(json!({ "ok": true, "members": members })).into_response()
 }
 
+fn prune_expired_slot_if_needed(
+  slots: &mut HashMap<String, BrowserShareSlot>,
+  user_id: &str,
+  now: u64,
+) {
+  let expired = slots
+    .get(user_id)
+    .is_some_and(|slot| now.saturating_sub(slot.last_seen_ms) > SHARE_IDLE_EXPIRY_MS);
+  if expired {
+    if let Some(mut old) = slots.remove(user_id) {
+      old.close();
+    }
+  }
+}
+
 fn start_or_replace_slot(
   slots: &mut HashMap<String, BrowserShareSlot>,
   user_id: &str,
@@ -533,6 +575,7 @@ fn start_or_replace_slot(
   read_only: bool,
   now: u64,
 ) {
+  prune_expired_slot_if_needed(slots, user_id, now);
   if let Some(prev) = slots.get(user_id) {
     if prev.lease_id != lease {
       if let Some(mut old) = slots.remove(user_id) {
@@ -569,24 +612,26 @@ pub async fn device_poll_handler(
     Ok(p) => p,
     Err(r) => return r,
   };
-  let Some(lease) = body.get("lease").and_then(Value::as_str) else {
-    return StatusCode::BAD_REQUEST.into_response();
+  let Some(lease) = body.get("lease").and_then(Value::as_str).filter(|s| Uuid::parse_str(s).is_ok()) else {
+    return json_error(StatusCode::BAD_REQUEST, "invalid_lease", "缺少有效的 lease");
   };
   let jobs_only = body.get("jobsOnly").and_then(Value::as_bool) == Some(true);
   let rx = {
     let mut guard = state.browser_relay.slots.lock().await;
+    let now = now_ms();
+    prune_expired_slot_if_needed(&mut guard, &pairing.user_id, now);
     let Some(slot) = guard.get_mut(&pairing.user_id) else {
-      return StatusCode::GONE.into_response();
+      return (StatusCode::GONE, Json(json!({ "error": "share_ended" }))).into_response();
     };
     if slot.lease_id != lease {
-      return StatusCode::GONE.into_response();
+      return (StatusCode::GONE, Json(json!({ "error": "share_ended" }))).into_response();
     }
-    slot.last_seen_ms = now_ms();
+    slot.last_seen_ms = now;
     if slot.poll_waiter.as_ref().is_some_and(|waiter| !waiter.tx.is_closed()) {
       return StatusCode::CONFLICT.into_response();
     }
     if !slot.queue.is_empty() {
-      let batch = slot.drain_queued_jobs(now_ms(), jobs_only);
+      let batch = slot.drain_queued_jobs(now, jobs_only);
       drop(guard);
       return poll_response(batch, jobs_only);
     }
@@ -619,8 +664,8 @@ pub async fn device_result_handler(
     Ok(p) => p,
     Err(r) => return r,
   };
-  let Some(lease) = body.get("lease").and_then(Value::as_str) else {
-    return StatusCode::BAD_REQUEST.into_response();
+  let Some(lease) = body.get("lease").and_then(Value::as_str).filter(|s| Uuid::parse_str(s).is_ok()) else {
+    return json_error(StatusCode::BAD_REQUEST, "invalid_lease", "缺少有效的 lease");
   };
   let Some(job_id) = body.get("id").and_then(Value::as_str) else {
     return StatusCode::BAD_REQUEST.into_response();
@@ -632,13 +677,14 @@ pub async fn device_result_handler(
     return StatusCode::BAD_REQUEST.into_response();
   };
   let mut guard = state.browser_relay.slots.lock().await;
+  let now = now_ms();
+  prune_expired_slot_if_needed(&mut guard, &pairing.user_id, now);
   let Some(slot) = guard.get_mut(&pairing.user_id) else {
-    return StatusCode::GONE.into_response();
+    return (StatusCode::GONE, Json(json!({ "error": "share_ended" }))).into_response();
   };
   if slot.lease_id != lease {
-    return StatusCode::GONE.into_response();
+    return (StatusCode::GONE, Json(json!({ "error": "share_ended" }))).into_response();
   }
-  let now = now_ms();
   slot.last_seen_ms = now;
   slot.prune_stale_in_flight(now);
   let Some(entry) = slot.in_flight.remove(job_id) else {
@@ -663,16 +709,20 @@ pub async fn device_stop_handler(
     Ok(p) => p,
     Err(r) => return r,
   };
-  let Some(lease) = body.get("lease").and_then(Value::as_str) else {
-    return StatusCode::BAD_REQUEST.into_response();
+  let Some(lease) = body.get("lease").and_then(Value::as_str).filter(|s| Uuid::parse_str(s).is_ok()) else {
+    return json_error(StatusCode::BAD_REQUEST, "invalid_lease", "缺少有效的 lease");
   };
   let mut guard = state.browser_relay.slots.lock().await;
-  if let Some(slot) = guard.get(&pairing.user_id) {
-    if slot.lease_id == lease {
-      if let Some(mut old) = guard.remove(&pairing.user_id) {
-        old.close();
-      }
-    }
+  let now = now_ms();
+  prune_expired_slot_if_needed(&mut guard, &pairing.user_id, now);
+  let Some(slot) = guard.get(&pairing.user_id) else {
+    return (StatusCode::GONE, Json(json!({ "error": "share_ended" }))).into_response();
+  };
+  if slot.lease_id != lease {
+    return (StatusCode::GONE, Json(json!({ "error": "share_ended" }))).into_response();
+  }
+  if let Some(mut old) = guard.remove(&pairing.user_id) {
+    old.close();
   }
   Json(json!({ "ok": true })).into_response()
 }
@@ -999,11 +1049,57 @@ mod tests {
     let mut slots = HashMap::new();
     let user = "user-1";
     start_or_replace_slot(&mut slots, user, "old-lease", "acc".into(), true, false, 1_000);
-    // Advance well past SHARE_IDLE_EXPIRY_MS and start a new lease
+    // Advance well past SHARE_IDLE_EXPIRY_MS and start with same or new lease
     let later = 1_000 + SHARE_IDLE_EXPIRY_MS + 60_000;
     start_or_replace_slot(&mut slots, user, "new-lease", "acc".into(), true, false, later);
     let slot = slots.get(user).expect("slot exists");
     assert_eq!(slot.lease_id, "new-lease");
     assert_eq!(slot.last_seen_ms, later);
+
+    // Expired slot with identical lease resets stale queue/in_flight instead of preserving them
+    let (q_tx, _q_rx) = oneshot::channel();
+    slots.get_mut(user).unwrap().queue.push_back(QueuedBrowserCall {
+      id: "stale-job".into(),
+      job: json!({"id": "stale-job", "action": "read"}),
+      tx: q_tx,
+    });
+    let later2 = later + SHARE_IDLE_EXPIRY_MS + 60_000;
+    start_or_replace_slot(&mut slots, user, "new-lease", "acc".into(), true, false, later2);
+    let refreshed = slots.get(user).expect("slot recreated");
+    assert!(refreshed.queue.is_empty());
+    assert!(refreshed.in_flight.is_empty());
+  }
+
+  #[test]
+  fn wake_preserves_queued_jobs_when_poll_receiver_is_dropped() {
+    let mut slots = HashMap::new();
+    start_or_replace_slot(&mut slots, "u", "lease", "acc".into(), true, false, 100);
+    let slot = slots.get_mut("u").unwrap();
+    let (job_tx, _job_rx) = oneshot::channel();
+    slot.queue.push_back(QueuedBrowserCall {
+      id: "job-1".into(),
+      job: json!({"id": "job-1", "action": "read"}),
+      tx: job_tx,
+    });
+    let (poll_tx, poll_rx) = oneshot::channel();
+    slot.poll_waiter = Some(PendingPoll {
+      tx: poll_tx,
+      jobs_only: false,
+    });
+    drop(poll_rx);
+
+    slot.wake(101);
+    assert_eq!(slot.queue.len(), 1);
+    assert!(slot.in_flight.is_empty());
+  }
+
+  #[test]
+  fn prune_expired_slot_evicts_idle_slot_past_expiry() {
+    let mut slots = HashMap::new();
+    start_or_replace_slot(&mut slots, "u", "lease", "acc".into(), true, false, 1_000);
+    prune_expired_slot_if_needed(&mut slots, "u", 1_000 + SHARE_IDLE_EXPIRY_MS);
+    assert!(slots.contains_key("u"));
+    prune_expired_slot_if_needed(&mut slots, "u", 1_000 + SHARE_IDLE_EXPIRY_MS + 1);
+    assert!(!slots.contains_key("u"));
   }
 }

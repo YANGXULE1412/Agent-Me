@@ -1406,6 +1406,32 @@ impl SessionManager {
   }
 
   #[cfg_attr(not(desktop), allow(dead_code))]
+  fn strip_fenced_code_blocks(content: &str) -> String {
+    let mut out = String::with_capacity(content.len());
+    let mut in_fence = false;
+    for line in content.lines() {
+      let trimmed = line.trim_start();
+      if let Some(rest) = trimmed.strip_prefix("```") {
+        if !in_fence {
+          if let Some(close_idx) = rest.find("```") {
+            out.push_str(&rest[close_idx + 3..]);
+            out.push('\n');
+            continue;
+          }
+        }
+        in_fence = !in_fence;
+        out.push('\n');
+        continue;
+      }
+      if !in_fence {
+        out.push_str(line);
+        out.push('\n');
+      }
+    }
+    out
+  }
+
+  #[cfg_attr(not(desktop), allow(dead_code))]
   pub(super) fn resolve_group_dispatch_targets_locked(
     locked: &mut InnerState,
     group_id: &str,
@@ -1416,7 +1442,8 @@ impl SessionManager {
     now: u64,
   ) -> Result<Vec<(AccountKey, String, Option<ProviderId>)>, String> {
     let mention_aliases = Self::build_group_mention_aliases_locked(locked, eligible_members);
-    let (mention_all, mentioned_keys) = Self::parse_at_mentions(trimmed_content, &mention_aliases);
+    let mention_scan = Self::strip_fenced_code_blocks(trimmed_content);
+    let (mention_all, mentioned_keys) = Self::parse_at_mentions(&mention_scan, &mention_aliases);
     if mention_all {
       return Ok(
         eligible_members
@@ -2443,7 +2470,7 @@ impl SessionManager {
 
     if let Some(acc) = account_to_start {
       self
-        .prewarm_desktop_account_with_limit(app, acc, true)
+        .prewarm_desktop_account_with_mode(app, acc, super::PrewarmMode::GroupChat)
         .await?;
     }
 

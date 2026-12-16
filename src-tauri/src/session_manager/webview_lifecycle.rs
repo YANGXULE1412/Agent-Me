@@ -1806,9 +1806,12 @@ impl SessionManager {
       }
       match payload.event() {
         tauri::webview::PageLoadEvent::Started => {
-          let started_gen = load_gen_for_load.fetch_add(1, Ordering::SeqCst) + 1;
           paint_ready_flag.store(false, Ordering::SeqCst);
           input_ready_flag.store(false, Ordering::SeqCst);
+          if !handle_page_load {
+            return;
+          }
+          let started_gen = load_gen_for_load.fetch_add(1, Ordering::SeqCst) + 1;
           let mgr_reset = Arc::clone(&mgr_for_load);
           let key_reset = key_for_load.clone();
           let started_url = payload.url().clone();
@@ -1826,7 +1829,7 @@ impl SessionManager {
             entry.identity_probe = Arc::default();
             // Only a new, verified foreground view can be shown before all subresources
             // finish. Windows proxy views still require the native navigation result.
-            if !handle_page_load || started_gen != 1 || !entry.profile_verified
+            if started_gen != 1 || !entry.profile_verified
               || entry.navigation_reached || entry.last_url.is_some()
               || !locked.active_slot.as_ref().is_some_and(|slot| {
                 !slot.committed && slot.view_instance_id == view_instance_id && slot.account_key == key_reset
@@ -2271,7 +2274,30 @@ impl SessionManager {
       let load_gen_win = Arc::clone(load_gen);
       let entry_url_win = entry_url_str.clone();
       let wv_win = webview.clone();
-      platform::on_windows_navigation_completed(webview, Arc::clone(load_gen), move |expected_gen, result| {
+      let mgr_start = Arc::clone(self);
+      let key_start = key.clone();
+      platform::on_windows_navigation_completed(
+        webview,
+        Arc::clone(load_gen),
+        move |started_gen| {
+          let mgr_s = Arc::clone(&mgr_start);
+          let key_s = key_start.clone();
+          tauri::async_runtime::spawn(async move {
+            let mut locked = mgr_s.inner.lock().await;
+            let Some(entry) = locked.warm_pool.get_mut(&key_s) else { return };
+            if entry.view_instance_id != view_instance_id
+              || entry.load_gen.load(Ordering::SeqCst) != started_gen
+            {
+              return;
+            }
+            entry.paint_ready_flag.store(false, Ordering::SeqCst);
+            entry.input_ready_flag.store(false, Ordering::SeqCst);
+            entry.paint_ready = false;
+            entry.input_ready = false;
+            entry.identity_probe = Arc::default();
+          });
+        },
+        move |expected_gen, result| {
         let mgr = Arc::clone(&mgr);
         let app = app.clone();
         let key = key.clone();
@@ -2279,16 +2305,32 @@ impl SessionManager {
         let entry_url_nav = entry_url_win.clone();
         let wv_nav = wv_win.clone();
         tauri::async_runtime::spawn(async move {
-          if load_gen_cb.load(Ordering::SeqCst) != expected_gen {
-            return;
-          }
-          match result {
+            if entry.view_instance_id != view_instance_id
+              || entry.load_gen.load(Ordering::SeqCst) != expected_gen
+            {
+              return;
+            }
+            match result {
             Ok(url) => {
               if crate::providers::is_silent_background_iframe_url(&url) {
                 if let Ok(home) = url::Url::parse(&entry_url_nav) {
                   let _ = wv_nav.navigate(home);
                 }
                 return;
+              }
+              {
+                let mut locked = mgr.inner.lock().await;
+                let Some(entry) = locked.warm_pool.get_mut(&key) else { return };
+                if entry.view_instance_id != view_instance_id
+                  || entry.load_gen.load(Ordering::SeqCst) != expected_gen
+                {
+                  return;
+                }
+                entry.paint_ready_flag.store(false, Ordering::SeqCst);
+                entry.input_ready_flag.store(false, Ordering::SeqCst);
+                entry.paint_ready = false;
+                entry.input_ready = false;
+                entry.identity_probe = Arc::default();
               }
               mgr
                 .wait_paint_and_finalize_desktop(
@@ -3117,17 +3159,19 @@ impl SessionManager {
     account: AccountRecord,
   ) -> Result<(), String> {
     self
-      .prewarm_desktop_account_with_limit(app, account, false)
+      .prewarm_desktop_account_with_mode(app, account, PrewarmMode::Background)
       .await
   }
 
   #[cfg(desktop)]
-  pub(super) async fn prewarm_desktop_account_with_limit(
+  pub(super) async fn prewarm_desktop_account_with_mode(
     self: &Arc<Self>,
     app: &AppHandle,
     account: AccountRecord,
-    allow_evict_for_group: bool,
+    mode: PrewarmMode,
   ) -> Result<(), String> {
+    let allow_evict_for_group = mode != PrewarmMode::Background;
+    let ignore_memory_pressure = mode == PrewarmMode::GroupChat;
     let key = AccountKey {
       provider_id: account.provider_id,
       uuid: account.uuid.clone(),
@@ -3166,16 +3210,16 @@ impl SessionManager {
             drop(locked);
             self.emit_snapshot(app, &snap);
           }
-          return if allow_evict_for_group && !current_acc_keep_ready {
+          return if mode == PrewarmMode::GroupChat && !current_acc_keep_ready {
             Err("同代理出口正被其他窗口占用，无法同时预热".to_string())
           } else {
             Ok(())
           };
         }
       }
-      // 群聊成员是用户正在发起的工作，不因内存紧张而收紧；其余预热跟随内存压力。
+      // 只有群聊进行中的成员不因内存紧张收紧；「保持就绪」与后台预热都受当前内存上限约束。
       let configured_max = Self::effective_max_warm_views(&locked.store.settings);
-      let max_warm = if allow_evict_for_group {
+      let max_warm = if ignore_memory_pressure {
         configured_max
       } else {
         Self::runtime_warm_pool_cap(&locked.store.settings)
@@ -3202,7 +3246,7 @@ impl SessionManager {
           self.emit_snapshot(app, &snap);
           return Ok(());
         }
-        return if allow_evict_for_group {
+        return if mode == PrewarmMode::GroupChat {
           Err("后台常驻窗口数已达上限，请减少当前群聊或活跃会话后重试".to_string())
         } else {
           Ok(())
@@ -3224,7 +3268,7 @@ impl SessionManager {
 
     {
       let mut locked = self.inner.lock().await;
-      let max_warm = if allow_evict_for_group {
+      let max_warm = if ignore_memory_pressure {
         Self::effective_max_warm_views(&locked.store.settings)
       } else {
         Self::runtime_warm_pool_cap(&locked.store.settings)
@@ -3519,7 +3563,7 @@ impl SessionManager {
         let mgr = Arc::clone(self);
         let app_h = app.clone();
         tauri::async_runtime::spawn(async move {
-          let _ = mgr.prewarm_desktop_account_with_limit(&app_h, acc, false).await;
+          let _ = mgr.prewarm_desktop_account_with_mode(&app_h, acc, PrewarmMode::Background).await;
         });
       }
       Ok(())
@@ -5681,7 +5725,14 @@ impl SessionManager {
       {
         let seq_opt = {
           let locked = self.inner.lock().await;
-          locked.active_slot.as_ref().map(|s| s.switch_seq)
+          locked
+            .active_slot
+            .as_ref()
+            .filter(|s| {
+              s.account_key == key
+                && (view_instance_id == 0 || s.view_instance_id == view_instance_id)
+            })
+            .map(|s| s.switch_seq)
         };
         if let Some(seq) = seq_opt {
           let _ = crate::platform::mobile::update_account_title(app, seq, &title).await;
@@ -5727,8 +5778,20 @@ impl SessionManager {
         }
         #[cfg(mobile)]
         {
-          let next_seq = self.current_seq.load(Ordering::SeqCst);
-          let _ = crate::platform::mobile::close_active_session(app, next_seq).await;
+          let seq_opt = {
+            let locked = self.inner.lock().await;
+            locked
+              .active_slot
+              .as_ref()
+              .filter(|s| {
+                s.account_key == key
+                  && (view_instance_id == 0 || s.view_instance_id == view_instance_id)
+              })
+              .map(|s| s.switch_seq)
+          };
+          if let Some(next_seq) = seq_opt {
+            let _ = crate::platform::mobile::close_active_session(app, next_seq).await;
+          }
         }
       }
       if key.provider_id.is_xiaodou() && view_instance_id > 0 {
@@ -5751,8 +5814,17 @@ impl SessionManager {
           }
           #[cfg(mobile)]
           {
-            let next_seq = self.current_seq.load(Ordering::SeqCst);
-            let _ = crate::platform::mobile::close_active_session(app, next_seq).await;
+            let seq_opt = {
+              let locked = self.inner.lock().await;
+              locked
+                .active_slot
+                .as_ref()
+                .filter(|s| s.account_key == key && s.view_instance_id == view_instance_id)
+                .map(|s| s.switch_seq)
+            };
+            if let Some(next_seq) = seq_opt {
+              let _ = crate::platform::mobile::close_active_session(app, next_seq).await;
+            }
           }
         }
         let mgr_xd = Arc::clone(self);

@@ -1259,19 +1259,32 @@ export class SyncHubDO {
       }
       if (path === "/browser/device/poll") {
         if (slot.pollResolve) return jsonResp(409, { error: "poll_conflict" });
+        if (request.signal?.aborted) {
+          return jsonResp(200, body.jobsOnly === true ? { jobs: [] } : { jobs: [], job: null });
+        }
         if (slot.queue.length > 0) {
           const jobs = this.drainQueuedBrowserJobs(slot, body.jobsOnly === true);
           return jsonResp(200, body.jobsOnly === true ? { jobs } : { jobs, job: jobs[0] ?? null });
         }
         const jobs = await new Promise((resolve) => {
-          const timer = setTimeout(() => {
+          let timer = null;
+          const onAbort = () => {
             if (slot.pollResolve === done) slot.pollResolve = null;
-            resolve([]);
-          }, 10_000);
+            done([]);
+          };
           const done = (val) => {
-            clearTimeout(timer);
+            if (timer !== null) {
+              clearTimeout(timer);
+              timer = null;
+            }
+            request.signal?.removeEventListener("abort", onAbort);
             resolve(Array.isArray(val) ? val : []);
           };
+          timer = setTimeout(() => {
+            if (slot.pollResolve === done) slot.pollResolve = null;
+            done([]);
+          }, 10_000);
+          request.signal?.addEventListener("abort", onAbort, { once: true });
           slot.pollJobsOnly = body.jobsOnly === true;
           slot.pollResolve = done;
           this.wakeBrowserShareSlot(slot);

@@ -333,6 +333,7 @@ pub async fn check_for_updates(app: &AppHandle) -> Result<UpdateCheckResult, Str
   let current_version = app.package_info().version.to_string();
   let platform_key = crate::platform::current_platform_name();
   let user_agent = format!("agent-me/{current_version}");
+  let mut fallback_without_asset: Option<UpdateCheckResult> = None;
 
   for manifest_url in [LATEST_MANIFEST_URL, RAW_MANIFEST_URL, JSDELIVR_MANIFEST_URL] {
     if let Ok((200..=299, body)) =
@@ -341,38 +342,74 @@ pub async fn check_for_updates(app: &AppHandle) -> Result<UpdateCheckResult, Str
       if let Ok(manifest) = serde_json::from_str::<LatestManifest>(&body) {
         let latest_version = clean_version(&manifest.version).to_string();
         let asset = manifest.platforms.get(platform_key);
+        let download_url = asset
+          .map(|a| a.url.trim().to_string())
+          .filter(|u| !u.is_empty());
         let has_update = is_newer_version(&current_version, &latest_version);
-        return Ok(UpdateCheckResult {
-          current_version,
+        let res = UpdateCheckResult {
+          current_version: current_version.clone(),
           latest_version: if latest_version.is_empty() {
-            app.package_info().version.to_string()
+            current_version.clone()
           } else {
             latest_version
           },
           has_update,
           release_notes: manifest.notes,
           pub_date: manifest.pub_date,
-          download_url: asset.map(|a| a.url.clone()),
+          download_url: download_url.clone(),
           sha256: asset.and_then(|a| extract_sha256_digest(a.sha256.as_deref())),
           filename: asset.and_then(|a| a.filename.clone()),
           size: asset.and_then(|a| a.size),
           release_page_url: manifest
             .release_page_url
             .unwrap_or_else(|| RELEASES_PAGE_URL.to_string()),
+        };
+        if !has_update {
+          if fallback_without_asset.is_none() {
+            return Ok(res);
+          }
+          continue;
+        }
+        if download_url.is_some() {
+          let fallback_is_newer = fallback_without_asset
+            .as_ref()
+            .is_some_and(|prev| is_newer_version(&res.latest_version, &prev.latest_version));
+          if !fallback_is_newer {
+            return Ok(res);
+          }
+        }
+        let replace_fallback = fallback_without_asset.as_ref().is_none_or(|prev| {
+          is_newer_version(&prev.latest_version, &res.latest_version)
         });
+        if replace_fallback {
+          fallback_without_asset = Some(res);
+        }
       }
     }
   }
 
-  let (status, body) = fetch_text_with_status(
+  let api_fetch = fetch_text_with_status(
     app,
     GITHUB_LATEST_API_URL,
     &user_agent,
     Some("application/vnd.github+json"),
   )
-  .await?;
+  .await;
+
+  let (status, body) = match api_fetch {
+    Ok(pair) => pair,
+    Err(err) => {
+      if let Some(fallback) = fallback_without_asset {
+        return Ok(fallback);
+      }
+      return Err(err);
+    }
+  };
 
   if status == 404 {
+    if let Some(fallback) = fallback_without_asset {
+      return Ok(fallback);
+    }
     return Ok(UpdateCheckResult {
       current_version: current_version.clone(),
       latest_version: current_version,
@@ -388,16 +425,25 @@ pub async fn check_for_updates(app: &AppHandle) -> Result<UpdateCheckResult, Str
   }
 
   if !(200..=299).contains(&status) {
+    if let Some(fallback) = fallback_without_asset {
+      return Ok(fallback);
+    }
     return Err(format!("检查更新失败（GitHub API HTTP {status}）"));
   }
 
-  let release: GithubRelease =
-    serde_json::from_str(&body).map_err(|e| format!("解析更新信息失败: {e}"))?;
+  let release: GithubRelease = match serde_json::from_str(&body) {
+    Ok(r) => r,
+    Err(e) => {
+      if let Some(fallback) = fallback_without_asset {
+        return Ok(fallback);
+      }
+      return Err(format!("解析更新信息失败: {e}"));
+    }
+  };
   let latest_version = clean_version(&release.tag_name).to_string();
   let has_update = is_newer_version(&current_version, &latest_version);
   let asset = select_github_asset(&release.assets, platform_key);
-
-  Ok(UpdateCheckResult {
+  let api_result = UpdateCheckResult {
     current_version: current_version.clone(),
     latest_version: if latest_version.is_empty() {
       current_version
@@ -414,7 +460,15 @@ pub async fn check_for_updates(app: &AppHandle) -> Result<UpdateCheckResult, Str
     release_page_url: release
       .html_url
       .unwrap_or_else(|| RELEASES_PAGE_URL.to_string()),
-  })
+  };
+  if api_result.download_url.is_none() {
+    if let Some(fallback) = fallback_without_asset {
+      if !api_result.has_update || is_newer_version(&api_result.latest_version, &fallback.latest_version) {
+        return Ok(fallback);
+      }
+    }
+  }
+  Ok(api_result)
 }
 
 #[cfg(desktop)]
@@ -777,6 +831,8 @@ async fn install_windows_update(
   dest_path: &std::path::Path,
   downloaded: u64,
 ) -> Result<InstallUpdateOutcome, String> {
+  use tauri::Manager as _;
+
   let lower_name = dest_path
     .file_name()
     .and_then(|n| n.to_str())
@@ -792,8 +848,15 @@ async fn install_windows_update(
     downloaded,
     Some(downloaded),
     Some(100),
-    "正在启动安装程序...",
+    "正在停止后台代理并启动安装程序...",
   );
+
+  if let Some(mgr) = app.try_state::<std::sync::Arc<crate::session_manager::SessionManager>>() {
+    if let Err(err) = mgr.flush_pending_store_save().await {
+      eprintln!("[updater] 更新前保存配置失败: {err}");
+    }
+  }
+  crate::singbox_sidecar::shutdown_all();
 
   std::process::Command::new(dest_path)
     .args(["/P", "/UPDATE", "/R"])
@@ -805,13 +868,7 @@ async fn install_windows_update(
 
   let app_clone = app.clone();
   tauri::async_runtime::spawn(async move {
-    use tauri::Manager as _;
-    tokio::time::sleep(std::time::Duration::from_millis(350)).await;
-    if let Some(mgr) = app_clone.try_state::<std::sync::Arc<crate::session_manager::SessionManager>>() {
-      if let Err(err) = mgr.flush_pending_store_save().await {
-        eprintln!("[updater] 重启前保存配置失败: {err}");
-      }
-    }
+    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
     crate::mark_quit_requested();
     crate::cleanup_tray_before_exit(&app_clone);
     app_clone.exit(0);

@@ -159,8 +159,10 @@ import {
   renderQuotaDetailPanel,
   renderQuotaOrb,
   renderQuotaTime,
+  renderReadinessPip,
   refreshQuotaTimes,
   resolveAccountPresence,
+  resolveAccountReadinessPip,
   resolveQuotaState,
 } from "./utils/quota";
 import { countDashboardAlerts, searchAllMessages } from "./utils/search";
@@ -243,6 +245,40 @@ import type {
 const proxyHealthMap = new Map<string, AccountProxyHealthResult>();
 const routeChecks = new AccountRouteChecks();
 const switchedRoutes = new Map<string, { previous: RouteChoice; timer: number; rechecked: boolean }>();
+const routeRecheckTimers = new Map<string, number>();
+
+function scheduleRouteHealthRecheck(acc: AccountRecord): void {
+  if (!snapshot || isMobilePlatform(snapshot.platform)) return;
+  if (!acc.proxyPoolId && !acc.proxyUrl) return;
+  const key = proxyHealthKey(acc.providerId, acc.uuid);
+  if (switchedRoutes.has(key) || proxyHealthMap.has(key)) return;
+  window.clearTimeout(routeRecheckTimers.get(key));
+  const timer = window.setTimeout(() => {
+    routeRecheckTimers.delete(key);
+    if (!snapshot || isMobilePlatform(snapshot.platform)) return;
+    const current = findAccountRecord(snapshot, acc);
+    if (!current || (!current.proxyPoolId && !current.proxyUrl)) return;
+    if (switchedRoutes.has(key) || proxyHealthMap.has(key)) return;
+    void refreshProxyHealth(current.providerId, current.uuid);
+  }, 450);
+  routeRecheckTimers.set(key, timer);
+}
+
+function refreshMissingProxyHealthForAllProviders(state: ManagerSnapshot | null): void {
+  if (!state || isMobilePlatform(state.platform)) return;
+  const pids = new Set<ProviderId>();
+  for (const a of state.accounts) {
+    if (
+      (a.proxyPoolId || a.proxyUrl) &&
+      !proxyHealthMap.has(proxyHealthKey(a.providerId, a.uuid))
+    ) {
+      pids.add(a.providerId);
+    }
+  }
+  pids.forEach((pid) => {
+    void refreshProxyHealth(pid);
+  });
+}
 
 function forgetRouteSwitch(key: string): void {
   window.clearTimeout(switchedRoutes.get(key)?.timer);
@@ -262,7 +298,13 @@ function syncRouteChecks(state: ManagerSnapshot): void {
         if (current && sameAccountRoute(current, resolved)) void verifyRouteSwitch(saved.previous, current, true);
         else forgetRouteSwitch(key);
       });
-    } else forgetRouteSwitch(key);
+    } else {
+      forgetRouteSwitch(key);
+      const targetAcc =
+        resolved ??
+        state.accounts.find((a) => proxyHealthKey(a.providerId, a.uuid) === key);
+      if (targetAcc) scheduleRouteHealthRecheck(targetAcc);
+    }
   });
 }
 
@@ -1854,6 +1896,10 @@ let lastDesktopNoticeText: string | null = null;
 let desktopNoticeTimer: number | undefined;
 let desktopNoticeHovering = false;
 let draggingAccountUuid: string | null = null;
+let suppressAccountClickUntil = 0;
+let activeLongPressDragCleanup: (() => void) | null = null;
+let isAccountDragReordering = false;
+let deferredFullRenderAfterDrag = false;
 
 function clearDesktopNoticeTimer(): void {
   if (desktopNoticeTimer !== undefined) {
@@ -2419,7 +2465,7 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
         <div class="wx-chat-row ${active ? "active" : ""} ${pinned ? "pinned" : ""}" data-select-group-id="${escapeHtml(g.id)}">
           <div class="wx-chat-avatar wx-group-avatar-wrap">
             ${renderGroupAvatarGrid(state, g)}
-            ${unread > 0 ? renderUnreadBadgeHtml(unread) : needsAuth ? `<span class="wx-presence-dot offline" title="${tHtml("部分成员需重新认证")}">!</span>` : ""}
+            ${unread > 0 ? renderUnreadBadgeHtml(unread) : needsAuth ? `<span class="wx-presence-dot offline" title="${tHtml("部分成员需重新认证")}"></span>` : ""}
           </div>
           <div class="wx-chat-body">
             <div class="wx-chat-top">
@@ -2514,10 +2560,10 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
           <div class="wx-chat-avatar ${isAlertSub ? "warn" : ""}">
             ${(() => {
               const av = resolveAccountAvatarUrl(acc);
-              return av ? `<img src="${escapeHtml(av)}" alt="" class="wx-avatar-img" />` : `<span>${escapeHtml(computeAvatarText(acc))}</span>`;
+              return av ? `<img src="${escapeHtml(av)}" alt="" class="wx-avatar-img" draggable="false" />` : `<span>${escapeHtml(computeAvatarText(acc))}</span>`;
             })()}
             <span class="wx-micro-badge">${renderProviderLogo(prov, "wx-micro-logo")}</span>
-            ${renderPresencePip(presence)}
+            ${renderReadinessPip(resolveAccountReadinessPip(state, acc))}
             ${unread > 0 ? renderUnreadBadgeHtml(unread) : ""}
           </div>
           <div class="wx-chat-body">
@@ -3220,7 +3266,6 @@ function renderDesktopDetailDrawer(
                   : `data-provider-id="${escapeHtml(m.providerId)}" data-switch-uuid="${escapeHtml(m.uuid)}"`;
                 const ch = Array.from((meta.alias || "A").trim())[0] || "A";
                 const accRec = !isExternalProviderId(m.providerId) ? findAccountRecord(state, m) : undefined;
-                const mPresence = accRec ? resolveAccountPresence(state, accRec) : null;
                 return `
                   <button class="wx-drawer-grid-item" ${memberAttr} title="${escapeHtml(`${meta.alias} (${meta.providerShort})${role ? ` · ${role}` : ""}`)}" type="button">
                     <span class="wx-drawer-grid-avatar">
@@ -3228,7 +3273,7 @@ function renderDesktopDetailDrawer(
                         const av = resolveAccountAvatarUrl(accRec);
                         return av ? `<img src="${escapeHtml(av)}" alt="" class="wx-avatar-img" />` : `<span>${escapeHtml(ch.toUpperCase())}</span>`;
                       })()}
-                      ${mPresence ? renderPresencePip(mPresence) : ""}
+                      ${accRec ? renderReadinessPip(resolveAccountReadinessPip(state, accRec)) : ""}
                     </span>
                     <span class="wx-drawer-grid-name">${escapeHtml(meta.alias)}</span>
                   </button>
@@ -4039,6 +4084,10 @@ function restoreScrollPosition(): void {
 }
 
 function rerenderPreservingScroll(): void {
+  if (isAccountDragReordering) {
+    deferredFullRenderAfterDrag = true;
+    return;
+  }
   render();
 }
 
@@ -4323,19 +4372,19 @@ async function callCommand(
           groupChatsVersion: snapshot.groupChatsVersion,
           cueDirectChatsVersion: snapshot.cueDirectChats ? snapshot.cueDirectChatsVersion : undefined,
         });
-        if (myGen !== navSwitchGen) return true;
+        if (myGen !== navSwitchGen) return false;
         const restored = restoreSwitchHistory(reply, snapshot);
         if (restored) {
           nextSnap = restored;
         } else {
           const full = await invoke<ManagerSnapshot>("get_manager_state");
-          if (myGen !== navSwitchGen) return true;
+          if (myGen !== navSwitchGen) return false;
           nextSnap = reconcileHistory(full, snapshot);
         }
       } else {
         nextSnap = await invoke<ManagerSnapshot>(cmd, args);
       }
-      if (myGen !== navSwitchGen) return true;
+      if (myGen !== navSwitchGen) return false;
       snapshot = nextSnap;
       invalidateCachedCustomReplySound();
       syncViewModeFromSnapshot(snapshot);
@@ -4354,11 +4403,24 @@ async function callCommand(
     }
   }
   if (isGroupSendCmd) {
+    const sendNavGen = navSwitchGen;
     saveScrollPosition();
     try {
-      snapshot = await invoke<ManagerSnapshot>(cmd, args);
+      const nextSnap = await invoke<ManagerSnapshot>(cmd, args);
+      const merged = reconcileHistory(nextSnap, snapshot);
       invalidateCachedCustomReplySound();
-      syncViewModeFromSnapshot(snapshot);
+      if (sendNavGen === navSwitchGen) {
+        snapshot = merged;
+        syncViewModeFromSnapshot(snapshot);
+      } else if (snapshot) {
+        snapshot = {
+          ...merged,
+          activeAccount: snapshot.activeAccount,
+          activeGroupId: snapshot.activeGroupId,
+          selectedProviderId: snapshot.selectedProviderId,
+          switchingAccount: snapshot.switchingAccount,
+        };
+      }
       return true;
     } catch (err) {
       if (snapshot) {
@@ -4399,6 +4461,7 @@ async function callCommand(
         modal.kind === "group-knowledge") ||
       ((cmd === "upsert_external_agent" || cmd === "delete_external_agent") &&
         modal.kind === "external-agents") ||
+      ((cmd === "save_proxy_pool" || cmd === "delete_proxy_pool") && modal.kind === "proxy-pool") ||
       (cmd === "update_app_settings" && modal.kind === "settings")
     ) {
       modal.error = String(err);
@@ -5677,7 +5740,7 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
         <div class="wx-chat-row wx-mob-chat-row ${active ? "active" : ""}" data-select-group-id="${escapeHtml(g.id)}">
           <div class="wx-chat-avatar wx-group-avatar-wrap">
             ${renderGroupAvatarGrid(state, g)}
-            ${unread > 0 ? renderUnreadBadgeHtml(unread) : hasNeedsAuth ? `<span class="wx-presence-dot offline" title="${tHtml("部分成员需重新认证")}">!</span>` : ""}
+            ${unread > 0 ? renderUnreadBadgeHtml(unread) : hasNeedsAuth ? `<span class="wx-presence-dot offline" title="${tHtml("部分成员需重新认证")}"></span>` : ""}
           </div>
           <div class="wx-chat-body">
             <div class="wx-chat-top">
@@ -5753,7 +5816,7 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
               return av ? `<img src="${escapeHtml(av)}" alt="" class="wx-avatar-img" draggable="false" />` : `<span>${escapeHtml(computeAvatarText(acc))}</span>`;
             })()}
             <span class="wx-micro-badge">${renderProviderLogo(prov, "wx-micro-logo")}</span>
-            ${renderPresencePip(presence)}
+            ${renderReadinessPip(resolveAccountReadinessPip(state, acc))}
             ${unread > 0 ? renderUnreadBadgeHtml(unread) : ""}
           </div>
           <div class="wx-chat-body">
@@ -10625,7 +10688,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       alias: resolveMemberMeta(state, m).alias,
       providerShort: memberProviderTag(m.providerId),
     }));
-    const inline = extractComposerAtMentions(combinedContent, membersForMention);
+    const inline = extractComposerAtMentions(raw, membersForMention);
     let chosenAutoChannels: string[] = [];
     if (!inline.isAll) {
       const explicitForConflict = inline.hasMention ? inline.targets : chosen;
@@ -11930,15 +11993,16 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     cur.error = undefined;
     render();
     try {
+      const isSelfHosted = cur.cloudProvider === "self_hosted";
       const qr = await invoke<CloudSyncConfigQrResult>("export_cloud_sync_config_qr", {
         config: buildCloudRequestConfig(cur),
         syncPassphrase: cur.webdavSyncPassDraft,
-        autoSyncEnabled: cur.webdavAutoEnabled,
-        autoPullOnStartup: cur.webdavAutoPullStartup,
-        autoPushOnAuth: cur.cloudAutoPushOnAuth,
-        autoPullOnResume: cur.cloudAutoPullOnResume,
+        autoSyncEnabled: isSelfHosted ? cur.selfHostedRealtimeEnabled : cur.webdavAutoEnabled,
+        autoPullOnStartup: isSelfHosted ? true : cur.webdavAutoPullStartup,
+        autoPushOnAuth: isSelfHosted ? true : cur.cloudAutoPushOnAuth,
+        autoPullOnResume: isSelfHosted ? true : cur.cloudAutoPullOnResume,
         autoPushIntervalMins: cur.webdavAutoIntervalMins,
-        autoIncludeProxy: cur.webdavAutoIncludeProxy,
+        autoIncludeProxy: isSelfHosted ? cur.includeProxy : cur.webdavAutoIncludeProxy,
       });
       if (modal === cur) {
         cur.cloudConfigQr = qr;
@@ -13813,6 +13877,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     await setModal({ kind: "update" });
     const stale =
       !updateState.result ||
+      (updateState.result.hasUpdate && !updateState.result.downloadUrl) ||
       (!updateState.result.hasUpdate && Date.now() - updateState.lastCheckedAt > 5 * 60 * 1000);
     if (stale && !updateState.checking && !updateState.installing) {
       await runCheckForUpdates(false);
@@ -14089,6 +14154,9 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     });
   });
 
+  activeLongPressDragCleanup?.();
+  activeLongPressDragCleanup = null;
+
   document.querySelectorAll<HTMLElement>("[data-switch-uuid]").forEach((row) => {
     row.addEventListener("dragstart", (ev) => {
       if (
@@ -14237,12 +14305,478 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     });
 
     row.addEventListener("click", async () => {
+      if (Date.now() < suppressAccountClickUntil) return;
       clearHoverPrewarmTimer();
       const uuid = row.dataset.switchUuid;
       if (!uuid) return;
       const targetPid = resolveElementProviderId(row, provider.id);
       await openAccountSession(targetPid, uuid);
     });
+
+    if (row.classList.contains("wx-chat-row") && !row.classList.contains("wx-mob-chat-row")) {
+      row.addEventListener("pointerdown", (ev) => {
+        if (
+          ev.button !== 0 ||
+          isMobilePlatform(state.platform) ||
+          modal.kind !== "none" ||
+          state.conflicts.length > 0 ||
+          busy ||
+          desktopSearchQuery.trim().length > 0 ||
+          isAccountDragReordering
+        ) {
+          return;
+        }
+        const hitEl = ev.target as Element | null;
+        if (hitEl?.closest("button, a, input")) return;
+        const srcUuid = row.dataset.switchUuid;
+        if (!srcUuid) return;
+        const srcPid = resolveElementProviderId(row, provider.id);
+        const listEl = row.closest<HTMLElement>(".wx-chat-list");
+        if (!listEl) return;
+        const scrollEl = row.closest<HTMLElement>(".wx-list-scroll");
+        const peerSelector = `.wx-chat-row[data-switch-uuid][data-provider-id="${CSS.escape(srcPid)}"]`;
+        if (listEl.querySelectorAll(peerSelector).length < 2) return;
+
+        const srcPinned = row.classList.contains("pinned");
+        const pointerId = ev.pointerId;
+        const startX = ev.clientX;
+        const startY = ev.clientY;
+        let lastClientX = startX;
+        let lastClientY = startY;
+        let activeDrag = false;
+        let settling = false;
+        let cleanedUp = false;
+        let ghostEl: HTMLDivElement | null = null;
+        let ghostCard: HTMLElement | null = null;
+        let ghostBaseLeft = 0;
+        let ghostBaseTop = 0;
+        let dragHeight = 0;
+        let originalNextSibling: ChildNode | null = null;
+        let initialVisibleUuids: string[] = [];
+        let autoScrollRafId: number | null = null;
+        let settleTimer: number | null = null;
+        let onExternalInterrupt: (() => void) | null = null;
+
+        const detachListeners = () => {
+          window.removeEventListener("pointermove", onMove);
+          window.removeEventListener("pointerup", onUp);
+          window.removeEventListener("pointercancel", onCancel);
+          window.removeEventListener("keydown", onKey);
+          window.removeEventListener("blur", onBlur);
+        };
+
+        const stopAutoScroll = () => {
+          if (autoScrollRafId !== null) {
+            cancelAnimationFrame(autoScrollRafId);
+            autoScrollRafId = null;
+          }
+        };
+
+        const clearSiblingTransforms = () => {
+          Array.from(listEl.children).forEach((child) => {
+            if (child instanceof HTMLElement) {
+              child.style.transition = "";
+              child.style.transform = "";
+            }
+          });
+        };
+
+        const cleanup = (restoreDom: boolean, flushDeferred: boolean) => {
+          if (cleanedUp) return;
+          cleanedUp = true;
+          window.clearTimeout(pressFeedbackTimer);
+          window.clearTimeout(holdTimer);
+          if (settleTimer !== null) {
+            window.clearTimeout(settleTimer);
+            settleTimer = null;
+          }
+          stopAutoScroll();
+          detachListeners();
+          if (restoreDom && activeDrag && !settling) {
+            if (originalNextSibling && originalNextSibling.parentNode === listEl) {
+              listEl.insertBefore(row, originalNextSibling);
+            } else if (originalNextSibling === null && row.parentNode === listEl) {
+              listEl.appendChild(row);
+            }
+          }
+          ghostEl?.remove();
+          ghostEl = null;
+          ghostCard = null;
+          row.classList.remove("wx-drag-pressing", "wx-drag-placeholder", "dragging");
+          listEl.classList.remove("wx-drag-reordering");
+          document.body.classList.remove("wx-body-drag-reordering");
+          clearSiblingTransforms();
+          try {
+            if (row.hasPointerCapture(pointerId)) row.releasePointerCapture(pointerId);
+          } catch {}
+          if (activeLongPressDragCleanup === forceCleanup) activeLongPressDragCleanup = null;
+          endAccountDragReordering(flushDeferred);
+        };
+
+        const forceCleanup = () => {
+          if (settling && !cleanedUp) {
+            onExternalInterrupt?.();
+          }
+          cleanup(false, false);
+        };
+
+        const resolveTargetPinned = (): boolean => {
+          const peers = Array.from(listEl.querySelectorAll<HTMLElement>(peerSelector));
+          const idx = peers.indexOf(row);
+          const prevPeer = idx > 0 ? peers[idx - 1] : null;
+          const nextPeer = idx >= 0 && idx < peers.length - 1 ? peers[idx + 1] : null;
+          if (nextPeer?.classList.contains("pinned")) return true;
+          if (prevPeer && !prevPeer.classList.contains("pinned")) return false;
+          return srcPinned;
+        };
+
+        const moveRowWithFlip = (applyMove: () => void) => {
+          const siblings = Array.from(listEl.children).filter(
+            (el): el is HTMLElement => el instanceof HTMLElement && el !== row
+          );
+          const beforeTops = new Map<HTMLElement, number>();
+          siblings.forEach((el) => {
+            beforeTops.set(el, el.getBoundingClientRect().top);
+          });
+          applyMove();
+          let anyMoved = false;
+          siblings.forEach((el) => {
+            el.style.transition = "none";
+            el.style.transform = "";
+          });
+          siblings.forEach((el) => {
+            const before = beforeTops.get(el);
+            if (before === undefined) return;
+            const delta = before - el.getBoundingClientRect().top;
+            if (Math.abs(delta) >= 0.5) {
+              el.style.transform = `translate3d(0, ${delta}px, 0)`;
+              anyMoved = true;
+            }
+          });
+          if (anyMoved) {
+            void listEl.offsetHeight;
+          }
+          siblings.forEach((el) => {
+            el.style.transition = "";
+            el.style.transform = "";
+          });
+        };
+
+        const updateDragPosition = (clientX: number, clientY: number) => {
+          if (!activeDrag || settling || !ghostEl) return;
+          const rawDy = clientY - startY;
+          let ghostTop = ghostBaseTop + rawDy;
+          if (scrollEl) {
+            const sr = scrollEl.getBoundingClientRect();
+            ghostTop = Math.max(
+              sr.top - dragHeight * 0.35,
+              Math.min(sr.bottom - dragHeight * 0.65, ghostTop)
+            );
+          }
+          const dy = ghostTop - ghostBaseTop;
+          const dx = Math.max(-8, Math.min(8, (clientX - startX) * 0.16));
+          ghostEl.style.transform = `translate3d(${dx}px, ${dy}px, 0)`;
+
+          const ghostCenterY = ghostTop + dragHeight / 2;
+          const peers = Array.from(listEl.querySelectorAll<HTMLElement>(peerSelector));
+          const curIdx = peers.indexOf(row);
+          if (curIdx === -1) return;
+          const listTop = listEl.getBoundingClientRect().top;
+
+          let swapBefore: HTMLElement | null = null;
+          for (let i = 0; i < curIdx; i += 1) {
+            const p = peers[i];
+            const mid = listTop + p.offsetTop + p.offsetHeight / 2;
+            if (mid > ghostCenterY) {
+              swapBefore = p;
+              break;
+            }
+          }
+          if (swapBefore) {
+            const swapIdx = peers.indexOf(swapBefore);
+            const prevBeforeSwap = swapIdx > 0 ? peers[swapIdx - 1] : null;
+            if (
+              srcPinned &&
+              !swapBefore.classList.contains("pinned") &&
+              (!prevBeforeSwap || prevBeforeSwap.classList.contains("pinned"))
+            ) {
+              const firstUnpinnedGroup = Array.from(
+                listEl.querySelectorAll<HTMLElement>('.wx-chat-row[data-select-group-id]:not(.pinned)')
+              ).find((grp) => grp.offsetTop < swapBefore!.offsetTop && (!prevBeforeSwap || grp.offsetTop > prevBeforeSwap.offsetTop));
+              if (firstUnpinnedGroup) {
+                moveRowWithFlip(() => firstUnpinnedGroup.before(row));
+              } else {
+                moveRowWithFlip(() => swapBefore!.before(row));
+              }
+            } else {
+              moveRowWithFlip(() => swapBefore!.before(row));
+            }
+          } else {
+            let swapAfter: HTMLElement | null = null;
+            for (let i = peers.length - 1; i > curIdx; i -= 1) {
+              const p = peers[i];
+              const mid = listTop + p.offsetTop + p.offsetHeight / 2;
+              if (mid < ghostCenterY) {
+                swapAfter = p;
+                break;
+              }
+            }
+            if (swapAfter) {
+              const swapIdx = peers.indexOf(swapAfter);
+              const nextAfterSwap = swapIdx + 1 < peers.length ? peers[swapIdx + 1] : null;
+              if (
+                !srcPinned &&
+                swapAfter.classList.contains("pinned") &&
+                !nextAfterSwap?.classList.contains("pinned")
+              ) {
+                if (nextAfterSwap) {
+                  moveRowWithFlip(() => nextAfterSwap.before(row));
+                } else {
+                  const unpinnedGroups = Array.from(
+                    listEl.querySelectorAll<HTMLElement>('.wx-chat-row[data-select-group-id]:not(.pinned)')
+                  );
+                  const lastUnpinnedGroup = unpinnedGroups[unpinnedGroups.length - 1] ?? null;
+                  if (lastUnpinnedGroup && lastUnpinnedGroup.offsetTop > swapAfter.offsetTop) {
+                    moveRowWithFlip(() => lastUnpinnedGroup.after(row));
+                  } else {
+                    moveRowWithFlip(() => swapAfter!.after(row));
+                  }
+                }
+              } else {
+                moveRowWithFlip(() => swapAfter!.after(row));
+              }
+            }
+          }
+
+          if (ghostCard) {
+            ghostCard.classList.toggle("pinned", resolveTargetPinned());
+          }
+        };
+
+        const stepAutoScroll = () => {
+          autoScrollRafId = null;
+          if (!activeDrag || settling || !scrollEl) return;
+          const sr = scrollEl.getBoundingClientRect();
+          const edgeZone = 44;
+          let deltaScroll = 0;
+          if (lastClientY < sr.top + edgeZone) {
+            const ratio = Math.min(1, (sr.top + edgeZone - lastClientY) / edgeZone);
+            deltaScroll = -Math.max(2, Math.min(12, Math.ceil(ratio * 11)));
+          } else if (lastClientY > sr.bottom - edgeZone) {
+            const ratio = Math.min(1, (lastClientY - (sr.bottom - edgeZone)) / edgeZone);
+            deltaScroll = Math.max(2, Math.min(12, Math.ceil(ratio * 11)));
+          }
+          if (deltaScroll !== 0) {
+            const prevTop = scrollEl.scrollTop;
+            scrollEl.scrollTop += deltaScroll;
+            if (scrollEl.scrollTop !== prevTop) {
+              updateDragPosition(lastClientX, lastClientY);
+            }
+          }
+          autoScrollRafId = requestAnimationFrame(stepAutoScroll);
+        };
+
+        const onMove = (e: PointerEvent) => {
+          if (e.pointerId !== pointerId) return;
+          lastClientX = e.clientX;
+          lastClientY = e.clientY;
+          if (!activeDrag) {
+            if (Math.hypot(e.clientX - startX, e.clientY - startY) > 8) {
+              cleanup(false, false);
+            }
+            return;
+          }
+          if (settling) return;
+          e.preventDefault();
+          updateDragPosition(e.clientX, e.clientY);
+        };
+
+        const onUp = (e: PointerEvent) => {
+          if (e.pointerId !== pointerId) return;
+          if (!activeDrag) {
+            cleanup(false, false);
+            return;
+          }
+          if (settling) return;
+          settling = true;
+          stopAutoScroll();
+          detachListeners();
+          try {
+            if (row.hasPointerCapture(pointerId)) row.releasePointerCapture(pointerId);
+          } catch {}
+          suppressAccountClickUntil = Date.now() + 320;
+
+          const finalPeers = Array.from(listEl.querySelectorAll<HTMLElement>(peerSelector));
+          const visibleUuids = finalPeers
+            .map((el) => el.dataset.switchUuid)
+            .filter((u): u is string => Boolean(u));
+          const beforeOrder = state.accounts
+            .filter((a) => a.providerId === srcPid)
+            .map((a) => a.uuid);
+
+          let ordered: string[];
+          if (visibleUuids.length === beforeOrder.length) {
+            ordered = visibleUuids;
+          } else {
+            const visibleSet = new Set(visibleUuids);
+            let vi = 0;
+            ordered = beforeOrder.map((u) => (visibleSet.has(u) && vi < visibleUuids.length ? visibleUuids[vi++] : u));
+          }
+
+          const targetPinned = resolveTargetPinned();
+          const pinChanged = targetPinned !== srcPinned;
+          const visualOrderChanged =
+            visibleUuids.length === initialVisibleUuids.length &&
+            visibleUuids.some((u, i) => u !== initialVisibleUuids[i]);
+          const orderChanged =
+            visualOrderChanged &&
+            ordered.length === beforeOrder.length &&
+            ordered.some((u, i) => u !== beforeOrder[i]);
+
+          if (
+            !visualOrderChanged &&
+            !pinChanged &&
+            row.parentNode === listEl &&
+            row.nextSibling !== originalNextSibling
+          ) {
+            moveRowWithFlip(() => {
+              if (originalNextSibling && originalNextSibling.parentNode === listEl) {
+                listEl.insertBefore(row, originalNextSibling);
+              } else {
+                listEl.appendChild(row);
+              }
+            });
+          }
+
+          let dropCommitted = false;
+          const commitDropOnce = (fromInterrupt: boolean) => {
+            if (dropCommitted) return;
+            dropCommitted = true;
+            if (pinChanged) {
+              const itemId = `acc:${srcPid}:${srcUuid}`;
+              if (targetPinned) desktopPinnedIds.add(itemId);
+              else desktopPinnedIds.delete(itemId);
+              saveStringSetStorage(DESKTOP_PINNED_IDS_KEY, desktopPinnedIds);
+            }
+            if (orderChanged) {
+              deferredFullRenderAfterDrag = false;
+              const run = () =>
+                callCommand("reorder_accounts", {
+                  providerId: srcPid,
+                  orderedUuids: ordered,
+                });
+              if (fromInterrupt) queueMicrotask(() => void run());
+              else void run();
+            } else if (pinChanged) {
+              deferredFullRenderAfterDrag = false;
+              if (fromInterrupt) queueMicrotask(() => rerenderPreservingScroll());
+              else rerenderPreservingScroll();
+            }
+          };
+          onExternalInterrupt = () => commitDropOnce(true);
+
+          if (ghostEl) {
+            const destRect = row.getBoundingClientRect();
+            ghostEl.classList.add("is-dropping");
+            ghostEl.style.transform = `translate3d(${destRect.left - ghostBaseLeft}px, ${destRect.top - ghostBaseTop}px, 0)`;
+          }
+
+          settleTimer = window.setTimeout(() => {
+            settleTimer = null;
+            onExternalInterrupt = null;
+            row.classList.toggle("pinned", targetPinned);
+            cleanup(false, !(orderChanged || pinChanged));
+            commitDropOnce(false);
+          }, 165);
+        };
+
+        const onCancel = (e: PointerEvent) => {
+          if (e.pointerId !== pointerId) return;
+          if (settling) return;
+          if (activeDrag) suppressAccountClickUntil = Date.now() + 300;
+          cleanup(true, true);
+        };
+
+        const onKey = (e: KeyboardEvent) => {
+          if (e.key === "Escape" && !settling) {
+            if (activeDrag) suppressAccountClickUntil = Date.now() + 300;
+            cleanup(true, true);
+          }
+        };
+
+        const onBlur = () => {
+          if (settling) return;
+          if (activeDrag) suppressAccountClickUntil = Date.now() + 300;
+          cleanup(true, true);
+        };
+
+        activeLongPressDragCleanup?.();
+        activeLongPressDragCleanup = forceCleanup;
+
+        const pressFeedbackTimer = window.setTimeout(() => {
+          if (!activeDrag && !cleanedUp) {
+            row.classList.add("wx-drag-pressing");
+          }
+        }, 60);
+
+        const holdTimer = window.setTimeout(() => {
+          if (cleanedUp) return;
+          row.classList.remove("wx-drag-pressing");
+          const startRect = row.getBoundingClientRect();
+          ghostBaseLeft = startRect.left;
+          ghostBaseTop = startRect.top;
+          dragHeight = startRect.height;
+          originalNextSibling = row.nextSibling;
+          initialVisibleUuids = Array.from(listEl.querySelectorAll<HTMLElement>(peerSelector))
+            .map((el) => el.dataset.switchUuid)
+            .filter((u): u is string => Boolean(u));
+
+          const ghost = document.createElement("div");
+          ghost.className = "wx-drag-ghost";
+          ghost.style.left = `${ghostBaseLeft}px`;
+          ghost.style.top = `${ghostBaseTop}px`;
+          ghost.style.width = `${startRect.width}px`;
+          ghost.style.height = `${startRect.height}px`;
+          ghost.style.transform = "translate3d(0, 0, 0)";
+
+          const clone = row.cloneNode(true) as HTMLElement;
+          clone.removeAttribute("data-switch-uuid");
+          clone.removeAttribute("data-provider-id");
+          clone.removeAttribute("draggable");
+          clone.classList.remove("wx-drag-pressing", "wx-drag-placeholder", "dragging", "is-low-quota");
+          clone.classList.add("wx-drag-ghost-card");
+          clone.querySelectorAll(".wx-chat-sub-ops").forEach((el) => el.remove());
+
+          ghost.appendChild(clone);
+          const mountRoot =
+            document.querySelector<HTMLElement>(".desktop-shell.wx-desktop") ?? document.body;
+          mountRoot.appendChild(ghost);
+          ghostEl = ghost;
+          ghostCard = clone;
+
+          activeDrag = true;
+          isAccountDragReordering = true;
+          clearHoverPrewarmTimer();
+          row.classList.add("wx-drag-placeholder");
+          listEl.classList.add("wx-drag-reordering");
+          document.body.classList.add("wx-body-drag-reordering");
+          try {
+            row.setPointerCapture(pointerId);
+          } catch {}
+
+          updateDragPosition(lastClientX, lastClientY);
+          if (scrollEl) {
+            autoScrollRafId = requestAnimationFrame(stepAutoScroll);
+          }
+        }, 210);
+
+        window.addEventListener("pointermove", onMove, { passive: false });
+        window.addEventListener("pointerup", onUp);
+        window.addEventListener("pointercancel", onCancel);
+        window.addEventListener("keydown", onKey);
+        window.addEventListener("blur", onBlur);
+      });
+    }
   });
 
   document.querySelectorAll<HTMLButtonElement>("[data-shortcut-preset]").forEach((btn) => {
@@ -16001,7 +16535,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       }
       if (saved && modal === currentModal) {
         await setModal({ kind: "none" });
-        void refreshProxyHealth(provider.id);
+        refreshMissingProxyHealthForAllProviders(snapshot);
       }
     } else if (currentModal.kind === "remove") {
       await setModal({ kind: "none" });
@@ -17105,6 +17639,14 @@ let streamPatchRafId: number | null = null;
 const pendingMetaPatches = new Map<string, AccountMetaPatchEvent>();
 let metaPatchRafId: number | null = null;
 
+function endAccountDragReordering(flushDeferred: boolean): void {
+  isAccountDragReordering = false;
+  if (flushDeferred && deferredFullRenderAfterDrag) {
+    deferredFullRenderAfterDrag = false;
+    scheduleCoalescedRender();
+  }
+}
+
 function scheduleCoalescedRender(): void {
   if (document.hidden) {
     deferredRenderWhileHidden = true;
@@ -17112,6 +17654,10 @@ function scheduleCoalescedRender(): void {
   }
   if (isImeComposing) {
     deferredFullRenderAfterIme = true;
+    return;
+  }
+  if (isAccountDragReordering) {
+    deferredFullRenderAfterDrag = true;
     return;
   }
   if (snapshotRenderRafId !== null) return;
@@ -17123,6 +17669,10 @@ function scheduleCoalescedRender(): void {
     }
     if (isImeComposing) {
       deferredFullRenderAfterIme = true;
+      return;
+    }
+    if (isAccountDragReordering) {
+      deferredFullRenderAfterDrag = true;
       return;
     }
     if (!snapshot) return;
@@ -17219,6 +17769,7 @@ function flushPendingMetaPatches(): void {
     if (!acc) continue;
 
     const presence = resolveAccountPresence(snapshot, acc);
+    const readiness = resolveAccountReadinessPip(snapshot, acc);
     const quotaState = resolveQuotaState(acc);
     const sidebarQuota = buildSidebarQuotaSummary(acc, presence, quotaState);
     const displayName = sidebarAccountName(acc);
@@ -17250,6 +17801,7 @@ function flushPendingMetaPatches(): void {
             const img = document.createElement("img");
             img.className = "wx-avatar-img";
             img.alt = "";
+            img.draggable = false;
             img.src = av;
             if (curTxt) curTxt.replaceWith(img);
             else avatarBox.prepend(img);
@@ -17264,11 +17816,22 @@ function flushPendingMetaPatches(): void {
         }
 
         const pipEl = avatarBox.querySelector<HTMLElement>(":scope > .wx-presence-dot");
-        if (pipEl) {
+        const pipHtml = renderReadinessPip(readiness);
+        if (pipHtml) {
           const pipWrap = document.createElement("div");
-          pipWrap.innerHTML = renderPresencePip(presence);
+          pipWrap.innerHTML = pipHtml;
           const nextPip = pipWrap.firstElementChild;
-          if (nextPip) pipEl.replaceWith(nextPip);
+          if (nextPip) {
+            if (pipEl) {
+              pipEl.replaceWith(nextPip);
+            } else {
+              const unreadEl = avatarBox.querySelector<HTMLElement>(":scope > .wx-unread-badge");
+              if (unreadEl) unreadEl.insertAdjacentElement("beforebegin", nextPip);
+              else avatarBox.appendChild(nextPip);
+            }
+          }
+        } else if (pipEl) {
+          pipEl.remove();
         }
       }
 
@@ -17344,6 +17907,23 @@ function flushPendingMetaPatches(): void {
         }
       }
     }
+
+    const drawerAvatarSelector = `.wx-drawer-grid-item[data-provider-id="${CSS.escape(acc.providerId)}"][data-switch-uuid="${CSS.escape(acc.uuid)}"] .wx-drawer-grid-avatar`;
+    document.querySelectorAll<HTMLElement>(drawerAvatarSelector).forEach((drawerAvatar) => {
+      const pipEl = drawerAvatar.querySelector<HTMLElement>(":scope > .wx-presence-dot");
+      const pipHtml = renderReadinessPip(readiness);
+      if (pipHtml) {
+        const pipWrap = document.createElement("div");
+        pipWrap.innerHTML = pipHtml;
+        const nextPip = pipWrap.firstElementChild;
+        if (nextPip) {
+          if (pipEl) pipEl.replaceWith(nextPip);
+          else drawerAvatar.appendChild(nextPip);
+        }
+      } else if (pipEl) {
+        pipEl.remove();
+      }
+    });
   }
 
   if (builtinBrowserOpen && patches.some(p => p.providerId === "muse" &&
@@ -17495,6 +18075,19 @@ async function bootstrap(): Promise<void> {
       scrollOffsets["mobile:messages"] = 0;
       render();
       restoreScrollPosition();
+      if (snapshot && !isMobilePlatform(snapshot.platform)) {
+        if (next === "all") {
+          refreshMissingProxyHealthForAllProviders(snapshot);
+        } else if (next !== "group" && next !== "external") {
+          const missingHealth = snapshot.accounts.some(
+            (a) =>
+              a.providerId === next &&
+              Boolean(a.proxyPoolId || a.proxyUrl) &&
+              !proxyHealthMap.has(proxyHealthKey(a.providerId, a.uuid))
+          );
+          if (missingHealth) void refreshProxyHealth(next as ProviderId);
+        }
+      }
       return;
     }
 
@@ -18531,9 +19124,8 @@ async function bootstrap(): Promise<void> {
   window.visualViewport?.addEventListener("resize", handleDesktopLayoutChange);
   window.setInterval(refreshQuotaTimes, 60_000);
   document.addEventListener("visibilitychange", () => refreshQuotaTimes());
-  const initialProviderId = snapshot.selectedProviderId;
   window.setTimeout(() => {
-    void refreshProxyHealth(snapshot?.selectedProviderId ?? initialProviderId);
+    refreshMissingProxyHealthForAllProviders(snapshot);
   }, 2500);
   setTimeout(() => {
     void maybeAutoCheckForUpdates();

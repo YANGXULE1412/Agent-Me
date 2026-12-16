@@ -130,8 +130,8 @@ pub(crate) async fn adopt_popup_for_native_tab(
     (Arc::clone(&st.session_mgr), st.blocked_rules.clone())
   };
 
-  let (_, new_tab_id, new_tab_label) = mgr
-    .create_background_builtin_browser_tab_for_muse(app, &caller_key, Some(norm.clone()))
+  let (view, new_tab_id, new_tab_label) = mgr
+    .create_background_builtin_browser_tab_for_muse(app, &caller_key, Some("about:blank".to_string()))
     .await?;
 
   let mut st = state_arc.lock().await;
@@ -148,6 +148,16 @@ pub(crate) async fn adopt_popup_for_native_tab(
     let _ = mgr.close_builtin_browser_tab_internal(app, &new_tab_id).await;
     return Err("target_capacity".to_string());
   }
+  let effective_rules = if st.blocked_rules.is_empty() {
+    blocked_rules
+  } else {
+    st.blocked_rules.clone()
+  };
+  if is_url_blocked_by_rules(&norm, &effective_rules) {
+    drop(st);
+    let _ = mgr.close_builtin_browser_tab_internal(app, &new_tab_id).await;
+    return Err("navigation_blocked".to_string());
+  }
   let target_num = st.next_target_num;
   st.next_target_num += 1;
   let target_id = format!("tab:{target_num}");
@@ -158,20 +168,15 @@ pub(crate) async fn adopt_popup_for_native_tab(
       target_id,
       page_ref,
       tab_id: new_tab_id.clone(),
-      tab_label: new_tab_label,
+      tab_label: new_tab_label.clone(),
       browser_task_id: browser_task_id.clone(),
       binding_id: binding_id.clone(),
       doc_id: None,
-      url: norm,
+      url: norm.clone(),
       title: "新标签页".to_string(),
       ready: false,
     },
   );
-  let effective_rules = if st.blocked_rules.is_empty() {
-    blocked_rules
-  } else {
-    st.blocked_rules.clone()
-  };
   set_tab_blocked_rules(&new_tab_id, effective_rules);
   register_native_tab_owner(
     &new_tab_id,
@@ -182,6 +187,13 @@ pub(crate) async fn adopt_popup_for_native_tab(
       caller_key,
     },
   );
+  drop(st);
+  if norm != "about:blank" {
+    if let Ok(parsed) = norm.parse() {
+      let _ = view.navigate(parsed);
+    }
+    mgr.update_builtin_browser_tab_meta(app, &new_tab_id, &new_tab_label, &norm, "");
+  }
   Ok(())
 }
 
@@ -921,11 +933,15 @@ pub(crate) fn is_url_blocked_by_rules(url_str: &str, rules: &[String]) -> bool {
         if glob_match(&rule, &full_url) {
           return true;
         }
-      } else if full_url == rule
-        || full_url.starts_with(rule.trim_end_matches('/'))
-          && full_url[rule.trim_end_matches('/').len()..].starts_with('/')
-      {
-        return true;
+      } else {
+        let base = rule.trim_end_matches('/');
+        if full_url == base
+          || full_url
+            .strip_prefix(base)
+            .is_some_and(|rest| rest.starts_with('/') || rest.starts_with('?') || rest.starts_with('#'))
+        {
+          return true;
+        }
       }
       continue;
     }
@@ -1551,7 +1567,7 @@ async fn dispatch_endpoint_request(
       };
 
       let (view, tab_id, tab_label) = match mgr
-        .create_background_builtin_browser_tab_for_muse(&app, &caller_key, Some(initial_url.clone()))
+        .create_background_builtin_browser_tab_for_muse(&app, &caller_key, Some("about:blank".to_string()))
         .await
       {
         Ok(res) => res,
@@ -1575,6 +1591,11 @@ async fn dispatch_endpoint_request(
         let _ = mgr.close_builtin_browser_tab_internal(&app, &tab_id).await;
         return (endpoint_error_payload(request_id, "target_capacity", false), None);
       }
+      if initial_url != "about:blank" && is_url_blocked_by_rules(&initial_url, &st.blocked_rules) {
+        drop(st);
+        let _ = mgr.close_builtin_browser_tab_internal(&app, &tab_id).await;
+        return (endpoint_error_payload(request_id, "navigation_blocked", false), None);
+      }
       let target_num = st.next_target_num;
       st.next_target_num += 1;
       let target_id = format!("tab:{target_num}");
@@ -1583,11 +1604,11 @@ async fn dispatch_endpoint_request(
         target_id: target_id.clone(),
         page_ref,
         tab_id: tab_id.clone(),
-        tab_label,
+        tab_label: tab_label.clone(),
         browser_task_id: browser_task_id.clone(),
         binding_id: binding_id.to_string(),
         doc_id: None,
-        url: initial_url,
+        url: initial_url.clone(),
         title: "新标签页".to_string(),
         ready: false,
       };
@@ -1605,6 +1626,13 @@ async fn dispatch_endpoint_request(
           caller_key,
         },
       );
+      drop(st);
+      if initial_url != "about:blank" {
+        if let Ok(parsed) = initial_url.parse() {
+          let _ = view.navigate(parsed);
+        }
+        mgr.update_builtin_browser_tab_meta(&app, &tab_id, &tab_label, &initial_url, "");
+      }
       endpoint_ok_payload(
         request_id,
         json!({
@@ -1938,7 +1966,7 @@ async fn handle_page_prepare(
   let Some(_guard) = page_execution_guard(&exec_lock, remaining()).await else {
     return endpoint_error_payload(request_id, "page_unavailable", false);
   };
-  let (app, target, runtime_id, generation, task, blocked_rules, trace_dir) = {
+  let (app, mgr, target, runtime_id, generation, task, blocked_rules, trace_dir) = {
     let st = state_arc.lock().await;
     let Some(task) = st.find_active_task_by_binding(binding_id).cloned() else {
       return endpoint_error_payload(request_id, "stale_task", false);
@@ -1951,6 +1979,7 @@ async fn handle_page_prepare(
     }
     (
       st.app.clone(),
+      Arc::clone(&st.session_mgr),
       tgt,
       st.runtime_id.clone(),
       st.generation,
@@ -1996,7 +2025,20 @@ async fn handle_page_prepare(
   let metadata = v["metadata"].take();
   let owned_targets = {
     let mut st = state_arc.lock().await;
-    if is_url_blocked_by_rules(metadata["url"].as_str().unwrap_or_default(), &st.blocked_rules) {
+    let prep_url = metadata["url"].as_str().unwrap_or_default();
+    if is_url_blocked_by_rules(prep_url, &st.blocked_rules)
+      || is_tab_url_blocked(&target.tab_id, prep_url)
+    {
+      if let Some(t) = st.targets.get_mut(&target.target_id).filter(|t| t.same_view(&target)) {
+        t.invalidate_document();
+        t.url = "about:blank".to_owned();
+        t.title.clear();
+      }
+      drop(st);
+      if let Ok(blank) = "about:blank".parse() {
+        let _ = wv.navigate(blank);
+      }
+      mgr.update_builtin_browser_tab_meta(&app, &target.tab_id, &target.tab_label, "about:blank", "");
       return endpoint_error_payload(request_id, "navigation_blocked", false);
     }
     let Some(t) = st.targets.get_mut(&target.target_id).filter(|t| t.same_view(&target)) else {
@@ -2426,6 +2468,23 @@ async fn handle_page_command(
     }) => {
       let owned_targets = {
         let mut st = state_arc.lock().await;
+        let final_url = metadata["url"].as_str().unwrap_or_default();
+        if is_url_blocked_by_rules(final_url, &st.blocked_rules)
+          || is_tab_url_blocked(&target.tab_id, final_url)
+        {
+          if let Some(t) = st.targets.get_mut(&target.target_id).filter(|t| t.same_view(&target)) {
+            t.invalidate_document();
+            t.url = "about:blank".to_owned();
+            t.title.clear();
+          }
+          drop(st);
+          if let Ok(blank) = "about:blank".parse() {
+            let _ = wv.navigate(blank);
+          }
+          mgr.update_builtin_browser_tab_meta(&app, &target.tab_id, &target.tab_label, "about:blank", "");
+          mgr.finish_muse_tab_action(&app, &target.tab_id, activity, MuseTabPhase::Failed).await;
+          return endpoint_error_payload(request_id, "navigation_blocked", false);
+        }
         let Some(t) = st.targets.get_mut(&target.target_id).filter(|t| t.same_view(&target)) else {
           if is_mutating_page_command(cmd_kind) {
             st.record_ambiguous_op(binding_id, &op_id);
@@ -2968,7 +3027,7 @@ pub(crate) fn spawn_native_muse_bridge_for_account(
                           );
                           let request_id = parsed_req
                             .as_ref()
-                            .and_then(|v| v.get("id").and_then(|id| id.as_str()))
+                            .and_then(|v| v.get("request_id").and_then(|id| id.as_str()))
                             .unwrap_or(&invoke_id);
                           let busy_payload = endpoint_error_payload(request_id, "busy", false);
                           let _ = reply_tx.send((

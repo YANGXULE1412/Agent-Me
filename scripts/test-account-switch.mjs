@@ -377,3 +377,65 @@ const { PageTranslation } = await loadModule("src/utils/pageTranslation.ts");
   assert.equal(pending, undefined);
 }
 console.log("Update badge and tab-scoped translation controls passed.");
+
+// Readiness pip checks (no "!" text, ready / warming / error / sleeping)
+{
+  const baseAcc = {
+    providerId: "muse",
+    uuid: "u-readiness",
+    alias: "Tester",
+    authState: "authenticated",
+    keepReady: false,
+    lightweightChat: false,
+  };
+  const makeState = (over = {}) => ({
+    accounts: [baseAcc],
+    warmAccounts: [],
+    activeAccount: null,
+    switchingAccount: null,
+    keepReadyStatuses: [],
+    accountErrors: [],
+    ...over,
+  });
+
+  const warmPip = quota.resolveAccountReadinessPip(
+    makeState({ warmAccounts: [{ providerId: "muse", uuid: "u-readiness" }] }),
+    baseAcc,
+  );
+  assert.equal(warmPip.state, "ready");
+  assert.equal(quota.renderReadinessPip(warmPip).includes("!"), false);
+  assert.match(quota.renderReadinessPip(warmPip), /wx-presence-dot ready/);
+
+  const warmingPip = quota.resolveAccountReadinessPip(
+    makeState({ switchingAccount: { providerId: "muse", uuid: "u-readiness" } }),
+    baseAcc,
+  );
+  assert.equal(warmingPip.state, "warming");
+  assert.match(quota.renderReadinessPip(warmingPip), /wx-presence-dot warming/);
+
+  const sleepingPip = quota.resolveAccountReadinessPip(makeState(), baseAcc);
+  assert.equal(sleepingPip.state, "sleeping");
+  assert.equal(quota.renderReadinessPip(sleepingPip), "");
+
+  const errorPip = quota.resolveAccountReadinessPip(
+    makeState(),
+    { ...baseAcc, authState: "logged_out" },
+  );
+  assert.equal(errorPip.state, "error");
+  const errorHtml = quota.renderReadinessPip(errorPip);
+  assert.match(errorHtml, /wx-presence-dot error/);
+  assert.equal(errorHtml.includes("!"), false);
+
+  const unauthedActivePip = quota.resolveAccountReadinessPip(
+    makeState({ activeAccount: { providerId: "muse", uuid: "u-readiness" } }),
+    { ...baseAcc, authState: "unknown" },
+  );
+  assert.equal(unauthedActivePip.state, "sleeping");
+
+  const mobileActivePip = quota.resolveAccountReadinessPip(
+    makeState({ platform: "android", activeAccount: { providerId: "muse", uuid: "u-readiness" } }),
+    baseAcc,
+  );
+  assert.equal(mobileActivePip.state, "sleeping");
+}
+console.log("Sidebar readiness pip checks passed.");

@@ -1182,6 +1182,7 @@ async fn remove_account(
 
 #[tauri::command]
 async fn reorder_accounts(
+  app: AppHandle,
   mgr: State<'_, Arc<SessionManager>>,
   webview: tauri::Webview,
   provider_id: String,
@@ -1190,7 +1191,12 @@ async fn reorder_accounts(
   if webview.label() != "manager" {
     return Err("仅账号管理页可以调整账号顺序".to_string());
   }
-  mgr.reorder_accounts(&provider_id, ordered_uuids).await
+  #[cfg(not(desktop))]
+  let _ = &app;
+  let snap = mgr.reorder_accounts(&provider_id, ordered_uuids).await?;
+  #[cfg(desktop)]
+  crate::refresh_tray_menu(&app, &snap);
+  Ok(snap)
 }
 
 #[tauri::command]

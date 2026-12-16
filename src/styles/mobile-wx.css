@@ -222,7 +222,7 @@
   height: 14px;
 }
 
-.wx-mobile .wx-presence-dot:is(.limited, .offline) {
+.wx-mobile .wx-presence-dot.limited {
   width: 16px;
   height: 16px;
   font-size: 10px;

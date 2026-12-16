@@ -449,6 +449,8 @@ impl SessionManager {
     let mut keep_ready_conflicts: Vec<String> = Vec::new();
     let mut proxy_changed_keys: Vec<AccountKey> = Vec::new();
     let mut lightweight_changed_keys: Vec<AccountKey> = Vec::new();
+    #[cfg(desktop)]
+    let mut proxy_reload_keys: Vec<AccountKey> = Vec::new();
     let mut pending_cookie_writes: Vec<(
       AccountKey,
       ProviderSpec,
@@ -1224,6 +1226,14 @@ impl SessionManager {
           locked.prewarm_failed.remove(key);
           locked.keep_ready_errors.remove(key);
           locked.muse_vm_keep_alive_state.remove(key);
+          if locked
+            .active_slot
+            .as_ref()
+            .is_some_and(|s| &s.account_key == key)
+            && !lightweight_changed_keys.contains(key)
+          {
+            proxy_reload_keys.push(key.clone());
+          }
           if let Some(entry) = locked.warm_pool.remove(key) {
             Self::close_warm_entry(app, entry);
           }
@@ -1406,7 +1416,10 @@ impl SessionManager {
     }
 
     #[cfg(desktop)]
-    for key in &refreshed_keys {
+    for key in refreshed_keys
+      .iter()
+      .chain(proxy_reload_keys.iter().filter(|k| !refreshed_keys.contains(k)))
+    {
       let should_reload = {
         let locked = self.inner.lock().await;
         locked

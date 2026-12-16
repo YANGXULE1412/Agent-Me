@@ -65,11 +65,27 @@ if "- sdk: AVFoundation.framework" not in text:
     if anchor in text:
         text = text.replace(anchor, anchor + "      - sdk: AVFoundation.framework\n", 1)
 
-text = text.replace("      PRODUCT_NAME: 叠号\n", "      PRODUCT_NAME: AccountManager\n")
+conf_path = pathlib.Path(sys.argv[3])
+app_name = "AgentMe"
+try:
+    app_name = json.loads(conf_path.read_text(encoding="utf-8")).get("productName") or app_name
+except Exception:
+    pass
+
+text = re.sub(
+    r"(?m)^(\s*PRODUCT_NAME:\s*)(?:叠号|AccountManager)\s*$",
+    rf"\1{app_name}",
+    text,
+)
+text = re.sub(
+    r"(?m)^(\s*CFBundleDisplayName:\s*)(?:叠号|AccountManager)\s*$",
+    rf"\1{app_name}",
+    text,
+)
 if "        CFBundleDisplayName:" not in text:
     text = text.replace(
         "        LSRequiresIPhoneOS: true\n",
-        "        CFBundleDisplayName: 叠号\n        LSRequiresIPhoneOS: true\n",
+        f"        CFBundleDisplayName: {app_name}\n        LSRequiresIPhoneOS: true\n",
         1,
     )
 if "        NSLocalNetworkUsageDescription:" not in text:

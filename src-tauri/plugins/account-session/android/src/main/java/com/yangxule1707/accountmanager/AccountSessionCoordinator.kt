@@ -197,7 +197,9 @@ object AccountSessionCoordinator {
             val effectiveLabel = identity.ifEmpty { softIdentity.orEmpty() }
             if (effectiveLabel.isNotEmpty() && activeSpec?.autoAlias == true) {
                 activeSpec = activeSpec?.copy(autoAlias = false, alias = effectiveLabel)
-                committedSpec = committedSpec?.copy(autoAlias = false, alias = effectiveLabel)
+                if (committedSpec?.switchSeq == spec.switchSeq && committedSpec?.viewInstanceId == spec.viewInstanceId) {
+                    committedSpec = committedSpec?.copy(autoAlias = false, alias = effectiveLabel)
+                }
             }
             eventChannel
         } ?: return

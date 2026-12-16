@@ -691,6 +691,7 @@ impl SessionManager {
         self.ui_zoom_factor(),
       )
     };
+    let old_tab_ids: HashSet<String> = old_tabs.iter().map(|t| t.id.clone()).collect();
     let mut scroll_positions: Vec<(f64, f64)> = Vec::with_capacity(old_tabs.len());
     for tab in &old_tabs {
       if self.builtin_browser_proxy_rebuild_seq.load(Ordering::SeqCst) != rebuild_seq {
@@ -734,7 +735,7 @@ impl SessionManager {
     }
     let (px, py, pw, ph) = rect.unwrap_or((420.0, 52.0, 760.0, 680.0));
     let mut rebuilt: Vec<BuiltinBrowserTabEntry> = Vec::with_capacity(old_tabs.len());
-    let mut recoverable: Vec<crate::builtin_browser::BuiltinBrowserRecoverableTab> = Vec::new();
+    let mut recoverable: Vec<(String, crate::builtin_browser::BuiltinBrowserRecoverableTab)> = Vec::new();
     let mut next_active = None;
     let mut restore_targets: Vec<(String, f64, f64)> = Vec::new();
     let mut migrated_labels: Vec<(String, String)> = Vec::new();
@@ -823,37 +824,84 @@ impl SessionManager {
           title: tab.title,
         });
       } else {
-        failed_tab_ids.push(preserved_id);
+        failed_tab_ids.push(preserved_id.clone());
         let err_msg = tab_err.unwrap_or_else(|| "重建标签页失败".to_string());
         if first_err.is_none() {
           first_err = Some(err_msg.clone());
         }
-        recoverable.push(crate::builtin_browser::BuiltinBrowserRecoverableTab {
-          id: format!("rec_{seq}"),
-          url: tab.url,
-          title: tab.title,
-          error: err_msg,
-        });
+        recoverable.push((
+          preserved_id,
+          crate::builtin_browser::BuiltinBrowserRecoverableTab {
+            id: format!("rec_{seq}"),
+            url: tab.url,
+            title: tab.title,
+            error: err_msg,
+          },
+        ));
       }
     }
-    let rebuilt_count = rebuilt.len();
-    let failed_count = recoverable.len();
-    let (outcome, bb_state, err_snap) = {
+    let rebuilt_count;
+    let (outcome, bb_state, err_snap, closed_during_rebuild) = {
       let mut locked = self.inner.lock().await;
       if self.builtin_browser_proxy_rebuild_seq.load(Ordering::SeqCst) != rebuild_seq {
         drop(locked);
         close_created_orphans(&rebuilt);
         return WindowsBuiltinRebuildOutcome::Superseded;
       }
-      locked.builtin_browser_tabs = rebuilt;
-      locked.builtin_browser_discarded_tabs.clear();
+      let surviving_old_ids: HashSet<String> = locked
+        .builtin_browser_tabs
+        .iter()
+        .filter(|t| old_tab_ids.contains(&t.id))
+        .map(|t| t.id.clone())
+        .collect();
+      let concurrent_new_tabs: Vec<BuiltinBrowserTabEntry> = locked
+        .builtin_browser_tabs
+        .iter()
+        .filter(|t| !old_tab_ids.contains(&t.id))
+        .cloned()
+        .collect();
+      let mut kept_rebuilt = Vec::with_capacity(rebuilt.len() + concurrent_new_tabs.len());
+      let mut closed_during_rebuild = Vec::new();
+      for entry in rebuilt {
+        if surviving_old_ids.contains(&entry.id) {
+          kept_rebuilt.push(entry);
+        } else {
+          closed_during_rebuild.push(entry);
+        }
+      }
+      migrated_labels.retain(|(tid, _)| surviving_old_ids.contains(tid));
+      restore_targets.retain(|(lbl, _, _)| {
+        kept_rebuilt.iter().any(|entry| entry.label == *lbl)
+      });
+      recoverable.retain(|(tid, _)| surviving_old_ids.contains(tid));
+      let failed_count = recoverable.len();
+      if failed_count == 0 {
+        first_err = None;
+      }
+      let active_on_concurrent = locked
+        .builtin_browser_active_tab_id
+        .as_ref()
+        .is_some_and(|aid| concurrent_new_tabs.iter().any(|t| &t.id == aid));
+      let next_active_surviving = next_active.filter(|aid| surviving_old_ids.contains(aid));
+      if !active_on_concurrent {
+        locked.builtin_browser_active_tab_id = next_active_surviving.or_else(|| {
+          kept_rebuilt
+            .first()
+            .or_else(|| concurrent_new_tabs.first())
+            .map(|t| t.id.clone())
+        });
+      }
+      kept_rebuilt.extend(concurrent_new_tabs);
+      rebuilt_count = kept_rebuilt.len();
+      locked.builtin_browser_tabs = kept_rebuilt;
+      locked.builtin_browser_discarded_tabs.retain(|id, _| !old_tab_ids.contains(id));
       Self::migrate_muse_tab_labels_locked(&mut locked, &migrated_labels);
       for failed_tid in &failed_tab_ids {
         Self::forget_muse_tab(&mut locked, failed_tid);
         Self::forget_plugin_tab_locked(&mut locked, failed_tid);
       }
       locked.builtin_browser_proxy_blocked_error = None;
-      for item in recoverable {
+      for (_, item) in recoverable {
         if let Some(existing) = locked
           .builtin_browser_recoverable_tabs
           .iter_mut()
@@ -867,9 +915,6 @@ impl SessionManager {
           locked.builtin_browser_recoverable_tabs.push(item);
         }
       }
-      locked.builtin_browser_active_tab_id = next_active.or_else(|| {
-        locked.builtin_browser_tabs.first().map(|t| t.id.clone())
-      });
       let outcome = if let Some(err_msg) = first_err {
         if rebuilt_count == 0 {
           locked.builtin_browser_applied_proxy = Some("__proxy_error__".to_string());
@@ -901,8 +946,9 @@ impl SessionManager {
         None
       };
       Self::apply_desktop_layout_locked(app, &locked);
-      (outcome, Self::builtin_browser_state_from_locked(&locked), es)
+      (outcome, Self::builtin_browser_state_from_locked(&locked), es, closed_during_rebuild)
     };
+    close_created_orphans(&closed_during_rebuild);
     crate::muse_native_bridge::migrate_native_tab_labels(&migrated_labels).await;
     if let Some(snap) = err_snap {
       self.emit_snapshot(app, &snap);

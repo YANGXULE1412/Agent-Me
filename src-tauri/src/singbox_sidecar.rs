@@ -2889,6 +2889,79 @@ mod desktop_runtime {
 
   static CHILD_STATE: OnceLock<Mutex<Option<ManagedChild>>> = OnceLock::new();
   static XRAY_CHILD_STATE: OnceLock<Mutex<Option<ManagedChild>>> = OnceLock::new();
+  static TEMP_CHILD_PIDS: OnceLock<Mutex<HashMap<u64, u32>>> = OnceLock::new();
+  static NEXT_TEMP_CHILD_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+  fn kill_pid(pid: u32) {
+    #[cfg(target_os = "windows")]
+    {
+      use std::os::windows::process::CommandExt;
+      let _ = Command::new("taskkill")
+        .creation_flags(0x0800_0000)
+        .args(["/F", "/T", "/PID", &pid.to_string()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    }
+    #[cfg(unix)]
+    {
+      let _ = Command::new("kill")
+        .args(["-9", &pid.to_string()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    }
+  }
+
+  struct TempSidecarGuard {
+    id: u64,
+    child: Option<Child>,
+    cfg_path: PathBuf,
+  }
+
+  impl TempSidecarGuard {
+    fn new(child: Child, cfg_path: PathBuf) -> Self {
+      let id = NEXT_TEMP_CHILD_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+      let pid = child.id();
+      if let Ok(mut guard) = TEMP_CHILD_PIDS.get_or_init(|| Mutex::new(HashMap::new())).lock() {
+        guard.insert(id, pid);
+      }
+      Self {
+        id,
+        child: Some(child),
+        cfg_path,
+      }
+    }
+
+    fn child_mut(&mut self) -> &mut Child {
+      self.child.as_mut().expect("temp child active")
+    }
+
+    fn stop(&mut self) {
+      if let Some(mut c) = self.child.take() {
+        let _ = c.kill();
+        if let Some(map) = TEMP_CHILD_PIDS.get() {
+          if let Ok(mut guard) = map.lock() {
+            guard.remove(&self.id);
+          }
+        }
+        let _ = c.wait();
+      } else if let Some(map) = TEMP_CHILD_PIDS.get() {
+        if let Ok(mut guard) = map.lock() {
+          guard.remove(&self.id);
+        }
+      }
+      let _ = std::fs::remove_file(&self.cfg_path);
+    }
+  }
+
+  impl Drop for TempSidecarGuard {
+    fn drop(&mut self) {
+      self.stop();
+    }
+  }
   static SYNC_RUNTIME_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
   static POOL_LOCAL_URLS: OnceLock<std::sync::RwLock<HashMap<String, Vec<PoolLocalNode>>>> =
     OnceLock::new();
@@ -3208,6 +3281,15 @@ mod desktop_runtime {
   pub fn shutdown_all() {
     kill_child_state(&CHILD_STATE);
     kill_child_state(&XRAY_CHILD_STATE);
+    if let Some(map) = TEMP_CHILD_PIDS.get() {
+      let pids: Vec<u32> = map
+        .lock()
+        .map(|mut g| g.drain().map(|(_, pid)| pid).collect())
+        .unwrap_or_default();
+      for pid in pids {
+        kill_pid(pid);
+      }
+    }
     if let Some(map) = POOL_LOCAL_URLS.get() {
       if let Ok(mut w) = map.write() {
         w.clear();
@@ -3982,7 +4064,9 @@ mod desktop_runtime {
   ) -> Result<crate::platform::ProxyTestResult, String> {
     let _ = build_manual_proxy_outbound(landing_url, "out_chain_0", Some("out_relay"), None)?;
     let sb_bin = resolve_singbox_binary()?;
-    let port = *allocate_free_ports(1)?
+    let relay_is_xray = is_xray_outbound(&relay_spec.outbound);
+    let ports = allocate_free_ports(if relay_is_xray { 2 } else { 1 })?;
+    let port = *ports
       .first()
       .ok_or_else(|| "分配本地链式测速端口失败".to_string())?;
     let bypass_iface = if relay_spec.bypass_tun {
@@ -4001,13 +4085,11 @@ mod desktop_runtime {
       None
     };
 
-    let relay_is_xray = is_xray_outbound(&relay_spec.outbound);
-    let mut temp_xray_child: Option<Child> = None;
-    let mut temp_xray_cfg: Option<PathBuf> = None;
+    let mut _temp_xray_guard: Option<TempSidecarGuard> = None;
     let sb_relay_spec = if relay_is_xray {
       let xray_bin = resolve_xray_binary()?;
-      let xray_port = *allocate_free_ports(1)?
-        .first()
+      let xray_port = *ports
+        .get(1)
         .ok_or_else(|| "分配 Xray 链式前置端口失败".to_string())?;
       let xray_cfg = build_xray_config_full(
         &[],
@@ -4020,21 +4102,16 @@ mod desktop_runtime {
         .map_err(|e| format!("序列化 Xray 链式配置失败: {e}"))?;
       std::fs::write(&xray_path, xray_bytes)
         .map_err(|e| format!("写入 Xray 链式配置失败: {e}"))?;
-      let (mut xchild, x_stderr) = match spawn_xray_process(&xray_bin, &xray_path) {
+      let (xchild, x_stderr) = match spawn_xray_process(&xray_bin, &xray_path) {
         Ok(c) => c,
         Err(err) => {
           let _ = std::fs::remove_file(&xray_path);
           return Err(err);
         }
       };
-      if let Err(err) = wait_port_ready(xray_port, &mut xchild, &x_stderr, "xray").await {
-        let _ = xchild.kill();
-        let _ = xchild.wait();
-        let _ = std::fs::remove_file(&xray_path);
-        return Err(err);
-      }
-      temp_xray_child = Some(xchild);
-      temp_xray_cfg = Some(xray_path);
+      let mut xguard = TempSidecarGuard::new(xchild, xray_path);
+      wait_port_ready(xray_port, xguard.child_mut(), &x_stderr, "xray").await?;
+      _temp_xray_guard = Some(xguard);
       RelayOutboundSpec {
         outbound: build_manual_proxy_outbound(
           &format!("http://127.0.0.1:{xray_port}"),
@@ -4047,16 +4124,6 @@ mod desktop_runtime {
       }
     } else {
       relay_spec.clone()
-    };
-
-    let cleanup_temp_xray = |child: &mut Option<Child>, path: &Option<PathBuf>| {
-      if let Some(mut c) = child.take() {
-        let _ = c.kill();
-        let _ = c.wait();
-      }
-      if let Some(p) = path {
-        let _ = std::fs::remove_file(p);
-      }
     };
 
     let chain_spec = ChainedAccountSpec {
@@ -4075,26 +4142,18 @@ mod desktop_runtime {
       runtime_dir(app)?.join(format!("sing-box-chain-test-{}.json", uuid::Uuid::new_v4().simple()));
     let cfg_bytes =
       serde_json::to_vec_pretty(&cfg_json).map_err(|e| format!("序列化链式测速配置失败: {e}"))?;
-    if let Err(e) = std::fs::write(&cfg_path, cfg_bytes) {
-      cleanup_temp_xray(&mut temp_xray_child, &temp_xray_cfg);
-      return Err(format!("写入链式测速配置失败: {e}"));
-    }
+    std::fs::write(&cfg_path, cfg_bytes)
+      .map_err(|e| format!("写入链式测速配置失败: {e}"))?;
 
-    let (mut child, sb_stderr) = match spawn_singbox_process(&sb_bin, &cfg_path) {
+    let (child, sb_stderr) = match spawn_singbox_process(&sb_bin, &cfg_path) {
       Ok(c) => c,
       Err(err) => {
         let _ = std::fs::remove_file(&cfg_path);
-        cleanup_temp_xray(&mut temp_xray_child, &temp_xray_cfg);
         return Err(err);
       }
     };
-    if let Err(err) = wait_port_ready(port, &mut child, &sb_stderr, "sing-box").await {
-      let _ = child.kill();
-      let _ = child.wait();
-      let _ = std::fs::remove_file(&cfg_path);
-      cleanup_temp_xray(&mut temp_xray_child, &temp_xray_cfg);
-      return Err(err);
-    }
+    let mut sb_guard = TempSidecarGuard::new(child, cfg_path);
+    wait_port_ready(port, sb_guard.child_mut(), &sb_stderr, "sing-box").await?;
 
     let local_proxy = format!("http://127.0.0.1:{port}");
     let (res, exit_info) = tokio::join!(
@@ -4102,10 +4161,10 @@ mod desktop_runtime {
       crate::platform::probe_proxy_exit_ip(&local_proxy)
     );
 
-    let _ = child.kill();
-    let _ = child.wait();
-    let _ = std::fs::remove_file(&cfg_path);
-    cleanup_temp_xray(&mut temp_xray_child, &temp_xray_cfg);
+    sb_guard.stop();
+    if let Some(mut xg) = _temp_xray_guard.take() {
+      xg.stop();
+    }
 
     let mut result = res?;
     let route_tag = format!("中转({}) → 落地代理", relay_spec.label);
@@ -4181,12 +4240,19 @@ mod desktop_runtime {
       String::new()
     };
 
+    let sb_port_count = if sb_active.is_empty() { 0 } else { 1 + sb_active.len() };
+    let xray_port_count = xray_active.len();
+    let all_test_ports = allocate_free_ports(sb_port_count + xray_port_count)?;
+    let (sb_ports_slice, xray_ports_slice) = all_test_ports.split_at(sb_port_count);
+    let sb_ports = sb_ports_slice.to_vec();
+    let xray_ports = xray_ports_slice.to_vec();
+
     let run_sb_fut = async {
       if sb_active.is_empty() {
         return Ok::<Vec<(String, String, Result<(u64, String), String>)>, String>(Vec::new());
       }
       let bin = resolve_singbox_binary()?;
-      let ports = allocate_free_ports(1 + sb_active.len())?;
+      let ports = sb_ports;
       let (clash_api_port, inbound_ports) = ports
         .split_first()
         .map(|(api, rest)| (*api, rest.to_vec()))
@@ -4200,19 +4266,15 @@ mod desktop_runtime {
       std::fs::write(&cfg_path, cfg_bytes)
         .map_err(|e| format!("写入测速配置失败: {e}"))?;
 
-      let (mut child, sb_stderr) = match spawn_singbox_process(&bin, &cfg_path) {
+      let (child, sb_stderr) = match spawn_singbox_process(&bin, &cfg_path) {
         Ok(c) => c,
         Err(err) => {
           let _ = std::fs::remove_file(&cfg_path);
           return Err(err);
         }
       };
-      if let Err(err) = wait_ports_ready(&ports, &mut child, &sb_stderr, "sing-box").await {
-        let _ = child.kill();
-        let _ = child.wait();
-        let _ = std::fs::remove_file(&cfg_path);
-        return Err(err);
-      }
+      let mut sb_guard = TempSidecarGuard::new(child, cfg_path);
+      wait_ports_ready(&ports, sb_guard.child_mut(), &sb_stderr, "sing-box").await?;
 
       let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(12));
       let mut tasks = Vec::with_capacity(sb_active.len());
@@ -4247,9 +4309,7 @@ mod desktop_runtime {
           sb_out.push(item);
         }
       }
-      let _ = child.kill();
-      let _ = child.wait();
-      let _ = std::fs::remove_file(&cfg_path);
+      sb_guard.stop();
       Ok(sb_out)
     };
 
@@ -4258,7 +4318,7 @@ mod desktop_runtime {
         return Ok::<Vec<(String, String, Result<(u64, String), String>)>, String>(Vec::new());
       }
       let bin = resolve_xray_binary()?;
-      let inbound_ports = allocate_free_ports(xray_active.len())?;
+      let inbound_ports = xray_ports;
       let entries: Vec<(u16, &SubscriptionNode, bool)> = inbound_ports
         .iter()
         .copied()
@@ -4272,19 +4332,15 @@ mod desktop_runtime {
       std::fs::write(&cfg_path, cfg_bytes)
         .map_err(|e| format!("写入 Xray 测速配置失败: {e}"))?;
 
-      let (mut child, stderr_buf) = match spawn_xray_process(&bin, &cfg_path) {
+      let (child, stderr_buf) = match spawn_xray_process(&bin, &cfg_path) {
         Ok(c) => c,
         Err(err) => {
           let _ = std::fs::remove_file(&cfg_path);
           return Err(err);
         }
       };
-      if let Err(err) = wait_ports_ready(&inbound_ports, &mut child, &stderr_buf, "xray").await {
-        let _ = child.kill();
-        let _ = child.wait();
-        let _ = std::fs::remove_file(&cfg_path);
-        return Err(err);
-      }
+      let mut xray_guard = TempSidecarGuard::new(child, cfg_path);
+      wait_ports_ready(&inbound_ports, xray_guard.child_mut(), &stderr_buf, "xray").await?;
 
       let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(12));
       let mut tasks = Vec::with_capacity(xray_active.len());
@@ -4308,9 +4364,7 @@ mod desktop_runtime {
           xray_out.push(item);
         }
       }
-      let _ = child.kill();
-      let _ = child.wait();
-      let _ = std::fs::remove_file(&cfg_path);
+      xray_guard.stop();
       let stderr_hint = stderr_buf.lock().ok().and_then(|bytes| {
         let raw = String::from_utf8_lossy(&bytes);
         let line = raw

@@ -131,7 +131,7 @@ function createMockHarness(envOverrides = {}) {
     }
   };
 
-  async function req(method, path, { token, json, body, headers: extraHeaders } = {}) {
+  async function req(method, path, { token, json, body, headers: extraHeaders, signal } = {}) {
     const headers = { ...(extraHeaders ?? {}) };
     if (token) headers.Authorization = `Bearer ${token}`;
     let payload = body;
@@ -143,6 +143,7 @@ function createMockHarness(envOverrides = {}) {
       method,
       headers,
       body: payload,
+      signal,
     });
     return worker.fetch(request, env);
   }
@@ -910,4 +911,59 @@ test("/browser/device/start updates existing lease settings and validates protoc
   });
   const out = await (await readCall).json();
   assert.equal(out.result.content[0].text, "ok-upd");
+});
+
+test("aborting /browser/device/poll clears waiter so immediate reconnect succeeds without 409", async () => {
+  const { req } = createMockHarness({ ALLOW_REGISTER: "first_only" });
+  const u1 = await (
+    await req("POST", "/v1/auth/register", {
+      json: { username: "cfabort", password: "password123" },
+    })
+  ).json();
+
+  const deviceKey = "dev_" + "33334444555566667777888899990000";
+  const museKey = "muse_" + "aaaabbbbccccddddeeeeffff00001111";
+  await req("POST", "/v1/browser/device/register", {
+    token: u1.accessToken,
+    json: { deviceKey, museKey, readOnly: false, background: true },
+  });
+  const lease = crypto.randomUUID();
+  await req("POST", "/browser/device/start", {
+    token: deviceKey,
+    json: { lease, account: "acc_abort", background: true, readOnly: false },
+  });
+
+  const ac = new AbortController();
+  const firstPollP = req("POST", "/browser/device/poll", {
+    token: deviceKey,
+    json: { lease },
+    signal: ac.signal,
+  });
+  await new Promise((r) => setTimeout(r, 15));
+  ac.abort();
+  await firstPollP;
+
+  const readCall = req("POST", "/browser/mcp", {
+    token: museKey,
+    json: {
+      jsonrpc: "2.0",
+      id: 99,
+      method: "tools/call",
+      params: { name: "agentme_browser_read", arguments: {} },
+    },
+  });
+  const reconnectPoll = await req("POST", "/browser/device/poll", {
+    token: deviceKey,
+    json: { lease },
+  });
+  assert.equal(reconnectPoll.status, 200);
+  const reconnectBody = await reconnectPoll.json();
+  assert.equal(reconnectBody.job.action, "read");
+
+  await req("POST", "/browser/device/result", {
+    token: deviceKey,
+    json: { lease, id: reconnectBody.job.id, isError: false, text: "ok-after-abort" },
+  });
+  const out = await (await readCall).json();
+  assert.equal(out.result.content[0].text, "ok-after-abort");
 });
