@@ -1,32 +1,26 @@
 {
-  "version": "0.8.17",
-  "notes": "- v0.8.17 全端修复：移动端会话与代理隔离、内置浏览器回滚、群聊 @ 精准派发与同步一致\n- 修复桌面端 Muse 侧栏未从聊天头像和资料栏同步昵称的问题\n- chore(release): sync updates/latest.json for v0.8.16",
-  "pub_date": "2026-12-16T05:59:22Z",
-  "release_page_url": "https://github.com/YANGXULE1412/Agent-Me/releases/tag/v0.8.17",
+  "version": "0.8.18",
+  "notes": "- fix(windows): restore load_gen_cb check in Windows proxy on_completed\n- v0.8.18 全端修复与交互优化：侧栏拖拽排序与就绪状态、跨端代理与移动端生命周期、同步服务与更新发布修复\n- chore(release): sync updates/latest.json for v0.8.17\n- chore(release): sync updates/latest.json for v0.8.17",
+  "pub_date": "2026-12-16T08:41:42Z",
+  "release_page_url": "https://github.com/YANGXULE1412/Agent-Me/releases/tag/v0.8.18",
   "platforms": {
-    "macos": {
-      "url": "https://github.com/YANGXULE1412/Agent-Me/releases/download/v0.8.17/agent-me-macos-universal.app.tar.gz",
-      "sha256": "c2062f660122038d7bf805d1f8d62abda61787c3bc4264f052ea87e5207a92a1",
-      "filename": "agent-me-macos-universal.app.tar.gz",
-      "size": 79879965
-    },
     "windows": {
-      "url": "https://github.com/YANGXULE1412/Agent-Me/releases/download/v0.8.17/agent-me-windows-x64-setup.exe",
-      "sha256": "d68384cbdfe494d38afbe7878581d430af3ae0ba487b8239cbcca4716853801a",
+      "url": "https://github.com/YANGXULE1412/Agent-Me/releases/download/v0.8.18/agent-me-windows-x64-setup.exe",
+      "sha256": "aa019fd1eb15b3611ea397b8a09cd61502ecdee4b3dd590ba3cc32ded0d5c247",
       "filename": "agent-me-windows-x64-setup.exe",
-      "size": 30270786
+      "size": 30205125
     },
     "android": {
-      "url": "https://github.com/YANGXULE1412/Agent-Me/releases/download/v0.8.17/agent-me-android-arm64-release.apk",
-      "sha256": "c1aeb229a069f80a679565f9704cb4961d65d552e09717b395b0507b8488942b",
+      "url": "https://github.com/YANGXULE1412/Agent-Me/releases/download/v0.8.18/agent-me-android-arm64-release.apk",
+      "sha256": "6282a5c5f253800b86bc004ef2a1352c4a4b67b2c0ccb9d0dfee3bcf86471c8a",
       "filename": "agent-me-android-arm64-release.apk",
-      "size": 30284755
+      "size": 30387155
     },
     "ios": {
-      "url": "https://github.com/YANGXULE1412/Agent-Me/releases/download/v0.8.17/agent-me-ios-unsigned.ipa",
-      "sha256": "e76a0dfdcd0376a9c02a43b486937dd368ff278cd3c4f52f014d362db70c60fc",
+      "url": "https://github.com/YANGXULE1412/Agent-Me/releases/download/v0.8.18/agent-me-ios-unsigned.ipa",
+      "sha256": "48ffeb71f5b7e47392e530056b70dd1abcf3802f461587488ebcba2c7d53bc1c",
       "filename": "agent-me-ios-unsigned.ipa",
-      "size": 12923258
+      "size": 12955211
     }
   }
 }
