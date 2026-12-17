@@ -286,11 +286,13 @@ pub(super) const BACKGROUND_RAF_INIT_JS: &str = r#"(() => {
     window.requestAnimationFrame = (cb) => {
       if (typeof cb !== 'function') return 0;
       const id = nextId++;
+      // 挂起 = 不在屏幕上、没有回复在进行、也没设保持就绪：页面完全空闲。
+      // 每秒只放行一帧，够页面里的调度器不卡死，又不会让后台动画一直跑着耗 CPU 和显卡。
       if (document.documentElement?.dataset?.maamSuspended === '1') {
         const tid = setTimeout(() => {
           pending.delete(id);
           cb(performance.now());
-        }, 32);
+        }, 1000);
         pending.set(id, { nid: null, tid });
         return id;
       }

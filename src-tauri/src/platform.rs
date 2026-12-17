@@ -605,7 +605,7 @@ pub fn with_windows_account_proxy(
     return Ok(builder.additional_browser_args(WINDOWS_WEBVIEW2_PERF_ARGS));
   };
   check_windows_proxy_overrides(app_id)?;
-  let effective = crate::proxy_bridge::resolve_local_http_proxy(proxy)?;
+  let effective = crate::proxy_bridge::resolve_pinned_local_http_proxy(proxy)?;
   Ok(builder.additional_browser_args(&windows_proxy_browser_args(&effective)))
 }
 
@@ -909,7 +909,7 @@ pub async fn configure_desktop_proxy(
 
   let resolved_proxy = proxy_url
     .as_ref()
-    .map(crate::proxy_bridge::resolve_local_http_proxy)
+    .map(crate::proxy_bridge::resolve_pinned_local_http_proxy)
     .transpose()?;
   let (sender, receiver) = tokio::sync::oneshot::channel();
   webview
@@ -1078,6 +1078,122 @@ mod macos_nav_delegate {
     let _: () = msg_send![view, setNavigationDelegate: &*proxy];
     Ok(())
   }
+}
+
+/// 关闭网页后要等多久再检查它的网页进程有没有退出。正常关闭 1–2 秒内就会退出。
+#[cfg(target_os = "macos")]
+const CLOSED_PAGE_PROCESS_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// 关掉后的网页进程该不该强制结束：仍然活着、仍是网页进程、且没有任何在用的网页指向它。
+#[cfg(any(target_os = "macos", test))]
+fn should_reap_closed_page_process(pid: i32, command: Option<&str>, live_page_pids: &[i32]) -> bool {
+  pid > 0
+    && command.is_some_and(|c| c.contains("com.apple.WebKit.WebContent"))
+    && !live_page_pids.contains(&pid)
+}
+
+/// 读取网页当前使用的网页进程号（WKWebView 的 `_webProcessIdentifier`）。
+#[cfg(target_os = "macos")]
+pub async fn macos_webview_process_id(webview: &tauri::Webview) -> Option<i32> {
+  let (tx, rx) = tokio::sync::oneshot::channel();
+  webview
+    .with_webview(move |platform_view| unsafe {
+      let view: *mut objc2::runtime::AnyObject = platform_view.inner().cast();
+      let sel = objc2::sel!(_webProcessIdentifier);
+      let responds: objc2::runtime::Bool = objc2::msg_send![view, respondsToSelector: sel];
+      let pid: i32 = if responds.as_bool() { objc2::msg_send![view, _webProcessIdentifier] } else { 0 };
+      let _ = tx.send(pid);
+    })
+    .ok()?;
+  rx.await.ok().filter(|pid| *pid > 0)
+}
+
+#[cfg(target_os = "macos")]
+fn process_command(pid: i32) -> Option<String> {
+  let out = std::process::Command::new("ps")
+    .args(["-o", "comm=", "-p", &pid.to_string()])
+    .output()
+    .ok()?;
+  let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+  (!text.is_empty()).then_some(text)
+}
+
+/// 关闭网页，并确保它的网页进程真的退出。
+///
+/// 实测（2026-12）：个别账号页在加载阶段被关掉后，Tauri 已经把它移除，但 WebKit 的网页进程一直不退出，
+/// 一晚上能攒下 30 多个、10 GB 以上内存。根因还没定位，这里兜底：关掉 10 秒后进程仍在、
+/// 且没有任何在用的网页指向它，就结束这个进程并记日志。其他平台直接关闭。
+#[cfg(desktop)]
+pub fn close_webview_and_reap_process(app: &tauri::AppHandle, webview: tauri::Webview) {
+  #[cfg(target_os = "macos")]
+  {
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+      let label = webview.label().to_string();
+      let pid = macos_webview_process_id(&webview).await;
+      let _ = webview.hide();
+      let _ = webview.close();
+      drop(webview);
+      let Some(pid) = pid else { return };
+      tokio::time::sleep(CLOSED_PAGE_PROCESS_GRACE).await;
+      let Some(command) = process_command(pid) else { return };
+      let mut live_pids = Vec::new();
+      for wv in tauri::Manager::webviews(&app).into_values() {
+        if let Some(live) = macos_webview_process_id(&wv).await {
+          live_pids.push(live);
+        }
+      }
+      if should_reap_closed_page_process(pid, Some(&command), &live_pids) {
+        crate::applog!("[webview-reaper] {label} closed but its web process {pid} is still alive; terminating it");
+        let _ = std::process::Command::new("kill")
+          .args(["-9", &pid.to_string()])
+          .stdin(std::process::Stdio::null())
+          .stdout(std::process::Stdio::null())
+          .stderr(std::process::Stdio::null())
+          .status();
+      }
+    });
+  }
+  #[cfg(not(target_os = "macos"))]
+  {
+    let _ = app;
+    let _ = webview.hide();
+    let _ = webview.close();
+  }
+}
+
+/// 主窗口是否不在用户眼前：隐藏、最小化，或（macOS）被其他窗口完全挡住、停在别的桌面空间。
+/// 拿不到窗口时返回 None，调用方保持原状态。
+#[cfg(desktop)]
+pub async fn is_main_window_out_of_sight(app: &tauri::AppHandle) -> Option<bool> {
+  use tauri::Manager;
+  let win = app.get_window("main")?;
+  if !win.is_visible().unwrap_or(true) || win.is_minimized().unwrap_or(false) {
+    return Some(true);
+  }
+  #[cfg(target_os = "macos")]
+  {
+    let ns_window = win.ns_window().ok()? as usize;
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    app
+      .run_on_main_thread(move || {
+        let state: usize = unsafe {
+          objc2::msg_send![ns_window as *mut objc2::runtime::AnyObject, occlusionState]
+        };
+        let _ = tx.send(state);
+      })
+      .ok()?;
+    let state = rx.await.ok()?;
+    return Some(!macos_occlusion_is_visible(state));
+  }
+  #[cfg(not(target_os = "macos"))]
+  Some(false)
+}
+
+/// `NSWindowOcclusionStateVisible` 是 1 << 1：窗口有任何一部分露在屏幕上时置位。
+#[cfg(any(target_os = "macos", test))]
+fn macos_occlusion_is_visible(state: usize) -> bool {
+  state & (1 << 1) != 0
 }
 
 #[cfg(target_os = "macos")]
@@ -1294,7 +1410,7 @@ pub async fn verify_and_configure_macos_webview(
 
   let resolved_proxy = proxy_url
     .as_ref()
-    .map(crate::proxy_bridge::resolve_local_http_proxy)
+    .map(crate::proxy_bridge::resolve_pinned_local_http_proxy)
     .transpose()?;
   let expected = expected_uuid.hyphenated().to_string();
   let (sender, receiver) = tokio::sync::oneshot::channel();
@@ -2133,7 +2249,7 @@ pub async fn write_macos_cookies_to_store(
           }
         }
         let Some(ck) = (unsafe { NSHTTPCookie::cookieWithProperties(&props) }) else {
-          eprintln!("[cookie-import] macOS cookieWithProperties skipped: {} ({})", spec.name, spec.domain);
+          crate::applog!("[cookie-import] macOS cookieWithProperties skipped: {} ({})", spec.name, spec.domain);
           continue;
         };
         ns_cookies.push(ck);
@@ -4246,6 +4362,29 @@ pub use tauri_plugin_account_session as mobile;
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn a_closed_page_process_is_reaped_only_when_it_is_still_an_unowned_web_process() {
+    let web = "/System/Library/Frameworks/WebKit.framework/Versions/A/XPCServices/com.apple.WebKit.WebContent.xpc/Contents/MacOS/com.apple.WebKit.WebContent";
+    // 关掉 10 秒后还活着、仍是网页进程、没有任何在用的网页指向它：该收。
+    assert!(should_reap_closed_page_process(43086, Some(web), &[41010, 41032]));
+    // 进程已经退出。
+    assert!(!should_reap_closed_page_process(43086, None, &[41010]));
+    // 进程号被别的程序复用了。
+    assert!(!should_reap_closed_page_process(43086, Some("/usr/bin/vim"), &[41010]));
+    // 还有在用的网页共用这个进程。
+    assert!(!should_reap_closed_page_process(43086, Some(web), &[43086]));
+    // 没拿到进程号。
+    assert!(!should_reap_closed_page_process(0, Some(web), &[]));
+  }
+
+  #[test]
+  fn macos_occlusion_state_reads_only_the_visible_bit() {
+    assert!(macos_occlusion_is_visible(1 << 1));
+    assert!(macos_occlusion_is_visible((1 << 1) | 1));
+    assert!(!macos_occlusion_is_visible(0));
+    assert!(!macos_occlusion_is_visible(1 << 3));
+  }
 
   #[test]
   fn windows_navigation_ignores_displaced_loads_and_preserves_redirects() {

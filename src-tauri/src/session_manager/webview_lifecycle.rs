@@ -2466,6 +2466,7 @@ impl SessionManager {
         committed: false,
       });
       self.active_view_id.store(view_instance_id, Ordering::SeqCst);
+      crate::applog!("[webview] create {webview_label} via open ({}:{})", key.provider_id.as_str(), key.uuid.get(..8).unwrap_or(&key.uuid));
       locked.warm_pool.insert(
         key.clone(),
         WarmDesktopEntry {
@@ -3292,6 +3293,7 @@ impl SessionManager {
       }
       locked.keep_ready_waiting_reasons.remove(&key);
       locked.keep_ready_errors.remove(&key);
+      crate::applog!("[webview] create {webview_label} via prewarm ({}:{})", key.provider_id.as_str(), key.uuid.get(..8).unwrap_or(&key.uuid));
       locked.warm_pool.insert(
         key.clone(),
         WarmDesktopEntry {
@@ -3604,8 +3606,19 @@ impl SessionManager {
           };
           let allow_prediction = locked.warm_pool.len() < locked.warm_history.target(max_warm)
             && crate::memory_pressure::current() == crate::memory_pressure::MemoryPressure::Normal;
+          let now = now_ms();
           let is_eligible_cold = |a: &&AccountRecord| {
             if !a.keep_ready && (!allow_prediction || a.auth_state == AuthState::LoggedOut) {
+              return false;
+            }
+            // 刚被回收的页不立刻再预测加载回来，避免「关掉 → 重新整页加载 → 再关」来回折腾。
+            if !a.keep_ready
+              && Self::recently_reclaimed(
+                &locked.reclaimed_at,
+                &AccountKey { provider_id: a.provider_id.clone(), uuid: a.uuid.clone() },
+                now,
+              )
+            {
               return false;
             }
             if a.provider_id.is_cue() || a.provider_id.is_xiaodou() || a.provider_id.is_dot() || a.lightweight_chat {
@@ -3781,7 +3794,7 @@ impl SessionManager {
     };
     let resolved_mobile_proxy = match resolved_mobile_proxy_upstream {
       Ok(Some(upstream)) => {
-        match crate::proxy_bridge::resolve_local_http_proxy(&upstream) {
+        match crate::proxy_bridge::resolve_pinned_local_http_proxy(&upstream) {
           Ok(u) => Some(platform::format_account_proxy(&u)),
           Err(err) => {
             let mut locked = self.inner.lock().await;

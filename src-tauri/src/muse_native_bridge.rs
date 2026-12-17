@@ -2798,6 +2798,23 @@ async fn post_invoke_result(
   Ok(())
 }
 
+/// 断线后留住 Muse 标签页的时长：超过还没重连上，就按原来的方式关掉。
+const CARRIED_TABS_GRACE: Duration = Duration::from_secs(120);
+
+fn should_release_carried_tabs(disconnected_for: Duration) -> bool {
+  disconnected_for >= CARRIED_TABS_GRACE
+}
+
+/// 连接稳定跑过 15 秒后的断开（Muse 服务器例行重置订阅流）立即重连；
+/// 刚连上就断的按退避等待，避免对服务器狂刷。返回 None 表示立即重连。
+fn reconnect_delay(session_lasted: Duration, backoff_secs: u64) -> Option<Duration> {
+  if session_lasted >= Duration::from_secs(15) {
+    None
+  } else {
+    Some(Duration::from_secs(backoff_secs))
+  }
+}
+
 pub(crate) fn spawn_native_muse_bridge_for_account(
   session_mgr: Arc<SessionManager>,
   app: AppHandle,
@@ -2808,6 +2825,11 @@ pub(crate) fn spawn_native_muse_bridge_for_account(
     let node_id = deterministic_node_id(&account_uuid);
     let mut generation: u64 = 0;
     let mut backoff_secs: u64 = 2;
+    // 整个桥接生命周期用同一个浏览器身份：断线重连只让 websocket_generation 加一，
+    // 和真实 Chrome 扩展重连一样，Muse 会认作同一个浏览器，继续用已有的任务和标签页。
+    let runtime_id = Uuid::new_v4().hyphenated().to_string();
+    // 断线时先留住任务和标签页；宽限期内重连成功就交给新连接接着用。
+    let mut carried_state: Option<(Arc<Mutex<NativeEndpointState>>, Instant)> = None;
 
     tokio::select! {
       _ = session_mgr.wait_for_muse_route_startup(&account_uuid) => {}
@@ -2817,6 +2839,16 @@ pub(crate) fn spawn_native_muse_bridge_for_account(
     loop {
       if *cancel_rx.borrow() {
         break;
+      }
+      if carried_state
+        .as_ref()
+        .is_some_and(|(_, since)| should_release_carried_tabs(since.elapsed()))
+      {
+        if let Some((state, _)) = carried_state.take() {
+          let trace_dir = { state.lock().await.trace_dir.clone() };
+          append_native_trace(trace_dir.as_deref(), "released carried tabs: reconnect grace expired");
+          cleanup_endpoint_tabs(&state).await;
+        }
       }
 
       let creds_res = session_mgr
@@ -2878,7 +2910,6 @@ pub(crate) fn spawn_native_muse_bridge_for_account(
       };
 
       generation = generation.saturating_add(1);
-      let runtime_id = Uuid::new_v4().hyphenated().to_string();
       let reg_payload = build_register_capabilities_payload(&node_id, &runtime_id, generation);
 
       let format_daemon_err_preview = |val: &Value| -> String {
@@ -2941,19 +2972,30 @@ pub(crate) fn spawn_native_muse_bridge_for_account(
       session_mgr
         .set_native_muse_connected(&app, &account_uuid, &cancel_rx, true, None)
         .await;
-      let endpoint_state = Arc::new(Mutex::new(NativeEndpointState::new(
-        app.clone(),
-        Arc::clone(&session_mgr),
-        account_uuid.clone(),
-        display_name.clone(),
-        node_id.clone(),
-        runtime_id.clone(),
-        generation,
-      )));
+      let resumed = carried_state.is_some();
+      let endpoint_state = match carried_state.take() {
+        Some((state, _)) => {
+          {
+            let mut st = state.lock().await;
+            st.generation = generation;
+            st.display_name = display_name.clone();
+          }
+          state
+        }
+        None => Arc::new(Mutex::new(NativeEndpointState::new(
+          app.clone(),
+          Arc::clone(&session_mgr),
+          account_uuid.clone(),
+          display_name.clone(),
+          node_id.clone(),
+          runtime_id.clone(),
+          generation,
+        ))),
+      };
       let trace_dir = { endpoint_state.lock().await.trace_dir.clone() };
       append_native_trace(
         trace_dir.as_deref(),
-        &format!("connected gen={generation} rt={runtime_id}"),
+        &format!("connected gen={generation} rt={runtime_id} resumed={resumed}"),
       );
       let (reply_tx, mut reply_rx) = mpsc::unbounded_channel::<(String, String, Value)>();
       let mut in_flight: usize = 0;
@@ -3079,22 +3121,29 @@ pub(crate) fn spawn_native_muse_bridge_for_account(
         trace_dir.as_deref(),
         &format!("disconnected gen={generation} err={session_err:?}"),
       );
-      cleanup_endpoint_tabs(&endpoint_state).await;
       session_mgr
         .set_native_muse_connected(&app, &account_uuid, &cancel_rx, false, session_err)
         .await;
 
       if *cancel_rx.borrow() {
+        cleanup_endpoint_tabs(&endpoint_state).await;
         break;
       }
-      if connected_at.elapsed() >= Duration::from_secs(15) {
-        backoff_secs = 2;
+      carried_state = Some((endpoint_state, Instant::now()));
+      match reconnect_delay(connected_at.elapsed(), backoff_secs) {
+        None => backoff_secs = 2,
+        Some(delay) => {
+          tokio::select! {
+            _ = tokio::time::sleep(delay) => {}
+            _ = cancel_rx.changed() => break,
+          }
+          backoff_secs = (backoff_secs * 2).min(30);
+        }
       }
-      tokio::select! {
-        _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
-        _ = cancel_rx.changed() => break,
-      }
-      backoff_secs = (backoff_secs * 2).min(30);
+    }
+
+    if let Some((state, _)) = carried_state.take() {
+      cleanup_endpoint_tabs(&state).await;
     }
 
     session_mgr.cleanup_closed_native_bridge(&app, &account_uuid, &cancel_rx).await;
@@ -3104,6 +3153,23 @@ pub(crate) fn spawn_native_muse_bridge_for_account(
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn a_routine_reset_after_a_healthy_session_reconnects_immediately() {
+    // Muse 服务器约每 6 分钟例行重置订阅流：不该再白等 2 秒。
+    assert_eq!(reconnect_delay(Duration::from_secs(351), 2), None);
+    assert_eq!(reconnect_delay(Duration::from_secs(15), 8), None);
+    // 刚连上就断：按退避等，避免对服务器狂刷。
+    assert_eq!(reconnect_delay(Duration::from_secs(3), 2), Some(Duration::from_secs(2)));
+    assert_eq!(reconnect_delay(Duration::from_secs(0), 16), Some(Duration::from_secs(16)));
+  }
+
+  #[test]
+  fn muse_tabs_survive_a_short_disconnect_but_not_a_long_one() {
+    assert!(!should_release_carried_tabs(Duration::from_secs(10)));
+    assert!(!should_release_carried_tabs(Duration::from_secs(84)), "longest observed reconnect gap");
+    assert!(should_release_carried_tabs(Duration::from_secs(120)));
+  }
 
   #[test]
   fn activity_needs_a_real_web_document() {

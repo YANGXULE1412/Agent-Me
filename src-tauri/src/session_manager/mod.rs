@@ -46,6 +46,24 @@ pub const APP_TITLE: &str = "AgentMe";
 /// 内置浏览器后台标签闲置多久后卸载网页（内存紧张时立即卸载）。
 #[cfg(desktop)]
 const BUILTIN_TAB_IDLE_DISCARD_MS: u64 = 30 * 60 * 1000;
+
+/// 后台页被回收后，预测预热要等多久才能再把它加载回来。
+const RECLAIM_PREWARM_COOLDOWN_MS: u64 = 15 * 60 * 1000;
+
+/// 主窗口是否不在用户眼前（最小化、隐藏到托盘、或被其他窗口完全挡住 / 在别的桌面）。
+#[cfg(desktop)]
+static MAIN_WINDOW_OUT_OF_SIGHT: AtomicBool = AtomicBool::new(false);
+
+#[cfg(desktop)]
+fn main_window_out_of_sight() -> bool {
+  MAIN_WINDOW_OUT_OF_SIGHT.load(Ordering::Acquire)
+}
+
+/// 记录主窗口可见性，返回它是否刚刚变化。
+#[cfg(desktop)]
+fn set_main_window_out_of_sight(out_of_sight: bool) -> bool {
+  MAIN_WINDOW_OUT_OF_SIGHT.swap(out_of_sight, Ordering::AcqRel) != out_of_sight
+}
 const MAX_GROUP_MEMBERS: usize = 30;
 const REVIEW_INLINE_CHAR_LIMIT: usize = 1200;
 const REVIEW_FALLBACK_CHAR_LIMIT: usize = 4500;
@@ -612,6 +630,9 @@ struct InnerState {
   warm_history: WarmHistory,
   #[cfg(desktop)]
   prewarm_failed: HashSet<AccountKey>,
+  /// 被闲置回收或保温池上限挤掉的时间。冷却期内预测预热不再把它整页加载回来。
+  #[cfg(desktop)]
+  reclaimed_at: HashMap<AccountKey, u64>,
   #[cfg(desktop)]
   cookie_checked_at: HashMap<AccountKey, u64>,
   vault_last_backup_at: HashMap<AccountKey, u64>,
@@ -1011,7 +1032,7 @@ async fn auto_resolve_protocol_approvals(
       };
     };
     rounds += 1;
-    eprintln!(
+    crate::applog!(
       "[protocol-auto-approve] {:?} round={} aid={} decision={}",
       provider_id, rounds, approval.approval_id, decision
     );
@@ -1419,6 +1440,8 @@ impl SessionManager {
         warm_history,
         #[cfg(desktop)]
         prewarm_failed: HashSet::new(),
+        #[cfg(desktop)]
+        reclaimed_at: HashMap::new(),
         #[cfg(desktop)]
         cookie_checked_at: HashMap::new(),
         vault_last_backup_at: HashMap::new(),
@@ -2246,6 +2269,7 @@ impl SessionManager {
 
   #[cfg(desktop)]
   pub async fn suspend_all_desktop_webviews_for_tray_hide(&self, app: &AppHandle) {
+    set_main_window_out_of_sight(true);
     let locked = self.inner.lock().await;
     *locked
       .last_applied_layout
@@ -3132,7 +3156,7 @@ impl SessionManager {
     Ok(out)
   }
 
-  async fn sync_singbox_runtime(&self, app: &AppHandle) -> Result<(), String> {
+  pub(crate) async fn sync_singbox_runtime(&self, app: &AppHandle) -> Result<(), String> {
     #[cfg(desktop)]
     {
       let _proxy_guard = self.proxy_config_lock.lock().await;
@@ -3308,7 +3332,7 @@ impl SessionManager {
         }
         Err(err) => {
           attempts += 1;
-          eprintln!("[store-flush] 异步落盘失败 (attempt {attempts}): {err}");
+          crate::applog!("[store-flush] 异步落盘失败 (attempt {attempts}): {err}");
           if attempts >= 2 {
             return Err(err);
           }
@@ -3371,7 +3395,7 @@ impl SessionManager {
         }
         Err(err) => {
           attempts += 1;
-          eprintln!("[store-flush] 退出前落盘失败 (attempt {attempts}): {err}");
+          crate::applog!("[store-flush] 退出前落盘失败 (attempt {attempts}): {err}");
           if attempts >= 2 {
             return Err(err);
           }
@@ -3893,6 +3917,7 @@ impl SessionManager {
         loop {
           interval.tick().await;
           mgr_reclaim.reclaim_idle_desktop_webviews(&app_reclaim).await;
+          mgr_reclaim.sweep_orphan_account_webviews(&app_reclaim).await;
           mgr_reclaim
             .discard_idle_builtin_tabs(&app_reclaim, Some(BUILTIN_TAB_IDLE_DISCARD_MS))
             .await;
@@ -3910,7 +3935,7 @@ impl SessionManager {
           let level = crate::memory_pressure::read_system();
           let changed = crate::memory_pressure::update(level);
           if changed {
-            eprintln!("[memory] system pressure -> {}", level.label());
+            crate::applog!("[memory] system pressure -> {}", level.label());
           }
           if level == crate::memory_pressure::MemoryPressure::Normal {
             if changed {
@@ -3919,6 +3944,15 @@ impl SessionManager {
           } else {
             mgr_pressure.reclaim_for_memory_pressure(&app_pressure).await;
             mgr_pressure.discard_idle_builtin_tabs(&app_pressure, None).await;
+          }
+          if let Some(out_of_sight) = platform::is_main_window_out_of_sight(&app_pressure).await {
+            if set_main_window_out_of_sight(out_of_sight) {
+              crate::applog!(
+                "[render] main window {}",
+                if out_of_sight { "out of sight: suspending idle pages" } else { "back in sight: resuming" }
+              );
+              mgr_pressure.recompute_desktop_bounds(&app_pressure).await;
+            }
           }
         }
       });
@@ -4204,8 +4238,66 @@ impl SessionManager {
     }
   }
 
+  /// 账号网页（`account-<序号>`）一律先登记进保温池再创建。活着却不在保温池里的就是孤儿：
+  /// 没有任何流程会再关它，页面和它独占的网页进程会一直占着几百 MB 内存。
+  #[cfg_attr(not(desktop), allow(dead_code))]
+  pub(crate) fn find_orphan_account_webviews<'a>(
+    live_labels: impl IntoIterator<Item = &'a str>,
+    pool_labels: &HashSet<&str>,
+  ) -> Vec<String> {
+    live_labels
+      .into_iter()
+      .filter(|label| {
+        label
+          .strip_prefix("account-")
+          .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
+      })
+      .filter(|label| !pool_labels.contains(label))
+      .map(str::to_string)
+      .collect()
+  }
+
+  /// 每两分钟核对一次：关掉孤儿账号网页，并在网页数量变化时记一行日志，方便对照网页进程数。
+  #[cfg(desktop)]
+  pub(super) async fn sweep_orphan_account_webviews(&self, app: &AppHandle) {
+    let live = app.webviews();
+    let (orphans, pool_len, summary) = {
+      let locked = self.inner.lock().await;
+      let pool_labels: HashSet<&str> = locked.warm_pool.values().map(|e| e.webview_label.as_str()).collect();
+      let orphans = Self::find_orphan_account_webviews(live.keys().map(String::as_str), &pool_labels);
+      let count = |prefix: &str| live.keys().filter(|l| l.starts_with(prefix)).count();
+      let summary = format!(
+        "live={} account={} builtin_tabs={} warm_pool={} builtin_entries={}",
+        live.len(),
+        count("account-"),
+        count("builtin_browser_tab_"),
+        locked.warm_pool.len(),
+        locked.builtin_browser_tabs.len()
+      );
+      (orphans, locked.warm_pool.len(), summary)
+    };
+    for label in &orphans {
+      crate::applog!("[webview-audit] closing orphan account webview {label} (warm_pool={pool_len})");
+      if let Some(wv) = live.get(label) {
+        platform::close_webview_and_reap_process(app, wv.clone());
+      }
+    }
+    static LAST_SUMMARY: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+    let mut last = LAST_SUMMARY.lock().unwrap_or_else(|e| e.into_inner());
+    if *last != summary {
+      crate::applog!("[webview-audit] {summary}");
+      *last = summary;
+    }
+  }
+
   #[cfg(desktop)]
   fn close_warm_entry(app: &AppHandle, entry: WarmDesktopEntry) {
+    crate::applog!(
+      "[webview] close {} ({}:{})",
+      entry.webview_label,
+      entry.account_key.provider_id.as_str(),
+      entry.account_key.uuid.get(..8).unwrap_or(&entry.account_key.uuid)
+    );
     entry.alive_flag.store(false, Ordering::SeqCst);
     entry.probe_notify.notify_one();
     if let Some(popup_label) = entry.popup_label {
@@ -4214,8 +4306,7 @@ impl SessionManager {
       }
     }
     if let Some(wv) = app.get_webview(&entry.webview_label) {
-      let _ = wv.hide();
-      let _ = wv.close();
+      platform::close_webview_and_reap_process(app, wv);
     }
   }
 
@@ -4572,8 +4663,17 @@ impl SessionManager {
       };
       if let Some(entry) = locked.warm_pool.remove(&victim) {
         Self::close_warm_entry(app, entry);
+        locked.reclaimed_at.insert(victim, now_ms());
       }
     }
+  }
+
+  /// 冷却期内被回收过的账号，预测预热先不碰；用户点进去或设了保持就绪不受影响。
+  #[cfg_attr(not(desktop), allow(dead_code))]
+  pub(crate) fn recently_reclaimed(reclaimed_at: &HashMap<AccountKey, u64>, key: &AccountKey, now: u64) -> bool {
+    reclaimed_at
+      .get(key)
+      .is_some_and(|&at| now.saturating_sub(at) < RECLAIM_PREWARM_COOLDOWN_MS)
   }
 
   #[cfg_attr(not(desktop), allow(dead_code))]
@@ -4607,7 +4707,7 @@ impl SessionManager {
       if after == before {
         return;
       }
-      eprintln!(
+      crate::applog!(
         "[memory] pressure {}: reclaimed {} background account webviews ({} -> {})",
         crate::memory_pressure::current().label(),
         before - after,
@@ -4713,10 +4813,14 @@ impl SessionManager {
           }
           if let Some(entry) = locked.warm_pool.remove(&victim) {
             Self::close_warm_entry(app, entry);
+            locked.reclaimed_at.insert(victim, now);
             closed_any = true;
           }
         }
       }
+      locked
+        .reclaimed_at
+        .retain(|_, at| now.saturating_sub(*at) < RECLAIM_PREWARM_COOLDOWN_MS);
 
       if closed_any {
         Some(Self::snapshot_from_locked(&locked))
@@ -5117,16 +5221,19 @@ impl SessionManager {
         .collect(),
     };
     let hide_all_for_modal = locked.modal_active || right_phys <= 1 || wv_height_phys <= 1;
+    let window_out_of_sight = main_window_out_of_sight();
     let all_suspended_match = || locked.warm_pool.values().all(|entry| {
       let busy = Self::has_active_work(locked, &entry.account_key);
       let keep_ready_bg = busy || Self::is_account_keep_ready_locked(locked, &entry.account_key);
       if hide_all_for_modal {
         entry.suspended.load(Ordering::Acquire) != busy
       } else {
+        let in_sight_active = !window_out_of_sight
+          && Some(&entry.webview_label) == active_committed_label.as_ref();
         let keep_vis = if bb_phys.is_some() {
-          bb_shows_left_active && Some(&entry.webview_label) == active_committed_label.as_ref()
+          bb_shows_left_active && in_sight_active
         } else {
-          Some(&entry.webview_label) == active_committed_label.as_ref()
+          in_sight_active
             || (stage_loading_behind && Some(&entry.webview_label) == active_loading_label.as_ref())
         };
         if keep_vis || keep_ready_bg {
@@ -5334,9 +5441,16 @@ impl SessionManager {
         .find(|e| e.webview_label == active_label)
       {
         if let Some(acc_wv) = app.get_webview(&active_label) {
-          Self::set_entry_low_memory_if_needed(&acc_wv, entry, false);
-          if entry.suspended.swap(false, Ordering::AcqRel) {
-            let _ = acc_wv.eval("window.__maamSetSuspended && window.__maamSetSuspended(false)");
+          // 窗口最小化、被完全遮住或藏到托盘时，当前页面也没人看：没有回复在进行就一起挂起，
+          // 免得它的动画在后台一直渲染、占着显卡。窗口回到眼前就恢复。
+          let suspend_active = window_out_of_sight
+            && !Self::has_active_work(locked, &entry.account_key)
+            && !Self::is_account_keep_ready_locked(locked, &entry.account_key);
+          Self::set_entry_low_memory_if_needed(&acc_wv, entry, suspend_active);
+          if entry.suspended.swap(suspend_active, Ordering::AcqRel) != suspend_active {
+            let _ = acc_wv.eval(format!(
+              "window.__maamSetSuspended && window.__maamSetSuspended({suspend_active})"
+            ));
           }
           if probe_active {
             entry.probe_notify.notify_one();
@@ -5357,6 +5471,14 @@ impl SessionManager {
       }
     } else if let Some(mgr_wv) = app.get_webview("manager") {
       platform::raise_desktop_webview_to_front(&mgr_wv);
+    }
+  }
+
+  /// 主窗口拿到焦点时立即标记为可见，不等 5 秒一次的检查，当前页面马上恢复。
+  #[cfg(desktop)]
+  pub fn mark_main_window_in_sight(&self) {
+    if set_main_window_out_of_sight(false) {
+      crate::applog!("[render] main window focused: resuming");
     }
   }
 
@@ -9879,6 +10001,8 @@ impl SessionManager {
         "entryCount": entry_count,
         "scriptHintCount": script_hint_count,
         "views": captured_views,
+        // 软件运行日志末尾，排查后台回收、断线、更新失败等问题用。
+        "runtimeLog": crate::runtime_log::read_tail(&app_data_dir, 256 * 1024),
       });
       let pretty = serde_json::to_string_pretty(&report)
         .map_err(|e| format!("序列化抓包日志失败: {e}"))?;

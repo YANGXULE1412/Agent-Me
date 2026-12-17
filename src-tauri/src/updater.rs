@@ -811,7 +811,7 @@ async fn install_macos_update(
     tokio::time::sleep(std::time::Duration::from_millis(350)).await;
     if let Some(mgr) = app_clone.try_state::<std::sync::Arc<crate::session_manager::SessionManager>>() {
       if let Err(err) = mgr.flush_pending_store_save().await {
-        eprintln!("[updater] 重启前保存配置失败: {err}");
+        crate::applog!("[updater] 重启前保存配置失败: {err}");
       }
     }
     crate::mark_quit_requested();
@@ -823,6 +823,27 @@ async fn install_macos_update(
     status: "restarting".to_string(),
     message: msg.to_string(),
   })
+}
+
+/// 安装包要替换 sing-box / xray 的可执行文件，所以先停掉后台代理再启动安装程序。
+/// 安装程序没能启动时软件会继续运行，必须按当前配置把代理拉回来，否则所有走代理的账号都会断线。
+#[cfg(any(windows, test))]
+async fn launch_installer_with_sidecars_stopped<Fut>(
+  stop_sidecars: impl FnOnce(),
+  launch_installer: impl FnOnce() -> std::io::Result<()>,
+  restore_sidecars: impl FnOnce() -> Fut,
+) -> Result<(), String>
+where
+  Fut: std::future::Future<Output = Result<(), String>>,
+{
+  stop_sidecars();
+  if let Err(err) = launch_installer() {
+    if let Err(restore_err) = restore_sidecars().await {
+      crate::applog!("[updater] 安装程序启动失败后恢复后台代理也失败: {restore_err}");
+    }
+    return Err(format!("启动安装程序失败: {err}"));
+  }
+  Ok(())
 }
 
 #[cfg(windows)]
@@ -851,17 +872,31 @@ async fn install_windows_update(
     "正在停止后台代理并启动安装程序...",
   );
 
-  if let Some(mgr) = app.try_state::<std::sync::Arc<crate::session_manager::SessionManager>>() {
+  let mgr = app
+    .try_state::<std::sync::Arc<crate::session_manager::SessionManager>>()
+    .map(|state| std::sync::Arc::clone(state.inner()));
+  if let Some(mgr) = mgr.as_ref() {
     if let Err(err) = mgr.flush_pending_store_save().await {
-      eprintln!("[updater] 更新前保存配置失败: {err}");
+      crate::applog!("[updater] 更新前保存配置失败: {err}");
     }
   }
-  crate::singbox_sidecar::shutdown_all();
 
-  std::process::Command::new(dest_path)
-    .args(["/P", "/UPDATE", "/R"])
-    .spawn()
-    .map_err(|e| format!("启动安装程序失败: {e}"))?;
+  launch_installer_with_sidecars_stopped(
+    crate::singbox_sidecar::shutdown_all,
+    || {
+      std::process::Command::new(dest_path)
+        .args(["/P", "/UPDATE", "/R"])
+        .spawn()
+        .map(|_| ())
+    },
+    move || async move {
+      match mgr {
+        Some(mgr) => mgr.sync_singbox_runtime(app).await,
+        None => Ok(()),
+      }
+    },
+  )
+  .await?;
 
   let msg = "已启动安装程序，正在退出并完成替换...";
   emit_progress(app, "ready", downloaded, Some(downloaded), Some(100), msg);
@@ -1071,6 +1106,51 @@ fi"#
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[tokio::test]
+  async fn installer_that_fails_to_start_brings_the_stopped_proxies_back() {
+    use std::sync::atomic::AtomicUsize;
+    let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let restores = std::sync::Arc::new(AtomicUsize::new(0));
+
+    let (ev_stop, ev_launch, ev_restore, restore_count) =
+      (events.clone(), events.clone(), events.clone(), restores.clone());
+    let res = launch_installer_with_sidecars_stopped(
+      move || ev_stop.lock().unwrap().push("stop"),
+      move || {
+        ev_launch.lock().unwrap().push("launch");
+        Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "blocked by antivirus"))
+      },
+      move || async move {
+        ev_restore.lock().unwrap().push("restore");
+        restore_count.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+      },
+    )
+    .await;
+
+    let err = res.expect_err("a failed launch must be reported");
+    assert!(err.contains("启动安装程序失败"), "{err}");
+    assert_eq!(*events.lock().unwrap(), vec!["stop", "launch", "restore"]);
+    assert_eq!(restores.load(Ordering::SeqCst), 1);
+  }
+
+  #[tokio::test]
+  async fn installer_that_starts_leaves_the_proxies_stopped() {
+    let restored = std::sync::Arc::new(AtomicBool::new(false));
+    let restored_flag = restored.clone();
+    let res = launch_installer_with_sidecars_stopped(
+      || {},
+      || Ok(()),
+      move || async move {
+        restored_flag.store(true, Ordering::SeqCst);
+        Ok(())
+      },
+    )
+    .await;
+    assert!(res.is_ok());
+    assert!(!restored.load(Ordering::SeqCst), "the installer must replace the sidecar binaries");
+  }
 
   #[test]
   fn updater_sources_point_to_agent_me_repo() {

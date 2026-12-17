@@ -1,3 +1,4 @@
+mod runtime_log;
 #[cfg(desktop)]
 mod browser_bridge;
 mod builtin_browser;
@@ -533,7 +534,7 @@ fn handle_menu_action(app_handle: &AppHandle, raw_id: &str) {
         #[cfg(desktop)]
         mgr.shutdown_muse_browser_plugin_sync();
         if let Err(err) = mgr.flush_pending_store_save_blocking() {
-          eprintln!("[tray_quit] 退出保存配置失败: {err}");
+          crate::applog!("[tray_quit] 退出保存配置失败: {err}");
         }
       }
       mark_quit_requested();
@@ -3500,6 +3501,19 @@ pub fn run() {
           }
         }
       }
+      runtime_log::init(&app_data_dir);
+      {
+        let previous_hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+          runtime_log::append(&format!("[panic] {info}"));
+          previous_hook(info);
+        }));
+      }
+      crate::applog!(
+        "[startup] AgentMe {} ({}) 启动",
+        app.package_info().version,
+        platform::current_platform_name()
+      );
       let session_mgr = Arc::new(SessionManager::new(app_data_dir));
       app.manage(Arc::clone(&session_mgr));
 
@@ -3635,6 +3649,7 @@ pub fn run() {
           tauri::WindowEvent::Focused(focused) => {
             mgr_for_resize.set_main_window_focused(*focused);
             if *focused {
+              mgr_for_resize.mark_main_window_in_sight();
               let _ = app_for_resize.emit_to("manager", "main-window-focused", ());
               let app_inner = app_for_resize.clone();
               let mgr_inner = Arc::clone(&mgr_for_resize);
@@ -3918,7 +3933,7 @@ pub fn run() {
           #[cfg(desktop)]
           mgr.shutdown_muse_browser_plugin_sync();
           if let Err(err) = mgr.flush_pending_store_save_blocking() {
-            eprintln!("[RunEvent::Exit] 退出保存配置失败: {err}");
+            crate::applog!("[RunEvent::Exit] 退出保存配置失败: {err}");
           }
         }
         #[cfg(desktop)]

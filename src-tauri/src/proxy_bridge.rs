@@ -21,6 +21,8 @@ struct CachedBridge {
   last_activity_seq: Arc<AtomicU64>,
   active_conns: Arc<AtomicUsize>,
   shutdown_tx: watch::Sender<bool>,
+  /// 有网页把这个端口写进了自己的代理配置：网页关闭前不会再来查地址，不能回收。
+  pinned: bool,
 }
 
 pub struct EphemeralProxyBridge {
@@ -72,7 +74,7 @@ where
       Ok((stream, _)) => return stream,
       Err(err) => {
         if delay == Duration::from_millis(160) {
-          eprintln!("[proxy] local listener retrying after repeated accept errors ({:?})", err.kind());
+          crate::applog!("[proxy] local listener retrying after repeated accept errors ({:?})", err.kind());
         }
         tokio::time::sleep(delay).await;
         delay = (delay * 2).min(Duration::from_secs(1));
@@ -867,7 +869,28 @@ pub fn resolve_ephemeral_local_http_proxy(upstream: &url::Url) -> Result<Ephemer
   })
 }
 
+/// 用完即弃的调用方（协议请求、建连、客户端缓存）用这个：每次都会重新查一遍地址，
+/// 所以它们拿到的本地端口在缓存满时可以被回收。
 pub fn resolve_local_http_proxy(upstream: &url::Url) -> Result<url::Url, String> {
+  resolve_cached_local_http_proxy(upstream, false)
+}
+
+/// 网页（WKWebView / WebView2）创建时把本地端口写进自己的代理配置，直到关闭都不会再来查，
+/// 这类端口一旦被回收，网页的所有请求都会连不上，所以永不回收。
+pub fn resolve_pinned_local_http_proxy(upstream: &url::Url) -> Result<url::Url, String> {
+  resolve_cached_local_http_proxy(upstream, true)
+}
+
+/// 缓存满时挑一个可以关掉的本地端口：没被网页占用、当前没有连接、最久没用。
+fn pick_evictable_bridge(map: &HashMap<String, CachedBridge>) -> Option<String> {
+  map
+    .iter()
+    .filter(|(_, entry)| !entry.pinned && entry.active_conns.load(Ordering::Relaxed) == 0)
+    .min_by_key(|(_, entry)| entry.last_activity_seq.load(Ordering::Relaxed))
+    .map(|(k, _)| k.clone())
+}
+
+fn resolve_cached_local_http_proxy(upstream: &url::Url, pin: bool) -> Result<url::Url, String> {
   if !needs_local_bridge(upstream) {
     return Ok(upstream.clone());
   }
@@ -878,6 +901,7 @@ pub fn resolve_local_http_proxy(upstream: &url::Url) -> Result<url::Url, String>
   let use_seq = BRIDGE_USE_SEQ.fetch_add(1, Ordering::Relaxed);
   if let Some(existing) = guard.get_mut(&key) {
     existing.last_activity_seq.store(use_seq, Ordering::Relaxed);
+    existing.pinned |= pin;
     return Ok(existing.local_url.clone());
   }
 
@@ -922,12 +946,7 @@ pub fn resolve_local_http_proxy(upstream: &url::Url) -> Result<url::Url, String>
   });
 
   if guard.len() >= MAX_BRIDGE_MAP_ENTRIES {
-    if let Some(oldest_idle_key) = guard
-      .iter()
-      .filter(|(_, entry)| entry.active_conns.load(Ordering::Relaxed) == 0)
-      .min_by_key(|(_, entry)| entry.last_activity_seq.load(Ordering::Relaxed))
-      .map(|(k, _)| k.clone())
-    {
+    if let Some(oldest_idle_key) = pick_evictable_bridge(&guard) {
       if let Some(evicted) = guard.remove(&oldest_idle_key) {
         let _ = evicted.shutdown_tx.send(true);
       }
@@ -941,6 +960,7 @@ pub fn resolve_local_http_proxy(upstream: &url::Url) -> Result<url::Url, String>
       last_activity_seq,
       active_conns,
       shutdown_tx,
+      pinned: pin,
     },
   );
   Ok(local_url)
@@ -1534,6 +1554,54 @@ async fn handle_pool_client(mut client: TcpStream, state: Arc<RwLock<PoolRouteSt
 mod tests {
   use super::*;
   use std::net::SocketAddr;
+
+  fn cached_bridge_for_test(last_seq: u64, active: usize, pinned: bool) -> CachedBridge {
+    let (shutdown_tx, _shutdown_rx) = watch::channel(false);
+    CachedBridge {
+      local_url: url::Url::parse("http://127.0.0.1:1").unwrap(),
+      last_activity_seq: Arc::new(AtomicU64::new(last_seq)),
+      active_conns: Arc::new(AtomicUsize::new(active)),
+      shutdown_tx,
+      pinned,
+    }
+  }
+
+  #[test]
+  fn eviction_never_picks_a_bridge_a_webview_was_configured_with() {
+    let mut map = HashMap::new();
+    // 网页创建时把这个本地端口写进了自己的代理配置，之后一直闲着：最旧但不能关。
+    map.insert("webview-idle-oldest".to_string(), cached_bridge_for_test(1, 0, true));
+    map.insert("busy".to_string(), cached_bridge_for_test(2, 1, false));
+    map.insert("probe-idle".to_string(), cached_bridge_for_test(3, 0, false));
+    map.insert("probe-idle-newer".to_string(), cached_bridge_for_test(4, 0, false));
+    assert_eq!(pick_evictable_bridge(&map).as_deref(), Some("probe-idle"));
+
+    map.remove("probe-idle");
+    map.remove("probe-idle-newer");
+    assert_eq!(pick_evictable_bridge(&map), None, "pinned or busy bridges must stay open");
+  }
+
+  #[tokio::test]
+  async fn pinning_an_existing_bridge_keeps_its_address_and_protects_it() {
+    let upstream = url::Url::parse(&format!(
+      "socks5://127.0.0.1:9/?pin-test={}",
+      uuid::Uuid::new_v4().simple()
+    ))
+    .unwrap();
+    let first = resolve_local_http_proxy(&upstream).unwrap();
+    let pinned = resolve_pinned_local_http_proxy(&upstream).unwrap();
+    assert_eq!(first, pinned, "the webview must reuse the already running bridge");
+    let again = resolve_local_http_proxy(&upstream).unwrap();
+    assert_eq!(first, again);
+    let still_pinned = BRIDGE_MAP
+      .get()
+      .unwrap()
+      .lock()
+      .unwrap()
+      .get(upstream.as_str())
+      .map(|entry| entry.pinned);
+    assert_eq!(still_pinned, Some(true), "a plain lookup must not unpin the bridge");
+  }
 
   #[tokio::test]
   async fn bridge_listener_survives_queued_resets_and_accepts_the_next_clients() {

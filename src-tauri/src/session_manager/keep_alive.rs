@@ -398,7 +398,7 @@ impl SessionManager {
         let proxy_url = match Self::resolve_account_effective_proxy_strict(&locked.store, acc) {
           Ok(p) => p,
           Err(err) => {
-            eprintln!(
+            crate::applog!(
               "[muse-vm-keep-alive] 跳过账号 {}:{}（代理未就绪）: {}",
               key.provider_id.as_str(),
               key.uuid,
@@ -807,7 +807,7 @@ impl SessionManager {
         let proxy_url = match Self::resolve_account_effective_proxy_strict(&locked.store, acc) {
           Ok(p) => p,
           Err(err) => {
-            eprintln!(
+            crate::applog!(
               "[keep-alive] 跳过账号 {}:{}（代理配置未就绪，禁止直连退回）: {}",
               key.provider_id.as_str(),
               key.uuid,
@@ -958,7 +958,7 @@ impl SessionManager {
                   let _ = summary_opt;
                 }
                 Err(err) => {
-                  eprintln!(
+                  crate::applog!(
                     "[keep-alive] 写入轮换后 Cookie 到网页存储失败（{}:{}），保留既有会话避免覆盖: {}",
                     key.provider_id.as_str(),
                     key.uuid,

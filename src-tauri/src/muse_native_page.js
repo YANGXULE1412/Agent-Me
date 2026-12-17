@@ -470,12 +470,43 @@
     return false;
   }
 
-  var SENSITIVE_ATTR_RE =
+  // <input> 的 value 属性宁可多遮：属性值里只要出现这些词就打码。
+  var SENSITIVE_INPUT_ATTR_RE =
     /(?:autocomplete\s*=\s*["'][^"']*(?:one-time-code|current-password|new-password|cc-[a-z0-9-]+)[^"']*["']|(?:name|id|aria-label|placeholder|data-testid)\s*=\s*["'][^"']*(?:password|passwd|pwd|otp|totp|2fa|mfa|passcode|one[-_ ]?time[-_ ]?code|verification[-_ ]?code|security[-_ ]?code|cvv|cvc|csc|pan|iban|card[-_ ]?(?:num|number|no|code|exp|expiry|pin)|credit[-_ ]?card|debit[-_ ]?card|routing[-_ ]?num|密码|验证码|校验码|动态码|口令|银行卡|卡号|信用卡|安全码|有效期)[^"']*["'])/i;
+
+  // textarea、contenteditable 是 Muse 要读的正文（聊天输入框、编辑器），只按整词判断：
+  // pan、otp、pwd 这类短词前后必须不是字母数字，否则 Expand、company、panel、footprint 都会被整块遮掉。
+  var SENSITIVE_HINT_LONG_RE =
+    /password|passwd|passcode|one[-_ ]?time[-_ ]?code|verification[-_ ]?code|security[-_ ]?code|credit[-_ ]?card|debit[-_ ]?card|routing[-_ ]?num|密码|验证码|校验码|动态码|口令|银行卡|卡号|信用卡|安全码|有效期/i;
+  var SENSITIVE_HINT_WORD_RE =
+    /(?:^|[^a-z0-9])(?:pwd|otp|totp|2fa|mfa|cvv|cvc|csc|pan|iban|card[-_ ]?(?:num|number|no|code|exp|expiry|pin))(?:[^a-z0-9]|$)/i;
+  var SENSITIVE_HINT_ATTRS = { name: true, id: true, "aria-label": true, placeholder: true, "data-testid": true };
+
+  function hasSensitiveHint(value) {
+    // 驼峰拆成词（billingCardNumber → billing Card Number，OTPCode → OTP Code），下划线和连字符本身就是分隔。
+    var text = String(value || "")
+      .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+      .replace(/([A-Z]+)([A-Z][a-z])/g, "$1 $2");
+    return SENSITIVE_HINT_LONG_RE.test(text) || SENSITIVE_HINT_WORD_RE.test(text);
+  }
+
+  function editorTagHasSensitiveHint(openTag) {
+    var attrRe = /([a-z][a-z0-9-]*)\s*=\s*(?:"([^"]*)"|'([^']*)')/gi;
+    var m;
+    while ((m = attrRe.exec(openTag))) {
+      var attr = m[1].toLowerCase();
+      var value = m[2] !== undefined ? m[2] : m[3];
+      if (attr === "autocomplete" && /\b(?:one-time-code|current-password|new-password|cc-[a-z0-9-]+)\b/i.test(value)) {
+        return true;
+      }
+      if (SENSITIVE_HINT_ATTRS[attr] === true && hasSensitiveHint(value)) return true;
+    }
+    return false;
+  }
 
   function redactSensitiveHtml(html) {
     var out = String(html || "").replace(/<input\b[^>]*>/gi, function (tagHtml) {
-      if (/type\s*=\s*["']?password["']?/i.test(tagHtml) || SENSITIVE_ATTR_RE.test(tagHtml)) {
+      if (/type\s*=\s*["']?password["']?/i.test(tagHtml) || SENSITIVE_INPUT_ATTR_RE.test(tagHtml)) {
         return tagHtml
           .replace(/(\bvalue\s*=\s*)"[^"]*"/gi, '$1"[REDACTED]"')
           .replace(/(\bvalue\s*=\s*)'[^']*'/gi, "$1'[REDACTED]'")
@@ -484,12 +515,12 @@
       return tagHtml;
     });
     out = out.replace(/(<textarea\b[^>]*>)([\s\S]*?)(<\/textarea>)/gi, function (full, open, _inner, close) {
-      return SENSITIVE_ATTR_RE.test(open) ? open + "[REDACTED]" + close : full;
+      return editorTagHasSensitiveHint(open) ? open + "[REDACTED]" + close : full;
     });
     out = out.replace(
       /(<([a-z0-9-]+)\b[^>]*\bcontenteditable\b[^>]*>)([\s\S]*?)(<\/\2>)/gi,
       function (full, open, _tag, _inner, close) {
-        return SENSITIVE_ATTR_RE.test(open) ? open + "[REDACTED]" + close : full;
+        return editorTagHasSensitiveHint(open) ? open + "[REDACTED]" + close : full;
       }
     );
     return out;

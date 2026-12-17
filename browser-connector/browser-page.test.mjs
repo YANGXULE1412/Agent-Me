@@ -95,6 +95,56 @@ test("the browser page reads, acts, and rejects sensitive or stale element targe
   document.querySelector("button").onclick = onGenerate;
   (${exercise})(${source});
   });`;
+  const stdout = await dumpDomInBrowser(t, html, script);
+  assert.equal(/<body[^>]*data-native="([^"]*)"/.exec(stdout)?.[1], "passed");
+  assert.equal(/<body[^>]*data-result="([^"]*)"/.exec(stdout)?.[1], "passed");
+});
+
+// Runs inside the fresh browser page: HTML reads hide secret fields but keep ordinary editors.
+function exerciseRedaction() {
+  const run = command => window.__agentmeNativePageExec({ command });
+  const check = (value, message) => { if (!value) throw new Error(message); };
+  try {
+    const reads = [
+      ["readPage", run({ kind: "readPage", read: "html" }).receipt.text],
+      ["readElement", run({ kind: "readElement", element: { selector: "#fields" }, read: "html" }).receipt.value.value],
+    ];
+    for (const [how, html] of reads) {
+      for (const marker of ["expand", "panel", "company", "footprint", "discard"]) {
+        check(html.includes(`ordinary-${marker}-marker`), `${how}: ordinary ${marker} editor was redacted`);
+      }
+      for (const marker of ["otp", "password", "underscore", "card", "cjk"]) {
+        check(!html.includes(`secret-${marker}-marker`), `${how}: secret ${marker} field leaked`);
+      }
+    }
+    document.body.dataset.redaction = "passed";
+  } catch (err) { document.body.dataset.redaction = err.message; }
+}
+
+test("html reads redact secret editors without hiding ordinary ones", {
+  skip: !process.env.AGENTME_TEST_BROWSER && "Set AGENTME_TEST_BROWSER to a local Chrome or Edge executable.",
+  timeout: 30000,
+}, async t => {
+  const native = await readFile(new URL("../src-tauri/src/muse_native_page.js", import.meta.url), "utf8");
+  const html = `<!doctype html><meta charset="utf-8"><title>Redaction fixture</title><div id="fields">
+    <textarea aria-label="Expand message">ordinary-expand-marker</textarea>
+    <div contenteditable="true" id="composer-panel">ordinary-panel-marker</div>
+    <textarea placeholder="Company notes">ordinary-company-marker</textarea>
+    <textarea aria-label="Footprint notes">ordinary-footprint-marker</textarea>
+    <textarea placeholder="Discard expired drafts">ordinary-discard-marker</textarea>
+    <textarea name="otp">secret-otp-marker</textarea>
+    <div contenteditable="true" aria-label="Password">secret-password-marker</div>
+    <textarea name="user_password">secret-underscore-marker</textarea>
+    <textarea id="billingCardNumber">secret-card-marker</textarea>
+    <textarea placeholder="请输入验证码">secret-cjk-marker</textarea>
+    </div><script src="/test.js"></script>`;
+  const script = `${native}
+    document.addEventListener("DOMContentLoaded", () => (${exerciseRedaction})());`;
+  const stdout = await dumpDomInBrowser(t, html, script);
+  assert.equal(/<body[^>]*data-redaction="([^"]*)"/.exec(stdout)?.[1], "passed");
+});
+
+async function dumpDomInBrowser(t, html, script, extraArgs = []) {
   const server = createServer((req, res) => {
     const js = req.url === "/test.js";
     res.setHeader("Content-Type", js ? "text/javascript" : "text/html");
@@ -109,8 +159,43 @@ test("the browser page reads, acts, and rejects sensitive or stale element targe
     "--headless=new", "--disable-background-networking", "--no-first-run", "--disable-sync",
     "--disable-component-update", "--no-default-browser-check", "--no-proxy-server",
     "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
-    "--window-size=800,600", "--user-data-dir=" + profile, "--dump-dom", "http://127.0.0.1:" + server.address().port,
+    "--window-size=800,600", "--user-data-dir=" + profile, ...extraArgs, "--dump-dom", "http://127.0.0.1:" + server.address().port,
   ], { timeout: 20000 });
-  assert.equal(/<body[^>]*data-native="([^"]*)"/.exec(stdout)?.[1], "passed");
-  assert.equal(/<body[^>]*data-result="([^"]*)"/.exec(stdout)?.[1], "passed");
+  return stdout;
+}
+
+// Runs inside the fresh browser page: an idle (suspended) background account page must not
+// keep animation loops spinning, while a normal page still animates.
+function exerciseSuspendedRaf() {
+  const countFrames = ms => new Promise(resolve => {
+    let frames = 0;
+    let running = true;
+    const tick = () => { if (!running) return; frames++; requestAnimationFrame(tick); };
+    requestAnimationFrame(tick);
+    setTimeout(() => { running = false; resolve(frames); }, ms);
+  });
+  (async () => {
+    try {
+      const normal = await countFrames(1000);
+      document.documentElement.dataset.maamSuspended = "1";
+      const suspended = await countFrames(2000);
+      delete document.documentElement.dataset.maamSuspended;
+      if (normal < 10) throw new Error(`normal page stopped animating (${normal} frames/s)`);
+      if (suspended > 4) throw new Error(`suspended page kept animating: ${suspended} frames in 2s`);
+      document.body.dataset.raf = "passed";
+    } catch (err) { document.body.dataset.raf = err.message; }
+  })();
+}
+
+test("idle background account pages stop driving animation frames", {
+  skip: !process.env.AGENTME_TEST_BROWSER && "Set AGENTME_TEST_BROWSER to a local Chrome or Edge executable.",
+  timeout: 30000,
+}, async t => {
+  const rust = await readFile(new URL("../src-tauri/src/session_manager/webview_scripts.rs", import.meta.url), "utf8");
+  const rafScript = /pub\(super\) const BACKGROUND_RAF_INIT_JS: &str = r#"([\s\S]*?)"#;/.exec(rust)?.[1];
+  assert.ok(rafScript, "BACKGROUND_RAF_INIT_JS not found");
+  const html = `<!doctype html><meta charset="utf-8"><title>raf</title><body><script src="/test.js"></script>`;
+  const script = `${rafScript};\n(${exerciseSuspendedRaf})();`;
+  const stdout = await dumpDomInBrowser(t, html, script, ["--virtual-time-budget=5000"]);
+  assert.equal(/<body[^>]*data-raf="([^"]*)"/.exec(stdout)?.[1], "passed");
 });

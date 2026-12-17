@@ -22,7 +22,7 @@ fn translation_client(proxy: Option<&Url>) -> Result<reqwest::Client, String> {
     .timeout(Duration::from_secs(16))
     .redirect(reqwest::redirect::Policy::none());
   if let Some(url) = proxy {
-    let local = crate::proxy_bridge::resolve_local_http_proxy(url).map_err(|_| UNAVAILABLE)?;
+    let local = crate::proxy_bridge::resolve_pinned_local_http_proxy(url).map_err(|_| UNAVAILABLE)?;
     builder = builder.proxy(reqwest::Proxy::all(local.as_str()).map_err(|_| UNAVAILABLE)?);
   }
   let client = builder.build().map_err(|_| UNAVAILABLE)?;

@@ -1817,7 +1817,7 @@ impl SessionManager {
       if n == 0 {
         return;
       }
-      eprintln!("[memory] unloaded {n} idle built-in browser tab(s)");
+      crate::applog!("[memory] unloaded {n} idle built-in browser tab(s)");
       Self::builtin_browser_state_from_locked(&locked)
     };
     let _ = app.emit_to("manager", "builtin-browser-state", &st);

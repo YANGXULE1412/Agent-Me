@@ -4632,3 +4632,41 @@
       (false, vec![k_custom])
     );
   }
+
+  #[test]
+  fn live_account_webviews_missing_from_the_warm_pool_are_orphans() {
+    let live = [
+      "manager",
+      "account-3",
+      "account-7",
+      "account-12",
+      "builtin_browser_tab_4",
+      "meta-id-9",
+    ];
+    let pool: std::collections::HashSet<&str> = ["account-7"].into_iter().collect();
+    let mut orphans = SessionManager::find_orphan_account_webviews(live, &pool);
+    orphans.sort();
+    assert_eq!(orphans, vec!["account-12".to_string(), "account-3".to_string()]);
+  }
+
+  #[test]
+  fn only_account_labels_are_ever_reported_as_orphans() {
+    let live = ["account-manager-sync", "accounts", "account-", "account-x1", "popup-account-5"];
+    let pool = std::collections::HashSet::new();
+    assert!(SessionManager::find_orphan_account_webviews(live, &pool).is_empty());
+  }
+
+  #[test]
+  fn a_page_reclaimed_for_idleness_is_not_speculatively_reloaded_right_away() {
+    // 实测：闲置回收关掉的账号，预测预热几秒到几分钟后又整页加载回来，70 分钟里来回 13 次。
+    let key = AccountKey { provider_id: ProviderId::muse(), uuid: "acc-1".into() };
+    let mut reclaimed = HashMap::new();
+    let now = 10_000_000u64;
+    assert!(!SessionManager::recently_reclaimed(&reclaimed, &key, now));
+    reclaimed.insert(key.clone(), now - 4_000);
+    assert!(SessionManager::recently_reclaimed(&reclaimed, &key, now), "reloaded 4s after close");
+    reclaimed.insert(key.clone(), now - 9 * 60_000);
+    assert!(SessionManager::recently_reclaimed(&reclaimed, &key, now));
+    reclaimed.insert(key.clone(), now - 15 * 60_000);
+    assert!(!SessionManager::recently_reclaimed(&reclaimed, &key, now), "cooldown is over");
+  }

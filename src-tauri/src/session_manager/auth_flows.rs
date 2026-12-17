@@ -2277,7 +2277,7 @@ impl SessionManager {
       #[cfg(windows)]
       let win_proxy_args = if let Some(ref upstream) = proxy_url {
         platform::check_windows_proxy_overrides(&app.config().identifier)?;
-        let effective = crate::proxy_bridge::resolve_local_http_proxy(upstream)?;
+        let effective = crate::proxy_bridge::resolve_pinned_local_http_proxy(upstream)?;
         Some(platform::windows_proxy_browser_args(&effective))
       } else {
         None
@@ -2474,7 +2474,7 @@ impl SessionManager {
         self.auto_approve.load(Ordering::SeqCst),
       );
       let resolved_mobile_proxy = match proxy_url.as_ref() {
-        Some(upstream) => match crate::proxy_bridge::resolve_local_http_proxy(upstream) {
+        Some(upstream) => match crate::proxy_bridge::resolve_pinned_local_http_proxy(upstream) {
           Ok(u) => Some(platform::format_account_proxy(&u)),
           Err(err) => {
             let mut locked = self.inner.lock().await;
