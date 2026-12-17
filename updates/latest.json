@@ -1,32 +1,32 @@
 {
-  "version": "0.8.18",
-  "notes": "- fix(windows): restore load_gen_cb check in Windows proxy on_completed\n- v0.8.18 全端修复与交互优化：侧栏拖拽排序与就绪状态、跨端代理与移动端生命周期、同步服务与更新发布修复\n- chore(release): sync updates/latest.json for v0.8.17\n- chore(release): sync updates/latest.json for v0.8.17",
-  "pub_date": "2026-12-16T11:18:31Z",
-  "release_page_url": "https://github.com/YANGXULE1412/Agent-Me/releases/tag/v0.8.18",
+  "version": "0.8.19",
+  "notes": "- v0.8.19 内存泄漏兜底、Muse 断线续连、运行日志与后台渲染优化\n- chore(release): sync updates/latest.json for v0.8.18\n- chore(release): sync updates/latest.json for v0.8.18",
+  "pub_date": "2026-12-17T02:50:07Z",
+  "release_page_url": "https://github.com/YANGXULE1412/Agent-Me/releases/tag/v0.8.19",
   "platforms": {
+    "macos": {
+      "url": "https://github.com/YANGXULE1412/Agent-Me/releases/download/v0.8.19/agent-me-macos-universal.app.tar.gz",
+      "sha256": "f890895f1980ec5af8243068fa5d7d800d7ffed66d29aefc19e9915bdef9de4a",
+      "filename": "agent-me-macos-universal.app.tar.gz",
+      "size": 80136385
+    },
     "windows": {
-      "url": "https://github.com/YANGXULE1412/Agent-Me/releases/download/v0.8.18/agent-me-windows-x64-setup.exe",
-      "sha256": "aa019fd1eb15b3611ea397b8a09cd61502ecdee4b3dd590ba3cc32ded0d5c247",
+      "url": "https://github.com/YANGXULE1412/Agent-Me/releases/download/v0.8.19/agent-me-windows-x64-setup.exe",
+      "sha256": "fc3ec15aa2df6cf5edf4fbeb230276bb8ebdb0248d0ef27950e9ffcf02a115d5",
       "filename": "agent-me-windows-x64-setup.exe",
-      "size": 30205125
+      "size": 30310598
     },
     "android": {
-      "url": "https://github.com/YANGXULE1412/Agent-Me/releases/download/v0.8.18/agent-me-android-arm64-release.apk",
-      "sha256": "6282a5c5f253800b86bc004ef2a1352c4a4b67b2c0ccb9d0dfee3bcf86471c8a",
+      "url": "https://github.com/YANGXULE1412/Agent-Me/releases/download/v0.8.19/agent-me-android-arm64-release.apk",
+      "sha256": "27ac56fef92906680258d59ce89f93ad89601abff0475da18c188eb67b8f7658",
       "filename": "agent-me-android-arm64-release.apk",
-      "size": 30387155
+      "size": 30415827
     },
     "ios": {
-      "url": "https://github.com/YANGXULE1412/Agent-Me/releases/download/v0.8.18/agent-me-ios-unsigned.ipa",
-      "sha256": "48ffeb71f5b7e47392e530056b70dd1abcf3802f461587488ebcba2c7d53bc1c",
+      "url": "https://github.com/YANGXULE1412/Agent-Me/releases/download/v0.8.19/agent-me-ios-unsigned.ipa",
+      "sha256": "3692498ad2c210e1a7d04c15ede322ef161975dc5f8b9189f1145286cbcbbf55",
       "filename": "agent-me-ios-unsigned.ipa",
-      "size": 12955211
-    },
-    "macos": {
-      "url": "https://github.com/YANGXULE1412/Agent-Me/releases/download/v0.8.18/agent-me-macos-universal.app.tar.gz",
-      "sha256": "1c9c4284e718138e9538f18d8755f6e2bf328327212fb464abf618a48d7c817b",
-      "filename": "agent-me-macos-universal.app.tar.gz",
-      "size": 80018883
+      "size": 12981360
     }
   }
 }
