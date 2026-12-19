@@ -68,6 +68,19 @@ const MAX_GROUP_MEMBERS: usize = 30;
 const REVIEW_INLINE_CHAR_LIMIT: usize = 1200;
 const REVIEW_FALLBACK_CHAR_LIMIT: usize = 4500;
 #[cfg_attr(not(desktop), allow(dead_code))]
+/// 每次保存都要把整份 accounts.json 写出并强制刷盘，所以后台保存之间至少隔这么久。
+/// 聊天回复也走这里，隔太久会在崩溃时丢内容，所以只留 1 秒，用来挡住失控的连续写盘。
+/// 手机系统随时可能结束后台应用，又没有退出前保存的机会，所以手机端不加间隔。
+const STORE_SAVE_MIN_GAP: std::time::Duration =
+  std::time::Duration::from_secs(if cfg!(desktop) { 1 } else { 0 });
+const STORE_LAZY_SAVE_MAX_DELAY: std::time::Duration =
+  std::time::Duration::from_secs(if cfg!(desktop) { 10 * 60 } else { 30 });
+
+fn debounced_store_save_delay(since_last_write: Option<std::time::Duration>) -> std::time::Duration {
+  let settle = std::time::Duration::from_millis(250);
+  since_last_write.map_or(settle, |elapsed| settle.max(STORE_SAVE_MIN_GAP.saturating_sub(elapsed)))
+}
+
 const AUTO_ROUTE_STICKY_MAX_USED_PCT: u8 = 85;
 #[cfg_attr(not(desktop), allow(dead_code))]
 const AUTO_ROUTE_COOLDOWN_MS: u64 = 120_000;
@@ -3225,6 +3238,12 @@ impl SessionManager {
     self.store_save_notify.notify_one();
   }
 
+  /// 给额度更新时间、头像画面、Cookie 到期时间这类会不停变化、又能随时重新取到的字段用。
+  /// 只标记为待保存：搭下一次保存一起写，最迟 `STORE_LAZY_SAVE_MAX_DELAY` 后落盘，正常退出时也会写。
+  pub(super) fn schedule_lazy_store_save(&self) {
+    self.bump_store_disk_revision();
+  }
+
   pub(super) async fn persist_store_serialized(&self, min_rev: u64) -> Result<(), String> {
     let _write_guard = self.store_disk_write_lock.lock().await;
     if min_rev > 0 && self.store_disk_written_revision.load(Ordering::Acquire) >= min_rev {
@@ -3298,12 +3317,16 @@ impl SessionManager {
     let mgr = Arc::clone(self);
     tauri::async_runtime::spawn(async move {
       let mut fail_streak = 0usize;
+      let mut last_write: Option<std::time::Instant> = None;
       loop {
-        if mgr.has_pending_store_save() && fail_streak == 0 {
-          tokio::time::sleep(std::time::Duration::from_millis(80)).await;
-        } else if fail_streak == 0 {
-          mgr.store_save_notify.notified().await;
-          tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        if fail_streak == 0 {
+          // 写盘期间来的请求，notify 会留着，这里立刻返回，不会漏。
+          tokio::select! {
+            _ = mgr.store_save_notify.notified() => {
+              tokio::time::sleep(debounced_store_save_delay(last_write.map(|t| t.elapsed()))).await;
+            }
+            _ = tokio::time::sleep(STORE_LAZY_SAVE_MAX_DELAY) => {}
+          }
         } else {
           let wait_ms = BACKOFF_MS[(fail_streak - 1).min(BACKOFF_MS.len() - 1)];
           tokio::select! {
@@ -3313,8 +3336,12 @@ impl SessionManager {
             _ = tokio::time::sleep(std::time::Duration::from_millis(wait_ms)) => {}
           }
         }
+        let had_pending = mgr.has_pending_store_save();
         if mgr.run_debounced_store_writer_once(Some(&app)).await.is_ok() {
           fail_streak = 0;
+          if had_pending {
+            last_write = Some(std::time::Instant::now());
+          }
         } else {
           fail_streak = fail_streak.saturating_add(1);
         }

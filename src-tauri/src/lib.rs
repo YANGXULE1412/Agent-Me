@@ -3506,6 +3506,8 @@ pub fn run() {
         let previous_hook = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
           runtime_log::append(&format!("[panic] {info}"));
+          #[cfg(desktop)]
+          muse_native_bridge::try_flush_native_trace();
           previous_hook(info);
         }));
       }
@@ -3936,6 +3938,8 @@ pub fn run() {
             crate::applog!("[RunEvent::Exit] 退出保存配置失败: {err}");
           }
         }
+        #[cfg(desktop)]
+        muse_native_bridge::flush_native_trace();
         #[cfg(desktop)]
         cleanup_tray_before_exit(app_handle);
         singbox_sidecar::shutdown_all();

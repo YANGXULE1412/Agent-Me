@@ -268,6 +268,51 @@
     assert_eq!(locked.store.accounts[0].quota_percent, Some(96));
   }
 
+  #[tokio::test]
+  async fn volatile_account_changes_wait_for_the_next_store_save() {
+    let mgr = SessionManager::new(std::env::temp_dir().join(format!("agentme-lazy-{}", Uuid::new_v4())));
+    let mut locked = mgr.inner.lock().await;
+    seed_account_history(&mut locked, 1, 0);
+    let key = AccountKey { provider_id: ProviderId::muse(), uuid: "account-0".into() };
+    let start = now_ms() - 300_000;
+    // 返回（界面是否更新，是否立刻保存）
+    let mut update = |avatar: Option<&str>, used: u8, at: u64| {
+      let text = format!("已使用 {used}%");
+      let out = SessionManager::apply_detected_metadata_locked(
+        &mut locked, &key, 0, None, None, avatar.map(|a| format!("data:image/png;base64,{a}")),
+        Some(text.clone()), Some(100 - used),
+        Some(QuotaDetail { observed_at_ms: Some(at), plan_used_percent: Some(used), plan_value: text, ..Default::default() }),
+      );
+      (out.0.is_some(), out.5)
+    };
+    assert_eq!(update(Some("AAAA"), 3, start), (true, true), "first values are saved at once");
+    assert_eq!(update(None, 3, start + 70_000), (true, false), "only the sample time moved");
+    assert_eq!(update(Some("BBBB"), 3, start + 70_000), (true, false), "another frame of the same avatar");
+    assert_eq!(update(None, 4, start + 140_000), (true, true), "a new quota value is saved at once");
+    assert_eq!(update(None, 4, start + 140_500), (false, false));
+    drop(locked);
+
+    assert!(!mgr.has_pending_store_save());
+    mgr.schedule_lazy_store_save();
+    assert!(mgr.has_pending_store_save(), "a lazy save must still be written on exit");
+    mgr.flush_pending_store_save_blocking().unwrap();
+    let path = mgr.inner.lock().await.store_path.clone();
+    assert!(std::fs::read_to_string(path).unwrap().contains("已使用 4%"));
+  }
+
+  #[test]
+  fn background_store_saves_are_spaced_out() {
+    use std::time::Duration;
+    let settle = Duration::from_millis(250);
+    assert_eq!(super::debounced_store_save_delay(None), settle);
+    assert_eq!(super::debounced_store_save_delay(Some(Duration::from_secs(60))), settle);
+    // 重要内容（比如刚收到的回复）也走这条路，最多只能等这么久。
+    assert!(super::STORE_SAVE_MIN_GAP <= Duration::from_secs(1));
+    #[cfg(desktop)]
+    assert_eq!(super::debounced_store_save_delay(Some(Duration::from_millis(400))), Duration::from_millis(600));
+    assert_eq!(super::debounced_store_save_delay(Some(super::STORE_SAVE_MIN_GAP)), settle);
+  }
+
   #[cfg(desktop)]
   #[tokio::test]
   async fn active_work_protection_is_scoped_and_expires() {
@@ -350,7 +395,7 @@
     let update = |state: &mut InnerState| SessionManager::apply_detected_metadata_locked(
       state, &key, 0, None, None, None, Some("已使用 3%".into()), Some(97), None,
     );
-    let (patch, newly_authenticated, _, _, _) = update(&mut locked);
+    let (patch, newly_authenticated, _, _, _, _) = update(&mut locked);
     let patch = patch.expect("changed quota needs an account patch");
     assert!(!newly_authenticated);
     assert_eq!(patch.account_uuid, key.uuid);
@@ -1773,7 +1818,7 @@
     let eligible = SessionManager::collect_group_eligible_members_locked(&locked, 0);
     assert_eq!(eligible, vec![(k2.clone(), "Muse-Ok".to_string())]);
 
-    let (patch_recovered, became_auth, _, _, _) = SessionManager::apply_detected_metadata_locked(
+    let (patch_recovered, became_auth, _, _, _, _) = SessionManager::apply_detected_metadata_locked(
       &mut locked,
       &k1,
       vid,
@@ -1917,7 +1962,7 @@
     }
 
     // 1. Soft fallback updates alias to "已登录账号" while keeping auto_alias = true.
-    let (snap1, became_auth1, _, _, _) = SessionManager::apply_detected_metadata_locked(
+    let (snap1, became_auth1, _, _, _, _) = SessionManager::apply_detected_metadata_locked(
       &mut locked,
       &key,
       vid,
@@ -1934,7 +1979,7 @@
     assert!(locked.store.accounts[0].auto_alias);
 
     // 2. Display name replaces generic "已登录账号" while still keeping auto_alias = true.
-    let (snap2, _, _, _, _) = SessionManager::apply_detected_metadata_locked(
+    let (snap2, _, _, _, _, _) = SessionManager::apply_detected_metadata_locked(
       &mut locked,
       &key,
       vid,
@@ -1950,7 +1995,7 @@
     assert!(locked.store.accounts[0].auto_alias);
 
     // 3. Strong email overrides soft identity and clears auto_alias.
-    let (snap3, _, _, _, _) = SessionManager::apply_detected_metadata_locked(
+    let (snap3, _, _, _, _, _) = SessionManager::apply_detected_metadata_locked(
       &mut locked,
       &key,
       vid,
@@ -2144,7 +2189,7 @@
     }
     locked.recent_synced_cookie_keys.insert(key.clone(), now_ms());
 
-    let (_, became_auth, _, _, should_push_auth) = SessionManager::apply_detected_metadata_locked(
+    let (_, became_auth, _, _, should_push_auth, _) = SessionManager::apply_detected_metadata_locked(
       &mut locked,
       &key,
       vid,
@@ -2637,7 +2682,7 @@
     assert_eq!(locked.store.accounts[1].agent_name.as_deref(), Some("月见"));
 
     // Subsequent email detection on k1 must NOT overwrite detected agent_name ("杰尼龟").
-    let (_snap4, _, _, _, _) = SessionManager::apply_detected_metadata_locked(
+    let (_snap4, _, _, _, _, _) = SessionManager::apply_detected_metadata_locked(
       &mut locked,
       &k1,
       0,
@@ -2936,7 +2981,7 @@
       locked.store.accounts.push(acc1);
       locked.store.accounts.push(acc2);
 
-      let (snap_opt, _, _, _, _) = SessionManager::apply_detected_metadata_locked(
+      let (snap_opt, _, _, _, _, _) = SessionManager::apply_detected_metadata_locked(
         &mut locked,
         &key1,
         0,
@@ -4297,7 +4342,7 @@
       assert_eq!(fg_title.as_deref(), Some("Muse · 晨曦"));
 
       let (meta_patch, meta_title) = {
-        let (p, _, _, t, _) = SessionManager::apply_detected_metadata_locked(
+        let (p, _, _, t, _, _) = SessionManager::apply_detected_metadata_locked(
           &mut locked,
           &key,
           0,
@@ -4315,7 +4360,7 @@
       let _ = meta_title;
       locked.store.accounts[0].alias = "已登录账号".to_string();
       locked.store.accounts[0].auto_alias = true;
-      let (p2, _, _, t2, _) = SessionManager::apply_detected_metadata_locked(
+      let (p2, _, _, t2, _, _) = SessionManager::apply_detected_metadata_locked(
         &mut locked,
         &key,
         0,

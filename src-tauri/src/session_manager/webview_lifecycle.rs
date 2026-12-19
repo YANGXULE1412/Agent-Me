@@ -5424,9 +5424,17 @@ impl SessionManager {
       {
         return;
       }
+      // 很多网站每次请求都会把到期时间往后顺延一点，这种变化不必立刻写盘。
+      let only_moved = target.cookie_expires_at_ms.is_some()
+        && summary.expires_at_ms.is_some()
+        && target.cookie_session_only == summary.session_only;
       target.cookie_expires_at_ms = summary.expires_at_ms;
       target.cookie_session_only = summary.session_only;
-      self.schedule_debounced_store_save();
+      if only_moved {
+        self.schedule_lazy_store_save();
+      } else {
+        self.schedule_debounced_store_save();
+      }
       Self::build_account_meta_patch_locked(&locked, key)
     };
 
@@ -5530,9 +5538,9 @@ impl SessionManager {
     quota_text_opt: Option<String>,
     quota_pct_opt: Option<u8>,
     quota_detail_opt: Option<QuotaDetail>,
-  ) -> (Option<AccountMetaPatchEvent>, bool, bool, Option<String>, bool) {
+  ) -> (Option<AccountMetaPatchEvent>, bool, bool, Option<String>, bool, bool) {
     if !Self::is_view_instance_valid(locked, key, view_instance_id) {
-      return (None, false, false, None, false);
+      return (None, false, false, None, false, false);
     }
 
     let cleared_err = locked.account_page_errors.remove(key).is_some();
@@ -5547,10 +5555,12 @@ impl SessionManager {
       .iter_mut()
       .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
     else {
-      return (None, false, false, None, false);
+      return (None, false, false, None, false, false);
     };
 
     let mut changed = false;
+    // 只有下面两种变化时不必立刻写盘：头像换了一帧，或额度数值没变、只是又确认了一次。
+    let mut volatile_changed = false;
     let mut became_authenticated = false;
     let mut alias_updated = None;
 
@@ -5604,8 +5614,12 @@ impl SessionManager {
 
     if let Some(av) = avatar_opt {
       if av.starts_with("data:image/") && av.len() < 480_000 && target.avatar_url.as_ref() != Some(&av) {
-        target.avatar_url = Some(av);
-        changed = true;
+        // Muse 的头像是动画，每次打开网页截到的画面都不同。
+        if target.avatar_url.replace(av).is_some() {
+          volatile_changed = true;
+        } else {
+          changed = true;
+        }
       }
     }
 
@@ -5628,8 +5642,15 @@ impl SessionManager {
         }
       }
       if accept_quota && target.quota_detail.as_ref() != Some(&detail) {
+        let only_time_changed = target.quota_detail.as_ref().is_some_and(|previous| {
+          QuotaDetail { observed_at_ms: previous.observed_at_ms, ..detail.clone() } == *previous
+        });
         target.quota_detail = Some(detail);
-        changed = true;
+        if only_time_changed {
+          volatile_changed = true;
+        } else {
+          changed = true;
+        }
       }
     }
 
@@ -5656,7 +5677,7 @@ impl SessionManager {
 
     // A routine quota or profile refresh only needs the changed account. Cloning
     // all conversations here would hold the manager lock for the entire history.
-    let patch_opt = if changed || cleared_err {
+    let patch_opt = if changed || volatile_changed || cleared_err {
       Self::build_account_meta_patch_locked(locked, key)
     } else {
       None
@@ -5688,6 +5709,7 @@ impl SessionManager {
       needs_cookie_check,
       fg_title,
       should_push_auth,
+      changed,
     )
   }
 
@@ -5704,7 +5726,7 @@ impl SessionManager {
     quota_pct_opt: Option<u8>,
     quota_detail_opt: Option<QuotaDetail>,
   ) -> (bool, bool) {
-    let (patch_opt, became_authenticated, needs_cookie_check, fg_title, should_push_auth) = {
+    let (patch_opt, became_authenticated, needs_cookie_check, fg_title, should_push_auth, save_now) = {
       let mut locked = self.inner.lock().await;
       Self::apply_detected_metadata_locked(
         &mut locked,
@@ -5722,7 +5744,11 @@ impl SessionManager {
     let Some(patch) = patch_opt else {
       return (became_authenticated, needs_cookie_check);
     };
-    self.schedule_debounced_store_save();
+    if save_now {
+      self.schedule_debounced_store_save();
+    } else {
+      self.schedule_lazy_store_save();
+    }
     // Publish before waiting on the mobile title update, which may outlive a newer quota change.
     if !became_authenticated {
       self.emit_account_meta_patch(app, &patch);

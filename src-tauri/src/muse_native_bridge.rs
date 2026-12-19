@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
@@ -404,26 +404,85 @@ impl NativeEndpointState {
 
 const NATIVE_TRACE_MAX_BYTES: u64 = 256 * 1024;
 
-/// 多个 Muse 账号的连接会同时写这份日志：整行一次写入并加锁，避免行与行交错；
-/// 超过上限时把旧日志转存为 `.1.log`，而不是清空，排查时仍能看到上一段记录。
+/// 每次写文件，系统至少要弄脏一整页再加上目录信息（实测约 19 KB），一行日志只有一百多字节。
+/// 所以先攒在内存里，隔这么久一起写。
+const NATIVE_TRACE_FLUSH_DELAY: Duration = Duration::from_secs(5);
+const NATIVE_TRACE_BUFFER_MAX_BYTES: usize = 32 * 1024;
+
+static NATIVE_TRACE_BUFFER: StdMutex<BTreeMap<std::path::PathBuf, String>> =
+  StdMutex::new(BTreeMap::new());
+
+/// 多个 Muse 账号的连接会同时写这份日志：整行进缓冲并加锁，避免行与行交错。
 fn append_native_trace(trace_dir: Option<&std::path::Path>, line: &str) {
-  use std::io::Write as _;
-  static TRACE_WRITE_LOCK: StdMutex<()> = StdMutex::new(());
   let Some(dir) = trace_dir else {
     return;
   };
-  let path = dir.join("muse-native-trace.log");
   let ms = std::time::SystemTime::now()
     .duration_since(std::time::UNIX_EPOCH)
     .map(|d| d.as_millis())
     .unwrap_or(0);
   let entry = format!("[{ms}] {line}\n");
-  let _guard = TRACE_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+  let mut buffers = NATIVE_TRACE_BUFFER.lock().unwrap_or_else(|e| e.into_inner());
+  let buffer = buffers.entry(dir.to_path_buf()).or_default();
+  let starts_batch = buffer.is_empty();
+  buffer.push_str(&entry);
+  let mut write_now = buffer.len() >= NATIVE_TRACE_BUFFER_MAX_BYTES;
+  if !write_now && starts_batch {
+    let flush_dir = dir.to_path_buf();
+    // 线程建不出来时不能 panic：这里跑在 Muse 通道的任务里，直接写盘即可。
+    write_now = std::thread::Builder::new()
+      .name("muse-trace-flush".into())
+      .spawn(move || {
+        std::thread::sleep(NATIVE_TRACE_FLUSH_DELAY);
+        flush_native_trace_dir(&flush_dir);
+      })
+      .is_err();
+  }
+  if write_now {
+    write_native_trace(dir, &std::mem::take(buffer));
+  }
+}
+
+fn flush_native_trace_dir(dir: &std::path::Path) {
+  let mut buffers = NATIVE_TRACE_BUFFER.lock().unwrap_or_else(|e| e.into_inner());
+  if let Some(text) = buffers.remove(dir) {
+    write_native_trace(dir, &text);
+  }
+}
+
+/// panic 时调用，保住崩溃前最后几行。锁可能正被出事的线程拿着，所以拿不到就跳过，绝不等待。
+pub(crate) fn try_flush_native_trace() {
+  let mut buffers = match NATIVE_TRACE_BUFFER.try_lock() {
+    Ok(guard) => guard,
+    Err(std::sync::TryLockError::Poisoned(err)) => err.into_inner(),
+    Err(std::sync::TryLockError::WouldBlock) => return,
+  };
+  for (dir, text) in std::mem::take(&mut *buffers) {
+    write_native_trace(&dir, &text);
+  }
+}
+
+/// 退出前调用，把还没写出的几行补上。
+pub(crate) fn flush_native_trace() {
+  let mut buffers = NATIVE_TRACE_BUFFER.lock().unwrap_or_else(|e| e.into_inner());
+  for (dir, text) in std::mem::take(&mut *buffers) {
+    write_native_trace(&dir, &text);
+  }
+}
+
+/// 超过上限时把旧日志转存为 `.1.log`，而不是清空，排查时仍能看到上一段记录。
+/// 调用方必须持有 `NATIVE_TRACE_BUFFER` 的锁。
+fn write_native_trace(dir: &std::path::Path, text: &str) {
+  use std::io::Write as _;
+  if text.is_empty() {
+    return;
+  }
+  let path = dir.join("muse-native-trace.log");
   if std::fs::metadata(&path).is_ok_and(|meta| meta.len() > NATIVE_TRACE_MAX_BYTES) {
     let _ = std::fs::rename(&path, dir.join("muse-native-trace.1.log"));
   }
   if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
-    let _ = f.write_all(entry.as_bytes());
+    let _ = f.write_all(text.as_bytes());
   }
 }
 
@@ -3153,6 +3212,43 @@ pub(crate) fn spawn_native_muse_bridge_for_account(
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn native_trace_lines_are_written_in_batches_and_rotated() {
+    let dir = std::env::temp_dir().join(format!("agentme-trace-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("muse-native-trace.log");
+    for i in 0..10 {
+      append_native_trace(Some(&dir), &format!("line-{i}"));
+    }
+    assert!(!path.exists(), "a short burst must not touch the disk line by line");
+    flush_native_trace_dir(&dir);
+    let text = std::fs::read_to_string(&path).unwrap();
+    let names: Vec<_> = text.lines().map(|l| l.split_once("] ").unwrap().1.to_string()).collect();
+    assert_eq!(names, (0..10).map(|i| format!("line-{i}")).collect::<Vec<_>>());
+
+    append_native_trace(Some(&dir), &"x".repeat(NATIVE_TRACE_BUFFER_MAX_BYTES));
+    assert!(std::fs::metadata(&path).unwrap().len() > NATIVE_TRACE_BUFFER_MAX_BYTES as u64, "a full buffer is written at once");
+
+    std::fs::write(&path, vec![b'y'; NATIVE_TRACE_MAX_BYTES as usize + 1]).unwrap();
+    append_native_trace(Some(&dir), "after-rotation");
+    flush_native_trace_dir(&dir);
+    assert!(std::fs::read_to_string(&path).unwrap().ends_with("after-rotation\n"));
+    assert!(dir.join("muse-native-trace.1.log").exists());
+
+    append_native_trace(Some(&dir), "before-panic");
+    {
+      let _held = NATIVE_TRACE_BUFFER.lock().unwrap_or_else(|e| e.into_inner());
+      try_flush_native_trace(); // 锁被占用时必须立刻返回，不能卡死
+    }
+    for _ in 0..200 {
+      try_flush_native_trace();
+      if std::fs::read_to_string(&path).unwrap().ends_with("before-panic\n") { break; }
+      std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(std::fs::read_to_string(&path).unwrap().ends_with("before-panic\n"));
+    let _ = std::fs::remove_dir_all(&dir);
+  }
 
   #[test]
   fn a_routine_reset_after_a_healthy_session_reconnects_immediately() {
