@@ -575,6 +575,19 @@ pub fn format_account_proxy(proxy: &url::Url) -> String {
   }
 }
 
+/// Mobile WebViews only accept a local HTTP proxy override. The local bridge
+/// keeps SOCKS and authenticated upstreams working without exposing their
+/// credentials to the native WebView proxy API.
+#[cfg(mobile)]
+pub fn resolve_mobile_proxy_for_webview(proxy_url: Option<&url::Url>) -> Result<Option<String>, String> {
+  proxy_url
+    .map(|upstream| {
+      crate::proxy_bridge::resolve_pinned_local_http_proxy(upstream)
+        .map(|local| format_account_proxy(&local))
+    })
+    .transpose()
+}
+
 #[allow(dead_code)]
 pub const WINDOWS_WEBVIEW2_PERF_ARGS: &str =
   "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection \
@@ -4153,6 +4166,7 @@ where
 
 const PROXY_LATENCY_PROBE_PRIMARY: &str = "http://www.gstatic.com/generate_204";
 const PROXY_LATENCY_PROBE_FALLBACK: &str = "http://cp.cloudflare.com/generate_204";
+const PROXY_LATENCY_PROBE_LAST_RESORT: &str = "http://example.com/";
 
 async fn probe_generate_204(
   client: &reqwest::Client,
@@ -4196,7 +4210,7 @@ async fn probe_generate_204(
           exit_location: None,
           route_label: None,
         },
-        false,
+        true,
       );
     }
   };
@@ -4288,15 +4302,19 @@ pub async fn test_proxy_node_latency(raw_proxy: &str) -> Result<ProxyTestResult,
     .build()
     .map_err(|e| format!("初始化测速客户端失败: {e}"))?;
 
-  let (primary_res, should_fallback) =
-    probe_generate_204(&client, PROXY_LATENCY_PROBE_PRIMARY, used_proxy).await;
-  if primary_res.ok || !should_fallback {
-    return Ok(primary_res);
+  let mut last = None;
+  for probe_url in [
+    PROXY_LATENCY_PROBE_PRIMARY,
+    PROXY_LATENCY_PROBE_FALLBACK,
+    PROXY_LATENCY_PROBE_LAST_RESORT,
+  ] {
+    let (result, should_fallback) = probe_generate_204(&client, probe_url, used_proxy).await;
+    if result.ok || !should_fallback {
+      return Ok(result);
+    }
+    last = Some(result);
   }
-
-  let (fallback_res, _) =
-    probe_generate_204(&client, PROXY_LATENCY_PROBE_FALLBACK, used_proxy).await;
-  Ok(fallback_res)
+  Ok(last.expect("latency probe list is not empty"))
 }
 
 pub async fn probe_proxy_exit_ip(raw_proxy: &str) -> Option<(String, Option<String>)> {

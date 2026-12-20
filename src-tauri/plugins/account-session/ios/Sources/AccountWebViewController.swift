@@ -1154,7 +1154,13 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
     guard let url = URL(string: trimmed),
           url.scheme?.lowercased() == "http",
           let host = url.host,
-          !host.isEmpty else {
+          !host.isEmpty,
+          ["127.0.0.1", "localhost", "::1"].contains(host.lowercased()),
+          url.user == nil,
+          url.password == nil,
+          url.query == nil,
+          url.fragment == nil,
+          url.path.isEmpty || url.path == "/" else {
       return nil
     }
     let portVal = UInt16(url.port ?? 80)

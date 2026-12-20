@@ -3793,20 +3793,17 @@ impl SessionManager {
       Self::resolve_account_effective_proxy_strict(&locked.store, &account)
     };
     let resolved_mobile_proxy = match resolved_mobile_proxy_upstream {
-      Ok(Some(upstream)) => {
-        match crate::proxy_bridge::resolve_pinned_local_http_proxy(&upstream) {
-          Ok(u) => Some(platform::format_account_proxy(&u)),
-          Err(err) => {
-            let mut locked = self.inner.lock().await;
-            if self.current_seq.load(Ordering::SeqCst) == expected_seq {
-              locked.active_slot = None;
-              locked.notice = Some(format!("本地代理桥启动失败，已阻止直连请求：{err}"));
-            }
-            return Ok(Self::snapshot_from_locked(&locked));
+      Ok(proxy) => match platform::resolve_mobile_proxy_for_webview(proxy.as_ref()) {
+        Ok(resolved) => resolved,
+        Err(err) => {
+          let mut locked = self.inner.lock().await;
+          if self.current_seq.load(Ordering::SeqCst) == expected_seq {
+            locked.active_slot = None;
+            locked.notice = Some(format!("本地代理桥启动失败，已阻止直连请求：{err}"));
           }
+          return Ok(Self::snapshot_from_locked(&locked));
         }
-      }
-      Ok(None) => None,
+      },
       Err(err) => {
         let mut locked = self.inner.lock().await;
         if self.current_seq.load(Ordering::SeqCst) == expected_seq {

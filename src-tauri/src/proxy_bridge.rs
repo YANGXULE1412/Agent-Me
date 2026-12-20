@@ -1604,6 +1604,24 @@ mod tests {
   }
 
   #[tokio::test]
+  async fn pinned_mobile_bridge_hides_upstream_scheme_and_credentials() {
+    for raw in [
+      "http://alice:secret@127.0.0.1:18080",
+      "socks5://alice:secret@127.0.0.1:18081",
+    ] {
+      let upstream = url::Url::parse(&format!("{raw}?pin-test={}", uuid::Uuid::new_v4().simple()))
+        .unwrap();
+      let local = resolve_pinned_local_http_proxy(&upstream).unwrap();
+      assert_eq!(local.scheme(), "http");
+      assert!(matches!(local.host_str(), Some("127.0.0.1" | "localhost")));
+      assert!(local.username().is_empty());
+      assert!(local.password().is_none());
+      assert!(local.path().is_empty() || local.path() == "/");
+      assert!(local.query().is_none());
+    }
+  }
+
+  #[tokio::test]
   async fn bridge_listener_survives_queued_resets_and_accepts_the_next_clients() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();

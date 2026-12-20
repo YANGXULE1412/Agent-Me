@@ -2473,22 +2473,19 @@ impl SessionManager {
         timezone.as_deref(),
         self.auto_approve.load(Ordering::SeqCst),
       );
-      let resolved_mobile_proxy = match proxy_url.as_ref() {
-        Some(upstream) => match crate::proxy_bridge::resolve_pinned_local_http_proxy(upstream) {
-          Ok(u) => Some(platform::format_account_proxy(&u)),
-          Err(err) => {
-            let mut locked = self.inner.lock().await;
-            if locked
-              .active_slot
-              .as_ref()
-              .is_some_and(|s| s.switch_seq == expected_seq && s.view_instance_id == view_instance_id)
-            {
-              locked.active_slot = None;
-            }
-            return Err(format!("小豆登录代理不可用: {err}"));
+      let resolved_mobile_proxy = match platform::resolve_mobile_proxy_for_webview(proxy_url.as_ref()) {
+        Ok(proxy) => proxy,
+        Err(err) => {
+          let mut locked = self.inner.lock().await;
+          if locked
+            .active_slot
+            .as_ref()
+            .is_some_and(|s| s.switch_seq == expected_seq && s.view_instance_id == view_instance_id)
+          {
+            locked.active_slot = None;
           }
-        },
-        None => None,
+          return Err(format!("小豆登录代理不可用: {err}"));
+        }
       };
       let payload = crate::platform::mobile::OpenMobileAccountPayload {
         provider_id: account.provider_id.as_str().to_string(),

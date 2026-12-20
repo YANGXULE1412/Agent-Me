@@ -637,6 +637,43 @@ fn compute_file_sha256_hex(path: &std::path::Path) -> Result<String, std::io::Er
   Ok(format!("{:x}", hasher.finalize()))
 }
 
+#[cfg(target_os = "ios")]
+async fn verify_ios_update_sha256(
+  url: &Url,
+  expected_sha256: &str,
+  user_agent: &str,
+) -> Result<u64, String> {
+  let client = build_http_client(user_agent, 600)?;
+  let mut resp = client
+    .get(url.clone())
+    .send()
+    .await
+    .map_err(|e| format!("下载更新包失败: {e}"))?;
+  if resp.url().scheme() != "https" {
+    return Err("下载响应重定向到了非 HTTPS 地址".to_string());
+  }
+  if !resp.status().is_success() {
+    return Err(format!("下载更新包失败（HTTP {}）", resp.status().as_u16()));
+  }
+
+  use sha2::{Digest, Sha256};
+  let mut hasher = Sha256::new();
+  let mut downloaded = 0u64;
+  while let Some(chunk) = resp
+    .chunk()
+    .await
+    .map_err(|e| format!("读取更新包失败: {e}"))?
+  {
+    hasher.update(&chunk);
+    downloaded = downloaded.saturating_add(chunk.len() as u64);
+  }
+  let actual = format!("{:x}", hasher.finalize());
+  if actual != expected_sha256 {
+    return Err("更新包 SHA-256 校验失败，请重试".to_string());
+  }
+  Ok(downloaded)
+}
+
 #[cfg(target_os = "macos")]
 fn find_current_app_bundle() -> Option<std::path::PathBuf> {
   let exe = std::env::current_exe().ok()?;
@@ -945,11 +982,14 @@ pub async fn download_and_install_update(
 
   #[cfg(target_os = "ios")]
   {
-    let _ = (filename, user_agent);
+    let _ = filename;
+    let expected_sha256 = extract_sha256_digest(req.sha256.as_deref())
+      .ok_or_else(|| "更新包缺少有效 SHA-256，已阻止安装".to_string())?;
+    let _downloaded = verify_ios_update_sha256(&validated_url, &expected_sha256, &user_agent).await?;
     crate::platform::mobile::open_external_url(app, validated_url.as_str()).await?;
     Ok(InstallUpdateOutcome {
       status: "installer_launched".to_string(),
-      message: "已在 Safari 打开新版 IPA 下载地址，下载后请通过自签工具覆盖安装".to_string(),
+      message: "已校验新版 IPA，并在 Safari 打开下载地址，下载后请通过自签工具覆盖安装".to_string(),
     })
   }
 

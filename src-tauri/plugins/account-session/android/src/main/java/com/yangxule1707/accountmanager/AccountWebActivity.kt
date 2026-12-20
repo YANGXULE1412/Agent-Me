@@ -2042,15 +2042,18 @@ class AccountWebActivity : AppCompatActivity() {
     }
 
     private fun isSupportedAndroidProxyRule(rule: String): Boolean {
-        if (rule.isEmpty() || rule.any { it.isWhitespace() } || rule.contains('@')) {
-            return false
-        }
-        val lower = rule.lowercase()
-        return lower.startsWith("http://") ||
-            lower.startsWith("https://") ||
-            lower.startsWith("socks://") ||
-            lower.startsWith("socks4://") ||
-            lower.startsWith("socks5://")
+        if (rule.isEmpty() || rule.any { it.isWhitespace() } || rule.contains('@')) return false
+        val parsed = runCatching { Uri.parse(rule) }.getOrNull() ?: return false
+        val scheme = parsed.scheme?.lowercase() ?: return false
+        val host = parsed.host?.lowercase() ?: return false
+        val port = parsed.port
+        val path = parsed.path
+        return scheme == "http" &&
+            host in setOf("127.0.0.1", "localhost", "::1") &&
+            port in 1..65535 &&
+            (path.isNullOrEmpty() || path == "/") &&
+            parsed.query == null &&
+            parsed.fragment == null
     }
 
     private fun applyAndroidProxyIfNeeded(

@@ -2756,68 +2756,104 @@ pub fn add_rtt_test_inbounds(cfg: &mut Value, inbound_ports: &[u16]) {
   }
 }
 
-const RTT_TEST_HOST: &str = "www.gstatic.com";
+const RTT_TEST_TARGETS: &[(&str, &str)] = &[
+  // 不把单一站点的地区封锁或短时故障误判成节点故障。
+  ("www.gstatic.com", "/generate_204"),
+  ("cp.cloudflare.com", "/generate_204"),
+  ("example.com", "/"),
+];
 
-/// 经本地代理入口建一条到测试站点的隧道，在同一连接上连发 3 次 HEAD，取后两次的最小值：
-/// 这是去掉建连和握手后的纯往返时间，接近 Clash「统一延迟」的口径。
-pub(crate) async fn measure_tunnel_rtt(proxy_port: u16, total_timeout: Duration) -> Result<u64, String> {
-  use tokio::io::{AsyncReadExt, AsyncWriteExt};
+fn is_usable_rtt_status(status: u16) -> bool {
+  (100..500).contains(&status) && status != 407
+}
 
-  async fn read_head(stream: &mut tokio::net::TcpStream) -> Result<String, String> {
-    let mut buf = Vec::with_capacity(512);
-    let mut chunk = [0u8; 512];
-    loop {
-      let n = stream
-        .read(&mut chunk)
-        .await
-        .map_err(|_| "节点不可用：连接被服务器中断或拒绝".to_string())?;
-      if n == 0 {
-        return Err("节点不可用：连接被服务器中断或拒绝".to_string());
-      }
-      buf.extend_from_slice(&chunk[..n]);
-      if buf.windows(4).any(|w| w == b"\r\n\r\n") {
-        return Ok(String::from_utf8_lossy(&buf).into_owned());
-      }
-      if buf.len() > 16 * 1024 {
-        return Err("节点不可用：响应异常".to_string());
-      }
+async fn read_rtt_http_head(stream: &mut tokio::net::TcpStream) -> Result<String, String> {
+  use tokio::io::AsyncReadExt;
+
+  let mut buf = Vec::with_capacity(512);
+  let mut chunk = [0u8; 512];
+  loop {
+    let n = stream
+      .read(&mut chunk)
+      .await
+      .map_err(|_| "节点不可用：连接被服务器中断或拒绝".to_string())?;
+    if n == 0 {
+      return Err("节点不可用：连接被服务器中断或拒绝".to_string());
+    }
+    buf.extend_from_slice(&chunk[..n]);
+    if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+      return Ok(String::from_utf8_lossy(&buf).into_owned());
+    }
+    if buf.len() > 16 * 1024 {
+      return Err("节点不可用：响应异常".to_string());
     }
   }
+}
 
-  let probe = async move {
+/// 经本地代理入口逐个尝试多个测试站点，每个站点使用一次独立连接。
+/// 这样不会把站点封锁、目标站关闭长连接或单次响应异常误判成节点不可用。
+pub(crate) async fn measure_tunnel_rtt(proxy_port: u16, total_timeout: Duration) -> Result<u64, String> {
+  async fn probe_target(
+    proxy_port: u16,
+    host: &str,
+    path: &str,
+  ) -> Result<u64, String> {
+    use tokio::io::AsyncWriteExt;
+
     let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", proxy_port))
       .await
       .map_err(|e| format!("测速请求失败: {e}"))?;
     let _ = stream.set_nodelay(true);
-    let connect = format!("CONNECT {RTT_TEST_HOST}:80 HTTP/1.1\r\nHost: {RTT_TEST_HOST}:80\r\n\r\n");
+    let connect = format!("CONNECT {host}:80 HTTP/1.1\r\nHost: {host}:80\r\n\r\n");
     stream
       .write_all(connect.as_bytes())
       .await
       .map_err(|e| format!("测速请求失败: {e}"))?;
-    let head = read_head(&mut stream).await?;
+    let head = read_rtt_http_head(&mut stream).await?;
     if !head.split_whitespace().nth(1).is_some_and(|code| code == "200") {
       return Err("节点不可用：代理拒绝建立隧道".to_string());
     }
+    let started = Instant::now();
     let request = format!(
-      "HEAD /generate_204 HTTP/1.1\r\nHost: {RTT_TEST_HOST}\r\nConnection: keep-alive\r\n\r\n"
+      "HEAD {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"
     );
-    let mut best: Option<u64> = None;
-    for round in 0..3 {
-      let started = Instant::now();
-      stream
-        .write_all(request.as_bytes())
-        .await
-        .map_err(|_| "节点不可用：连接被服务器中断或拒绝".to_string())?;
-      let resp = read_head(&mut stream).await?;
-      if !resp.starts_with("HTTP/1.") {
-        return Err("节点不可用：响应异常".to_string());
-      }
-      if round > 0 {
-        let ms = (started.elapsed().as_millis() as u64).max(1);
-        best = Some(best.map_or(ms, |b| b.min(ms)));
+    stream
+      .write_all(request.as_bytes())
+      .await
+      .map_err(|_| "节点不可用：连接被服务器中断或拒绝".to_string())?;
+    let response = read_rtt_http_head(&mut stream).await?;
+    let status = response
+      .split_whitespace()
+      .nth(1)
+      .and_then(|code| code.parse::<u16>().ok())
+      .ok_or_else(|| "节点不可用：响应异常".to_string())?;
+    if !is_usable_rtt_status(status) {
+      return Err(format!("节点不可用：测试站点返回 HTTP {status}"));
+    }
+    Ok((started.elapsed().as_millis() as u64).max(1))
+  }
+
+  let probe = async move {
+    let mut first_error = None;
+    let per_target_timeout = total_timeout
+      .checked_div(RTT_TEST_TARGETS.len() as u32)
+      .unwrap_or(total_timeout);
+    for (host, path) in RTT_TEST_TARGETS {
+      match tokio::time::timeout(per_target_timeout, probe_target(proxy_port, host, path)).await {
+        Ok(Ok(ms)) => return Ok(ms),
+        Ok(Err(err)) => {
+          if first_error.is_none() {
+            first_error = Some(err);
+          }
+        }
+        Err(_) => {
+          if first_error.is_none() {
+            first_error = Some("节点连接超时".to_string());
+          }
+        }
       }
     }
-    best.ok_or_else(|| "测速未返回有效延迟".to_string())
+    Err(first_error.unwrap_or_else(|| "节点不可用：没有可用的测试站点".to_string()))
   };
   tokio::time::timeout(total_timeout, probe)
     .await
