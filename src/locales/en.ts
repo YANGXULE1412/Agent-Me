@@ -37,6 +37,8 @@ export const english = {
   "额度更新于 {0}": "Quota updated {0}",
   "已保存，正在验证线路…": "Saved, checking route…",
   "线路验证失败": "Route check failed",
+  "代理已连通，目标站受限": "Proxy connected, target site restricted",
+  "代理已连通，目标站受限 · {0}": "Proxy connected, target site restricted · {0}",
   "线路可用 · {0}ms": "Route reachable · {0}ms",
   "线路可用": "Route reachable",
   "账号页面异常": "Account page error",

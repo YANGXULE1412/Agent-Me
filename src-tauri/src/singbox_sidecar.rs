@@ -4312,7 +4312,10 @@ mod desktop_runtime {
       let mut sb_guard = TempSidecarGuard::new(child, cfg_path);
       wait_ports_ready(&ports, sb_guard.child_mut(), &sb_stderr, "sing-box").await?;
 
-      let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(12));
+      // Keep sidecar probes below the pool-level scheduler limit. A burst of
+      // slow or rate-limited nodes should not exhaust sockets and make healthy
+      // nodes look unavailable.
+      let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(6));
       let mut tasks = Vec::with_capacity(sb_active.len());
       for (node, port) in sb_active.iter().zip(inbound_ports.iter().copied()) {
         let node_id = node.id.clone();
@@ -4378,7 +4381,7 @@ mod desktop_runtime {
       let mut xray_guard = TempSidecarGuard::new(child, cfg_path);
       wait_ports_ready(&inbound_ports, xray_guard.child_mut(), &stderr_buf, "xray").await?;
 
-      let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(12));
+      let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(6));
       let mut tasks = Vec::with_capacity(xray_active.len());
       for (node, port) in xray_active.iter().zip(inbound_ports.iter().copied()) {
         let node_id = node.id.clone();

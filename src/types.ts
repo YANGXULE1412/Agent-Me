@@ -338,6 +338,8 @@ export interface ProxyTestResult {
   statusCode: number | null;
   targetHost: string;
   usedProxy: boolean;
+  /** The proxy connected, but the target site rejected or throttled the probe. */
+  targetBlocked?: boolean;
   message: string;
   exitIp?: string;
   exitLocation?: string;

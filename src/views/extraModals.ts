@@ -124,7 +124,7 @@ export function renderAddRenameModalHtml(
                   ? `<div class="modal-hint">${mobile ? tHtml("手机可使用手动代理或直连。") : tHtml("暂无已导入节点，可先在「代理池」导入 Clash 订阅或配置")}</div>`
                   : ""
             }
-            ${testRes ? `<div id="proxy-test-result" class="proxy-test-box ${testRes.ok ? "ok" : "err"}">${escapeHtml(redactProxyCredentialsInText(testRes.message))}</div>` : ""}
+            ${testRes ? `<div id="proxy-test-result" class="proxy-test-box ${testRes.targetBlocked ? "warn" : testRes.ok ? "ok" : "err"}">${escapeHtml(redactProxyCredentialsInText(testRes.message))}</div>` : ""}
           `
               : ""
           }

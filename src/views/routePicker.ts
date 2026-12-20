@@ -9,6 +9,7 @@ const NODE_LATENCY_TTL_MS = 6 * 60 * 60 * 1000;
 interface StoredLatencyEntry {
   ok: boolean;
   latencyMs: number;
+  targetBlocked?: boolean;
   message: string;
   ts: number;
 }
@@ -26,6 +27,7 @@ export function loadNodeLatencyCache(target: Map<string, ProxyPoolSubLatency>): 
       target.set(k, {
         ok: Boolean(v.ok),
         latencyMs: typeof v.latencyMs === "number" ? v.latencyMs : 0,
+        targetBlocked: Boolean(v.targetBlocked),
         message: typeof v.message === "string" ? v.message : "",
       });
     }
@@ -44,6 +46,7 @@ export function saveNodeLatencyCache(source: Map<string, ProxyPoolSubLatency>): 
       obj[k] = {
         ok: v.ok,
         latencyMs: v.latencyMs,
+        targetBlocked: v.targetBlocked,
         message: v.message,
         ts: now,
       };
@@ -71,7 +74,7 @@ export function compareNodeOptionsByLatency<
     if (item.unsupported) return 3_000_000;
     const lat = getPoolNodeLatency(nodeLatencyMap, poolId, item.optKey);
     if (!lat) return 1_000_000;
-    if (lat.ok) return lat.latencyMs;
+    if (lat.ok || lat.targetBlocked) return lat.latencyMs;
     return 2_000_000;
   };
   const ra = rank(a);
@@ -89,13 +92,13 @@ export function getPoolBestLatency(
   for (const n of manualOnly ? [] : pool.subscriptionNodes ?? []) {
     if (!n.enabled || n.unsupported) continue;
     const lat = getPoolNodeLatency(nodeLatencyMap, pool.id, n.id);
-    if (lat?.ok && (!best || lat.latencyMs < best.latencyMs)) {
+    if (lat && (lat.ok || lat.targetBlocked) && (!best || lat.latencyMs < best.latencyMs)) {
       best = lat;
     }
   }
   for (const p of pool.proxies) {
     const lat = getPoolNodeLatency(nodeLatencyMap, pool.id, p);
-    if (lat?.ok && (!best || lat.latencyMs < best.latencyMs)) {
+    if (lat && (lat.ok || lat.targetBlocked) && (!best || lat.latencyMs < best.latencyMs)) {
       best = lat;
     }
   }
@@ -113,11 +116,14 @@ export function formatLatencyBadgeHtml(
   if (!lat) {
     return `<span class="route-lat muted">${escapeHtml(placeholder)}</span>`;
   }
-  if (!lat.ok) {
+  if (!lat.ok && !lat.targetBlocked) {
     // 只有真的超时才写「超时」；被服务器断开、内核不支持等写明原因，悬停可看完整说明。
     const msg = lat.message ?? "";
     const label = msg.startsWith("不支持") ? t("不支持") : msg.includes("超时") ? t("超时") : t("不可用");
     return `<span class="route-lat fail" title="${escapeHtml(msg)}">${escapeHtml(label)}</span>`;
+  }
+  if (lat.targetBlocked) {
+    return `<span class="route-lat warn" title="${escapeHtml(lat.message ?? "")}">${tHtml("受限")}</span>`;
   }
   const cls = lat.latencyMs < 250 ? "fast" : lat.latencyMs < 800 ? "med" : "slow";
   return `<span class="route-lat ${cls}">${lat.latencyMs}ms</span>`;

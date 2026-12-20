@@ -1792,6 +1792,7 @@
 }
 .wx-route-check span { flex: 1 1 125px; overflow-wrap: anywhere; }
 .wx-route-check.checking { color: var(--wx-text-sub); background: var(--wx-stage-bg); }
+.wx-route-check.warn { color: #b45309; background: rgba(245, 158, 11, 0.12); }
 .wx-route-check button { font-size: 11px; padding: 3px 6px; }
 .wx-route-check.err button { color: inherit; }
 .wx-mobile .wx-route-check { font-size: 12px; color: var(--wx-text); }
@@ -5248,6 +5249,10 @@ body.wx-body-drag-reordering * {
 
 .route-lat.fail {
   color: #dc2626;
+}
+
+.route-lat.warn {
+  color: #b45309;
 }
 
 .route-lat.loading,

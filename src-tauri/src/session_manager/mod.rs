@@ -311,6 +311,7 @@ pub struct ProxyPoolNodeTestResult {
   pub proxy: String,
   pub ok: bool,
   pub latency_ms: u64,
+  pub target_blocked: bool,
   pub message: String,
 }
 
@@ -322,6 +323,10 @@ pub struct AccountProxyHealthResult {
   pub configured: bool,
   pub ok: bool,
   pub latency_ms: Option<u64>,
+  /// The proxy transport reached the target, but the target refused or
+  /// throttled the probe. Keep `ok` false so route failover remains safe while
+  /// the UI can avoid showing a proxy-handshake error.
+  pub target_blocked: bool,
   pub message: String,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub route_label: Option<String>,
@@ -1259,6 +1264,7 @@ pub struct SessionManager {
   profile_mutation_lock: tokio::sync::Mutex<()>,
   proxy_config_lock: tokio::sync::Mutex<()>,
   proxy_config_version: AtomicU64,
+  proxy_pool_test_semaphore: Arc<tokio::sync::Semaphore>,
   account_edit_locks: std::sync::Mutex<HashMap<AccountKey, Arc<tokio::sync::Mutex<()>>>>,
   settings_update_seq: AtomicU64,
   #[cfg(test)]
@@ -1396,6 +1402,7 @@ impl SessionManager {
       profile_mutation_lock: tokio::sync::Mutex::new(()),
       proxy_config_lock: tokio::sync::Mutex::new(()),
       proxy_config_version: AtomicU64::new(0),
+      proxy_pool_test_semaphore: Arc::new(tokio::sync::Semaphore::new(2)),
       account_edit_locks: std::sync::Mutex::new(HashMap::new()),
       settings_update_seq: AtomicU64::new(0),
       #[cfg(test)]
@@ -7597,6 +7604,14 @@ impl SessionManager {
     subscription_nodes: Option<Vec<SubscriptionNode>>,
     bypass_tun: bool,
   ) -> Result<Vec<ProxyPoolNodeTestResult>, String> {
+    // A pool test may start a temporary sing-box/Xray sidecar. Limit the
+    // number of whole-pool tests so opening the route picker cannot create a
+    // process storm, while still allowing two independent pools to progress.
+    let _pool_test_permit = self
+      .proxy_pool_test_semaphore
+      .acquire()
+      .await
+      .map_err(|_| "代理池测速调度器已关闭".to_string())?;
     let has_nonempty_manual = raw_proxies
       .iter()
       .any(|l| !l.trim().is_empty() && !l.trim().starts_with('#'));
@@ -7616,7 +7631,7 @@ impl SessionManager {
     let provider_id =
       ProviderId::parse(raw_provider).ok_or_else(|| "无效的服务标识".to_string())?;
     let pid_str = provider_id.as_str().to_string();
-    let sem = Arc::new(tokio::sync::Semaphore::new(12));
+    let sem = Arc::new(tokio::sync::Semaphore::new(6));
     let mut tasks = Vec::with_capacity(proxies.len());
     for proxy in proxies {
       let resolved = platform::resolve_proxy_url_template(&proxy, &pid_str, "probe000", Some("probe"));
@@ -7629,6 +7644,7 @@ impl SessionManager {
             proxy,
             ok: res.ok,
             latency_ms: res.latency_ms,
+            target_blocked: res.target_blocked,
             message: res.message,
           },
           Err(err) => ProxyPoolNodeTestResult {
@@ -7636,6 +7652,7 @@ impl SessionManager {
             proxy,
             ok: false,
             latency_ms: 0,
+            target_blocked: false,
             message: err,
           },
         }
@@ -7659,6 +7676,7 @@ impl SessionManager {
             proxy: label,
             ok: true,
             latency_ms: ms,
+            target_blocked: false,
             message: msg,
           }),
           Err(err) => results.push(ProxyPoolNodeTestResult {
@@ -7666,6 +7684,7 @@ impl SessionManager {
             proxy: label,
             ok: false,
             latency_ms: 0,
+            target_blocked: false,
             message: err,
           }),
         }
@@ -7974,13 +7993,13 @@ impl SessionManager {
       }
     }
 
-    let probe_results: Vec<(String, (bool, Option<u64>, String))> = stream::iter(unique_proxies)
+    let probe_results: Vec<(String, (bool, Option<u64>, String, bool))> = stream::iter(unique_proxies)
       .map(|proxy| {
         let target = entry_url.clone();
         async move {
           let res = match platform::test_account_proxy(&target, &proxy).await {
-            Ok(r) => (r.ok, Some(r.latency_ms), r.message),
-            Err(e) => (false, None, e),
+            Ok(r) => (r.ok, Some(r.latency_ms), r.message, r.target_blocked),
+            Err(e) => (false, None, e, false),
           };
           (proxy, res)
         }
@@ -7989,9 +8008,11 @@ impl SessionManager {
       .collect()
       .await;
 
-    let mut result_map: HashMap<String, (bool, Option<u64>, String)> = probe_results
+    let mut result_map: HashMap<String, (bool, Option<u64>, String, bool)> = probe_results
       .into_iter()
-      .map(|(proxy, (ok, ms, msg))| (proxy, (ok, ms, redact_proxy_credentials_in_text(&msg))))
+      .map(|(proxy, (ok, ms, msg, target_blocked))| {
+        (proxy, (ok, ms, redact_proxy_credentials_in_text(&msg), target_blocked))
+      })
       .collect();
 
     let mut extra_urls: Vec<String> = Vec::new();
@@ -8001,7 +8022,7 @@ impl SessionManager {
           let first_ok = probe_urls
             .first()
             .and_then(|u| result_map.get(u))
-            .is_some_and(|(ok, _, _)| *ok);
+            .is_some_and(|(ok, _, _, _)| *ok);
           if !first_ok {
             for u in probe_urls.iter().skip(1) {
               if !result_map.contains_key(u) && !extra_urls.contains(u) {
@@ -8013,13 +8034,18 @@ impl SessionManager {
       }
     }
     if !extra_urls.is_empty() {
-      let extra_results: Vec<(String, (bool, Option<u64>, String))> = stream::iter(extra_urls)
+      let extra_results: Vec<(String, (bool, Option<u64>, String, bool))> = stream::iter(extra_urls)
         .map(|proxy| {
           let target = entry_url.clone();
           async move {
             let res = match platform::test_account_proxy(&target, &proxy).await {
-              Ok(r) => (r.ok, Some(r.latency_ms), redact_proxy_credentials_in_text(&r.message)),
-              Err(e) => (false, None, redact_proxy_credentials_in_text(&e)),
+              Ok(r) => (
+                r.ok,
+                Some(r.latency_ms),
+                redact_proxy_credentials_in_text(&r.message),
+                r.target_blocked,
+              ),
+              Err(e) => (false, None, redact_proxy_credentials_in_text(&e), false),
             };
             (proxy, res)
           }
@@ -8046,9 +8072,11 @@ impl SessionManager {
           let mut ok_pos: Option<usize> = None;
           let mut best_ms: Option<u64> = None;
           let mut first_err: Option<String> = None;
+          let mut saw_failure = false;
+          let mut all_failures_target_blocked = true;
           for (idx, probe_url) in probe_urls.iter().enumerate() {
             checked += 1;
-            if let Some((ok, ms, msg)) = result_map.get(probe_url) {
+            if let Some((ok, ms, msg, target_blocked)) = result_map.get(probe_url) {
               if *ok {
                 ok_count += 1;
                 if ok_pos.is_none() {
@@ -8060,10 +8088,16 @@ impl SessionManager {
                 break;
               } else if first_err.is_none() {
                 first_err = Some(msg.clone());
+                saw_failure = true;
+                all_failures_target_blocked = *target_blocked;
+              } else {
+                saw_failure = true;
+                all_failures_target_blocked &= *target_blocked;
               }
             }
           }
           let ok = ok_count > 0;
+          let target_blocked = !ok && saw_failure && all_failures_target_blocked;
           let route_prefix = route_label
             .as_ref()
             .map(|r| format!("[{r}] "))
@@ -8100,6 +8134,7 @@ impl SessionManager {
             configured: true,
             ok,
             latency_ms: best_ms,
+            target_blocked,
             message,
             route_label,
           });
@@ -8108,16 +8143,17 @@ impl SessionManager {
           resolved,
           route_label,
         } => {
-          let (ok, latency_ms, message) = result_map
+          let (ok, latency_ms, message, target_blocked) = result_map
             .get(&resolved)
             .cloned()
-            .unwrap_or((false, None, "未检测到代理状态".to_string()));
+            .unwrap_or((false, None, "未检测到代理状态".to_string(), false));
           out.push(AccountProxyHealthResult {
             provider_id: item.provider_id,
             uuid: item.uuid,
             configured: true,
             ok,
             latency_ms,
+            target_blocked,
             message,
             route_label,
           });
@@ -8132,6 +8168,7 @@ impl SessionManager {
             configured: true,
             ok: false,
             latency_ms: None,
+            target_blocked: false,
             message,
             route_label,
           });
@@ -8140,9 +8177,9 @@ impl SessionManager {
           if verify_direct && account_uuid.is_some() && accounts.iter().any(|a| {
             a.uuid == item.uuid && a.proxy_pool_id.is_none() && a.proxy_url.is_none() && !a.proxy_via_relay
           }) {
-            let (ok, latency_ms, message) = match platform::test_account_proxy(&entry_url, "").await {
-              Ok(r) => (r.ok, Some(r.latency_ms), r.message),
-              Err(e) => (false, None, e),
+            let (ok, latency_ms, message, target_blocked) = match platform::test_account_proxy(&entry_url, "").await {
+              Ok(r) => (r.ok, Some(r.latency_ms), r.message, r.target_blocked),
+              Err(e) => (false, None, e, false),
             };
             out.push(AccountProxyHealthResult {
               provider_id: item.provider_id,
@@ -8150,6 +8187,7 @@ impl SessionManager {
               configured: false,
               ok,
               latency_ms,
+              target_blocked,
               message: redact_proxy_credentials_in_text(&message),
               route_label: None,
             });
@@ -8161,6 +8199,7 @@ impl SessionManager {
             configured: false,
             ok: true,
             latency_ms: None,
+            target_blocked: false,
             message: "未配置独立代理（使用系统网络）".to_string(),
             route_label: None,
           });

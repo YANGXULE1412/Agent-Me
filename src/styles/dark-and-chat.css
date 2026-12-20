@@ -664,6 +664,12 @@
   color: #fca5a5;
 }
 
+:root[data-theme="dark"] .proxy-test-box.warn {
+  background: rgba(245, 158, 11, 0.16);
+  border-color: rgba(251, 191, 36, 0.35);
+  color: #fcd34d;
+}
+
 :root[data-theme="dark"] .download-toast {
   background: #1d2638;
   border-color: var(--border-strong);

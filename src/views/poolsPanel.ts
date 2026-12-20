@@ -22,10 +22,10 @@ import {
 import { isDesktopOnlyRoute, renderRoutePickerTrigger } from "./routePicker";
 
 export function routeStatusText(
-  state: ManagerSnapshot, acc: AccountRecord, result: { ok: boolean; latencyMs?: number | null } | undefined,
+  state: ManagerSnapshot, acc: AccountRecord, result: { ok: boolean; latencyMs?: number | null; targetBlocked?: boolean } | undefined,
   plugin?: MuseBrowserPluginStatus | null
 ): string {
-  const parts = [!result ? t("已保存，正在验证线路…") : !result.ok ? t("线路验证失败")
+  const parts = [!result ? t("已保存，正在验证线路…") : result.targetBlocked ? t("代理已连通，目标站受限") : !result.ok ? t("线路验证失败")
     : typeof result.latencyMs === "number" ? t("线路可用 · {0}ms", result.latencyMs) : t("线路可用")];
   const pageError = state.accountErrors?.some((e) => e.providerId === acc.providerId && e.uuid === acc.uuid);
   parts.push(pageError ? t("账号页面异常") : acc.authState === "authenticated" ? t("已登录")

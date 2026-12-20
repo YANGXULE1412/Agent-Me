@@ -690,6 +690,11 @@ body,
   background: rgba(220, 38, 38, 0.12);
 }
 
+.proxy-status-icon.is-warn {
+  color: #d97706;
+  background: rgba(217, 119, 6, 0.12);
+}
+
 .proxy-status-icon.is-pending {
   color: #d97706;
   background: rgba(217, 119, 6, 0.12);
@@ -2453,6 +2458,12 @@ body,
   background: var(--danger-soft);
   border: 1px solid #fecaca;
   color: #b91c1c;
+}
+
+.proxy-test-box.warn {
+  background: #fffbeb;
+  border: 1px solid #fde68a;
+  color: #92400e;
 }
 
 .btn.danger-outline {

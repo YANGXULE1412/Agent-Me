@@ -3933,6 +3933,9 @@ pub struct ProxyTestResult {
   pub status_code: Option<u16>,
   pub target_host: String,
   pub used_proxy: bool,
+  /// The proxy connection reached the target, but the target refused or
+  /// throttled this probe. This is different from a failed proxy handshake.
+  pub target_blocked: bool,
   pub message: String,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub exit_ip: Option<String>,
@@ -3972,6 +3975,10 @@ fn classify_proxy_probe_status(code: u16) -> Result<(), String> {
     500..=599 => Err(format!("上游或目标站异常 (HTTP {code})")),
     _ => Ok(()),
   }
+}
+
+fn is_target_access_restriction(code: u16) -> bool {
+  matches!(code, 403 | 429 | 451)
 }
 
 pub async fn test_account_proxy(target_url: &str, raw_proxy: &str) -> Result<ProxyTestResult, String> {
@@ -4085,6 +4092,7 @@ where
         status_code: None,
         target_host,
         used_proxy,
+        target_blocked: false,
         message: format!("{err_prefix}（{reason}，耗时 {cold_ms} ms）"),
         exit_ip: None,
         exit_location: None,
@@ -4114,7 +4122,12 @@ where
       status_code: Some(code),
       target_host,
       used_proxy,
-      message: format!("{err_prefix} · {reason}（耗时 {cold_ms} ms）"),
+      target_blocked: is_target_access_restriction(code),
+      message: if is_target_access_restriction(code) {
+        format!("{prefix} · 目标站受限（HTTP {code}，耗时 {cold_ms} ms）")
+      } else {
+        format!("{err_prefix} · {reason}（耗时 {cold_ms} ms）")
+      },
       exit_ip: None,
       exit_location: None,
       route_label: None,
@@ -4140,6 +4153,7 @@ where
         status_code: Some(warm_code),
         target_host: target_host.clone(),
         used_proxy,
+        target_blocked: false,
         message: format!(
           "{prefix} · {target_host} · 延迟 {latency_ms}ms（首连 {cold_ms}ms · HTTP {warm_code}）"
         ),
@@ -4157,6 +4171,7 @@ where
     status_code: Some(code),
     target_host: target_host.clone(),
     used_proxy,
+    target_blocked: false,
     message: format!("{prefix} · {target_host} · 首连 {latency_ms}ms (HTTP {code})"),
     exit_ip: None,
     exit_location: None,
@@ -4205,6 +4220,7 @@ async fn probe_generate_204(
           status_code: None,
           target_host,
           used_proxy,
+          target_blocked: false,
           message: format!("{err_prefix}（{reason}，耗时 {cold_ms} ms）"),
           exit_ip: None,
           exit_location: None,
@@ -4226,7 +4242,12 @@ async fn probe_generate_204(
         status_code: Some(code),
         target_host,
         used_proxy,
-        message: format!("{err_prefix} · {reason}（耗时 {cold_ms} ms）"),
+        target_blocked: is_target_access_restriction(code),
+        message: if is_target_access_restriction(code) {
+          format!("{prefix} · 目标站受限（HTTP {code}，耗时 {cold_ms} ms）")
+        } else {
+          format!("{err_prefix} · {reason}（耗时 {cold_ms} ms）")
+        },
         exit_ip: None,
         exit_location: None,
         route_label: None,
@@ -4251,6 +4272,7 @@ async fn probe_generate_204(
           status_code: Some(warm_code),
           target_host,
           used_proxy,
+          target_blocked: false,
           message: format!("{prefix} · 延迟 {latency_ms}ms（首连 {cold_ms}ms）"),
           exit_ip: None,
           exit_location: None,
@@ -4269,6 +4291,7 @@ async fn probe_generate_204(
       status_code: Some(code),
       target_host,
       used_proxy,
+      target_blocked: is_target_access_restriction(code),
       message: format!("{prefix} · 首连 {latency_ms}ms (HTTP {code})"),
       exit_ip: None,
       exit_location: None,
@@ -4882,6 +4905,16 @@ mod tests {
     }
     for bad_code in [403, 407, 429, 451, 500, 502, 503, 504] {
       assert!(classify_proxy_probe_status(bad_code).is_err(), "expected {bad_code} err");
+    }
+  }
+
+  #[test]
+  fn target_access_restrictions_are_distinct_from_proxy_failures() {
+    for code in [403, 429, 451] {
+      assert!(is_target_access_restriction(code));
+    }
+    for code in [407, 500, 502, 504] {
+      assert!(!is_target_access_restriction(code));
     }
   }
 

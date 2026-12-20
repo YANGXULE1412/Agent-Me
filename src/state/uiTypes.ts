@@ -47,12 +47,14 @@ export type ProxyPoolNodeTestResult = {
   proxy: string;
   ok: boolean;
   latencyMs: number;
+  targetBlocked?: boolean;
   message: string;
 };
 
 export type ProxyPoolSubLatency = {
   ok: boolean;
   latencyMs: number;
+  targetBlocked?: boolean;
   message: string;
 };
 
@@ -62,6 +64,7 @@ export type AccountProxyHealthResult = {
   configured: boolean;
   ok: boolean;
   latencyMs: number | null;
+  targetBlocked?: boolean;
   message: string;
   routeLabel?: string;
 };

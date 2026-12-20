@@ -79,6 +79,9 @@ export function renderProxyPoolModalHtml(
       const cls = result.latencyMs < 300 ? "fast" : result.latencyMs <= 1000 ? "medium" : "slow";
       return `<span class="pool-sub-latency ${cls}" title="${escapeHtml(result.message || `${result.latencyMs}ms`)}">${result.latencyMs}ms</span>`;
     }
+    if (result.targetBlocked) {
+      return `<span class="pool-sub-latency warn" title="${escapeHtml(result.message)}">${tHtml("受限")}</span>`;
+    }
     const shortErr = /403|451|受限|封锁|拦截/.test(result.message)
       ? t("受限")
       : /429|限流/.test(result.message)

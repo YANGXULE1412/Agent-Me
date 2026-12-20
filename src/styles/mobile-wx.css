@@ -1898,6 +1898,11 @@ body.wx-col-resizing * {
   background: rgba(220, 38, 38, 0.12);
 }
 
+.pool-sub-latency.warn {
+  color: #b45309;
+  background: rgba(245, 158, 11, 0.14);
+}
+
 .pool-sub-latency.pending {
   color: var(--wx-text-sub, var(--text-sub));
   background: rgba(128, 128, 128, 0.12);
@@ -1921,6 +1926,11 @@ body.wx-col-resizing * {
 :root[data-theme="dark"] .pool-sub-latency.err {
   color: #f87171;
   background: rgba(239, 68, 68, 0.16);
+}
+
+:root[data-theme="dark"] .pool-sub-latency.warn {
+  color: #fbbf24;
+  background: rgba(245, 158, 11, 0.16);
 }
 
 .cloud-provider-tabs {

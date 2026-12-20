@@ -315,7 +315,8 @@ function renderRouteVerification(state: ManagerSnapshot, acc: AccountRecord): st
   const result = proxyHealthMap.get(key);
   const text = routeStatusText(state, acc, result, musePluginStatus);
   const canUndo = canRestoreRoute(state, previous);
-  return `<div class="wx-pools-status wx-route-check ${!result ? "checking" : result.ok ? "ok" : "err"}" role="status">
+  const resultClass = !result ? "checking" : result.targetBlocked ? "warn" : result.ok ? "ok" : "err";
+  return `<div class="wx-pools-status wx-route-check ${resultClass}" role="status">
     <span data-route-check="${escapeHtml(key)}">${escapeHtml(text)}</span>
     ${canUndo ? `<button type="button" class="mini-btn" data-restore-route="${escapeHtml(key)}" ${poolsAssigningAccountKey ? "disabled" : ""}>${tHtml("切回原线路")}</button>` : ""}
   </div>`;
@@ -475,6 +476,12 @@ function resolveProxyPoolTestProviderId(
 }
 
 function proxyDotDisplay(item: AccountProxyHealthResult): { dotCls: string; dotTitle: string } {
+  if (item.targetBlocked) {
+    return {
+      dotCls: "is-mid",
+      dotTitle: item.message || t("代理已连通，目标站受限"),
+    };
+  }
   if (!item.ok) return { dotCls: "is-err", dotTitle: item.message || t("代理异常") };
   const latency = typeof item.latencyMs === "number" ? `${t("代理延迟")} ${item.latencyMs}ms` : t("代理正常");
   return {
@@ -564,6 +571,7 @@ async function testSavedAccountRoute(acc: AccountRecord, source: "pools" | "draw
       configured: Boolean(acc.proxyPoolId || acc.proxyUrl),
       ok: res.ok,
       latencyMs: res.ok ? res.latencyMs : null,
+      targetBlocked: res.targetBlocked,
       message: redactProxyCredentialsInText(res.message),
       routeLabel: res.routeLabel ?? proxyHealthMap.get(key)?.routeLabel,
     });
@@ -574,10 +582,14 @@ async function testSavedAccountRoute(acc: AccountRecord, source: "pools" | "draw
     }
     if (acc.proxyPoolId && acc.proxyPoolNodeId) {
       const node = acc.proxyPoolNodeId.replace(/^manual:/, "");
-      poolsNodeLatencyMap.set(`${acc.proxyPoolId}:${node}`, {
-        ok: res.ok, latencyMs: res.latencyMs, message: res.ok ? t("连通正常") : t("代理异常"),
-      });
-      if (source === "pools") saveNodeLatencyCache(poolsNodeLatencyMap);
+      // Account-page restrictions describe this target, not the node. Do not
+      // poison the shared node latency cache with a red result.
+      if (!res.targetBlocked) {
+        poolsNodeLatencyMap.set(`${acc.proxyPoolId}:${node}`, {
+          ok: res.ok, latencyMs: res.latencyMs, message: res.message,
+        });
+        if (source === "pools") saveNodeLatencyCache(poolsNodeLatencyMap);
+      }
     }
   } finally {
     check.finish();
@@ -2871,6 +2883,27 @@ async function applyPoolsAccountRoutePick(
   }
 }
 
+const PROXY_POOL_TEST_CONCURRENCY = 2;
+
+async function runWithConcurrency<T>(
+  items: T[],
+  limit: number,
+  worker: (item: T) => Promise<void>
+): Promise<void> {
+  if (items.length === 0) return;
+  let nextIndex = 0;
+  const workerCount = Math.min(Math.max(1, limit), items.length);
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (true) {
+        const index = nextIndex++;
+        if (index >= items.length) return;
+        await worker(items[index]);
+      }
+    })
+  );
+}
+
 async function testPoolsLatencies(poolIds: string[]): Promise<void> {
   if (!snapshot) return;
   const curState = snapshot;
@@ -2883,54 +2916,62 @@ async function testPoolsLatencies(poolIds: string[]): Promise<void> {
   }
   renderRoutePickerPopover();
   const fallbackPid = curState.selectedProviderId;
-  await Promise.all(
-    targetPoolIds.map(async (poolId) => {
-      const pool = poolsById.get(poolId);
-      if (!pool) {
-        poolsTestingSet.delete(poolId);
-        return;
+  await runWithConcurrency(targetPoolIds, PROXY_POOL_TEST_CONCURRENCY, async (poolId) => {
+    const pool = poolsById.get(poolId);
+    if (!pool) {
+      poolsAutoTestedOnOpen.delete(poolId);
+      poolsTestingSet.delete(poolId);
+      return;
+    }
+    const subNodes = mobile ? [] : (pool.subscriptionNodes ?? []).filter((n) => n.enabled && !n.unsupported);
+    const targetProv = resolveProxyPoolTestProviderId(
+      [],
+      fallbackPid,
+      subNodes.length > 0,
+      curState.providers
+    );
+    let completed = false;
+    try {
+      const collected: ProxyPoolNodeTestResult[] = [];
+      if (subNodes.length > 0) {
+        const subRes = await invoke<ProxyPoolNodeTestResult[]>("test_proxy_pool", {
+          providerId: targetProv,
+          rawProxies: [],
+          subscriptionNodes: subNodes,
+          bypassTun: pool.bypassTun ?? true,
+        });
+        collected.push(...subRes);
       }
-      const subNodes = mobile ? [] : (pool.subscriptionNodes ?? []).filter((n) => n.enabled && !n.unsupported);
-      const targetProv = resolveProxyPoolTestProviderId(
-        [],
-        fallbackPid,
-        subNodes.length > 0,
-        curState.providers
-      );
-      try {
-        const collected: ProxyPoolNodeTestResult[] = [];
-        if (subNodes.length > 0) {
-          const subRes = await invoke<ProxyPoolNodeTestResult[]>("test_proxy_pool", {
-            providerId: targetProv,
-            rawProxies: [],
-            subscriptionNodes: subNodes,
-            bypassTun: pool.bypassTun ?? true,
-          });
-          collected.push(...subRes);
-        }
-        if (pool.proxies.length > 0) {
-          const manRes = await invoke<ProxyPoolNodeTestResult[]>("test_proxy_pool", {
-            providerId: targetProv,
-            rawProxies: pool.proxies,
-            subscriptionNodes: null,
-            bypassTun: pool.bypassTun ?? true,
-          });
-          collected.push(...manRes);
-        }
-        for (const r of collected) {
-          const lat: ProxyPoolSubLatency = { ok: r.ok, latencyMs: r.latencyMs, message: r.message };
-          if (r.nodeId) poolsNodeLatencyMap.set(`${poolId}:${r.nodeId}`, lat);
-          if (r.proxy) poolsNodeLatencyMap.set(`${poolId}:${r.proxy}`, lat);
-        }
-        saveNodeLatencyCache(poolsNodeLatencyMap);
-      } catch {
-        // leave untested nodes untouched on error
-      } finally {
-        poolsTestingSet.delete(poolId);
-        if (activeRoutePicker) renderRoutePickerPopover();
+      if (pool.proxies.length > 0) {
+        const manRes = await invoke<ProxyPoolNodeTestResult[]>("test_proxy_pool", {
+          providerId: targetProv,
+          rawProxies: pool.proxies,
+          subscriptionNodes: null,
+          bypassTun: pool.bypassTun ?? true,
+        });
+        collected.push(...manRes);
       }
-    })
-  );
+      for (const r of collected) {
+        const lat: ProxyPoolSubLatency = {
+          ok: r.ok,
+          latencyMs: r.latencyMs,
+          targetBlocked: r.targetBlocked,
+          message: r.message,
+        };
+        if (r.nodeId) poolsNodeLatencyMap.set(`${poolId}:${r.nodeId}`, lat);
+        if (r.proxy) poolsNodeLatencyMap.set(`${poolId}:${r.proxy}`, lat);
+      }
+      saveNodeLatencyCache(poolsNodeLatencyMap);
+      completed = true;
+    } catch {
+      // Leave untested nodes untouched and allow the next opening to retry.
+      poolsAutoTestedOnOpen.delete(poolId);
+    } finally {
+      if (!completed) poolsAutoTestedOnOpen.delete(poolId);
+      poolsTestingSet.delete(poolId);
+      if (activeRoutePicker) renderRoutePickerPopover();
+    }
+  });
   if (!activeRoutePicker) {
     rerenderPreservingScroll();
   }
@@ -3446,20 +3487,26 @@ function renderDesktopDetailDrawer(
           const diagText = diagTesting
             ? t("正在检测延迟…")
             : drawerHealth
-              ? drawerHealth.ok
+              ? drawerHealth.targetBlocked
                 ? typeof drawerHealth.latencyMs === "number"
-                  ? `${t("连通正常")} · ${drawerHealth.latencyMs}ms`
-                  : t("连通正常")
-                : tBackend(drawerHealth.message) || t("代理异常")
+                  ? `${t("代理已连通，目标站受限")} · ${drawerHealth.latencyMs}ms`
+                  : t("代理已连通，目标站受限")
+                : drawerHealth.ok
+                  ? typeof drawerHealth.latencyMs === "number"
+                    ? `${t("连通正常")} · ${drawerHealth.latencyMs}ms`
+                    : t("连通正常")
+                  : tBackend(drawerHealth.message) || t("代理异常")
               : acc.proxyPoolId || acc.proxyUrl
                 ? t("待检测（可点击重测）")
                 : t("系统直连（无需配置）");
           const diagCls = diagTesting
             ? "wx-drawer-badge-warn"
             : drawerHealth
-              ? drawerHealth.ok
-                ? "wx-drawer-badge-ok"
-                : "wx-drawer-badge-err"
+              ? drawerHealth.targetBlocked
+                ? "wx-drawer-badge-warn"
+                : drawerHealth.ok
+                  ? "wx-drawer-badge-ok"
+                  : "wx-drawer-badge-err"
               : "";
           const diagTitle = drawerHealth?.message ? tBackend(drawerHealth.message) : diagText;
           return `
@@ -5478,6 +5525,9 @@ function renderAccountRowHtml(
     } else if (!health) {
       const label = boundPool ? t("代理池「{0}」检测中…", boundPool.name) : t("独立代理检测中… ({0})", safeProxy);
       proxyBadgeHtml = `<span class="proxy-status-icon is-pending" title="${escapeHtml(label)}">${ICON_PROXY_STATUS}</span>`;
+    } else if (health.targetBlocked) {
+      const label = boundPool ? health.message : t("代理已连通，目标站受限 · {0}", safeProxy);
+      proxyBadgeHtml = `<span class="proxy-status-icon is-warn" title="${escapeHtml(label)}">${ICON_PROXY_STATUS}</span>`;
     } else if (health.ok) {
       const msText = typeof health.latencyMs === "number" ? `${health.latencyMs}ms` : t("已连通");
       const label = boundPool
@@ -9402,12 +9452,17 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           collected.push(...manRes);
         }
         for (const r of collected) {
-          const lat: ProxyPoolSubLatency = { ok: r.ok, latencyMs: r.latencyMs, message: r.message };
+          const lat: ProxyPoolSubLatency = {
+            ok: r.ok,
+            latencyMs: r.latencyMs,
+            targetBlocked: r.targetBlocked,
+            message: r.message,
+          };
           if (r.nodeId) poolsNodeLatencyMap.set(`${poolId}:${r.nodeId}`, lat);
           if (r.proxy) poolsNodeLatencyMap.set(`${poolId}:${r.proxy}`, lat);
         }
         saveNodeLatencyCache(poolsNodeLatencyMap);
-        const okCnt = collected.filter((r) => r.ok).length;
+        const okCnt = collected.filter((r) => r.ok || r.targetBlocked).length;
         poolsSubMessage = {
           ok: okCnt > 0,
           text: t("测速完成：{0}/{1} 个节点可用，下拉列表已按延迟排序", okCnt, collected.length),
@@ -12864,6 +12919,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
                 const entry = {
                   ok: r.ok,
                   latencyMs: r.latencyMs,
+                  targetBlocked: r.targetBlocked,
                   message: r.message,
                 };
                 nextMap[r.nodeId] = entry;
@@ -12891,6 +12947,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
                   poolsNodeLatencyMap.set(`${cur.poolId}:${r.proxy}`, {
                     ok: r.ok,
                     latencyMs: r.latencyMs,
+                    targetBlocked: r.targetBlocked,
                     message: r.message,
                   });
                 }
@@ -14869,12 +14926,14 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         const nid = currentModal.proxyPoolNodeIdDraft.trim();
         if (pid && nid) {
           const rawKey = nid.startsWith("manual:") ? nid.slice("manual:".length) : nid;
-          poolsNodeLatencyMap.set(`${pid}:${rawKey}`, {
-            ok: res.ok,
-            latencyMs: res.latencyMs,
-            message: res.message,
-          });
-          saveNodeLatencyCache(poolsNodeLatencyMap);
+          if (!res.targetBlocked) {
+            poolsNodeLatencyMap.set(`${pid}:${rawKey}`, {
+              ok: res.ok,
+              latencyMs: res.latencyMs,
+              message: res.message,
+            });
+            saveNodeLatencyCache(poolsNodeLatencyMap);
+          }
         }
       }
     } catch (err) {
@@ -19005,9 +19064,14 @@ async function bootstrap(): Promise<void> {
   await Promise.all(subscriptions);
   void syncNativeLanguage();
   const initialStateSeq = stateEventSeq;
-  const initialState = await invoke<ManagerSnapshot>("get_manager_state");
-  if (!snapshot || stateEventSeq === initialStateSeq) {
-    snapshot = reconcileHistory(initialState, snapshot);
+  // The backend emits the first full snapshot as soon as listeners are ready.
+  // Reusing it avoids a second multi-megabyte `get_manager_state` response on
+  // cold start. Fall back to the command only when no event arrived yet.
+  if (!snapshot) {
+    const initialState = await invoke<ManagerSnapshot>("get_manager_state");
+    if (!snapshot || stateEventSeq === initialStateSeq) {
+      snapshot = reconcileHistory(initialState, snapshot);
+    }
   }
   document.documentElement.dataset.platform = snapshot.platform;
   syncAndroidDocumentZoom(clampUiZoomPercent(snapshot.settings.uiZoomPercent));
