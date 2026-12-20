@@ -2653,13 +2653,19 @@ async fn import_cloud_sync_config_uri(
   mgr: State<'_, Arc<SessionManager>>,
   webview: tauri::Webview,
   config_uri: String,
+  sync_passphrase: String,
   pull_now: Option<bool>,
 ) -> Result<ManagerSnapshot, String> {
   if webview.label() != "manager" {
     return Err("仅账号管理页可以导入云同步配置码".to_string());
   }
   mgr
-    .import_cloud_sync_config_uri(&app, config_uri, pull_now.unwrap_or(true))
+    .import_cloud_sync_config_uri(
+      &app,
+      config_uri,
+      sync_passphrase,
+      pull_now.unwrap_or(true),
+    )
     .await
 }
 

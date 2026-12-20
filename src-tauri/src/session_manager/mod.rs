@@ -7671,12 +7671,12 @@ impl SessionManager {
         crate::singbox_sidecar::test_subscription_nodes_temp(app, &sub_nodes, bypass_tun).await?;
       for (node_id, label, outcome) in sub_res {
         match outcome {
-          Ok((ms, msg)) => results.push(ProxyPoolNodeTestResult {
+          Ok((ms, msg, target_blocked)) => results.push(ProxyPoolNodeTestResult {
             node_id: Some(node_id),
             proxy: label,
-            ok: true,
+            ok: !target_blocked,
             latency_ms: ms,
-            target_blocked: false,
+            target_blocked,
             message: msg,
           }),
           Err(err) => results.push(ProxyPoolNodeTestResult {

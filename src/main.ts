@@ -12100,6 +12100,11 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       render();
       return;
     }
+    if (cur.webdavSyncPassDraft.trim().length < 4) {
+      cur.error = t("请先输入源设备使用的端到端加密口令，再导入配置码");
+      render();
+      return;
+    }
     cur.cloudConfigImportBusy = true;
     cur.error = undefined;
     cur.webdavHint = undefined;
@@ -12107,6 +12112,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     try {
       snapshot = await invoke<ManagerSnapshot>("import_cloud_sync_config_uri", {
         configUri: uri,
+        syncPassphrase: cur.webdavSyncPassDraft,
         pullNow: true,
       });
       invalidateCachedCustomReplySound();

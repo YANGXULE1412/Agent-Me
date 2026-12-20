@@ -158,7 +158,7 @@ export function renderSyncModalHtml(
           <details class="sync-section sync-collapse-box" ${syncModal.cloudConfigQr ? "open" : ""}>
             <summary class="sync-collapse-summary">${summaryText}</summary>
             <div class="sync-collapse-body">
-              <div class="modal-hint">${tHtml("配置码包含当前服务地址、账号凭据与端到端加密口令，仅限本人设备间绑定。")}</div>
+              <div class="modal-hint">${tHtml("二维码包含同步地址和加密后的凭据，长期令牌不会明文写入。导入前请在本机输入源设备使用的端到端加密口令。")}</div>
               <div class="sync-ops-row">
                 ${showGen ? `<button id="sync-cloud-cfg-gen-btn" class="btn" type="button" ${busyAny ? "disabled" : ""}>${syncModal.cloudConfigQrBusy ? t("生成中...") : t("生成配置二维码")}</button>` : ""}
                 ${
@@ -180,7 +180,7 @@ export function renderSyncModalHtml(
                   : ""
               }
               <div class="sync-inline-row">
-                <input id="sync-cloud-cfg-input" class="modal-input" maxlength="8192" placeholder="${tHtml("粘贴另一台设备生成的 maam-cloud-cfg://... 配置串")}" value="${escapeHtml(syncModal.cloudConfigImportDraft)}" autocomplete="off" spellcheck="false" ${busyAny ? "disabled" : ""} />
+                <input id="sync-cloud-cfg-input" class="modal-input" maxlength="8192" placeholder="${tHtml("粘贴另一台设备生成的 maam-cloud-cfg://v2/... 配置串")}" value="${escapeHtml(syncModal.cloudConfigImportDraft)}" autocomplete="off" spellcheck="false" ${busyAny ? "disabled" : ""} />
                 <button id="sync-cloud-cfg-import-btn" class="btn primary" type="button" ${busyAny ? "disabled" : ""}>${syncModal.cloudConfigImportBusy ? t("导入中...") : t("导入并拉取同步")}</button>
               </div>
             </div>

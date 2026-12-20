@@ -2764,7 +2764,30 @@ const RTT_TEST_TARGETS: &[(&str, &str)] = &[
 ];
 
 fn is_usable_rtt_status(status: u16) -> bool {
-  (100..500).contains(&status) && status != 407
+  (200..400).contains(&status)
+}
+
+fn is_target_access_restriction_status(status: u16) -> bool {
+  matches!(status, 403 | 429 | 451)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TunnelRttProbeResult {
+  pub latency_ms: u64,
+  pub target_blocked: bool,
+  pub target_status: Option<u16>,
+}
+
+#[derive(Debug)]
+enum RttProbeError {
+  TargetBlocked { status: u16, latency_ms: u64 },
+  Message(String),
+}
+
+impl From<String> for RttProbeError {
+  fn from(value: String) -> Self {
+    Self::Message(value)
+  }
 }
 
 async fn read_rtt_http_head(stream: &mut tokio::net::TcpStream) -> Result<String, String> {
@@ -2792,12 +2815,15 @@ async fn read_rtt_http_head(stream: &mut tokio::net::TcpStream) -> Result<String
 
 /// 经本地代理入口逐个尝试多个测试站点，每个站点使用一次独立连接。
 /// 这样不会把站点封锁、目标站关闭长连接或单次响应异常误判成节点不可用。
-pub(crate) async fn measure_tunnel_rtt(proxy_port: u16, total_timeout: Duration) -> Result<u64, String> {
+pub(crate) async fn measure_tunnel_rtt_with_status(
+  proxy_port: u16,
+  total_timeout: Duration,
+) -> Result<TunnelRttProbeResult, String> {
   async fn probe_target(
     proxy_port: u16,
     host: &str,
     path: &str,
-  ) -> Result<u64, String> {
+  ) -> Result<u64, RttProbeError> {
     use tokio::io::AsyncWriteExt;
 
     let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", proxy_port))
@@ -2811,7 +2837,7 @@ pub(crate) async fn measure_tunnel_rtt(proxy_port: u16, total_timeout: Duration)
       .map_err(|e| format!("测速请求失败: {e}"))?;
     let head = read_rtt_http_head(&mut stream).await?;
     if !head.split_whitespace().nth(1).is_some_and(|code| code == "200") {
-      return Err("节点不可用：代理拒绝建立隧道".to_string());
+      return Err(RttProbeError::Message("节点不可用：代理拒绝建立隧道".to_string()));
     }
     let started = Instant::now();
     let request = format!(
@@ -2827,21 +2853,40 @@ pub(crate) async fn measure_tunnel_rtt(proxy_port: u16, total_timeout: Duration)
       .nth(1)
       .and_then(|code| code.parse::<u16>().ok())
       .ok_or_else(|| "节点不可用：响应异常".to_string())?;
-    if !is_usable_rtt_status(status) {
-      return Err(format!("节点不可用：测试站点返回 HTTP {status}"));
+    let latency_ms = (started.elapsed().as_millis() as u64).max(1);
+    if is_target_access_restriction_status(status) {
+      return Err(RttProbeError::TargetBlocked { status, latency_ms });
     }
-    Ok((started.elapsed().as_millis() as u64).max(1))
+    if !is_usable_rtt_status(status) {
+      return Err(RttProbeError::Message(format!(
+        "节点不可用：测试站点返回 HTTP {status}"
+      )));
+    }
+    Ok(latency_ms)
   }
 
   let probe = async move {
     let mut first_error = None;
+    let mut blocked_results = Vec::with_capacity(RTT_TEST_TARGETS.len());
     let per_target_timeout = total_timeout
       .checked_div(RTT_TEST_TARGETS.len() as u32)
       .unwrap_or(total_timeout);
     for (host, path) in RTT_TEST_TARGETS {
       match tokio::time::timeout(per_target_timeout, probe_target(proxy_port, host, path)).await {
-        Ok(Ok(ms)) => return Ok(ms),
-        Ok(Err(err)) => {
+        Ok(Ok(ms)) => {
+          return Ok(TunnelRttProbeResult {
+            latency_ms: ms,
+            target_blocked: false,
+            target_status: None,
+          });
+        }
+        Ok(Err(RttProbeError::TargetBlocked { status, latency_ms })) => {
+          blocked_results.push((status, latency_ms));
+          if first_error.is_none() {
+            first_error = Some(format!("目标站受限：测试站点返回 HTTP {status}"));
+          }
+        }
+        Ok(Err(RttProbeError::Message(err))) => {
           if first_error.is_none() {
             first_error = Some(err);
           }
@@ -2852,6 +2897,17 @@ pub(crate) async fn measure_tunnel_rtt(proxy_port: u16, total_timeout: Duration)
           }
         }
       }
+    }
+    if blocked_results.len() == RTT_TEST_TARGETS.len() {
+      let (status, latency_ms) = blocked_results
+        .into_iter()
+        .min_by_key(|(_, ms)| *ms)
+        .unwrap_or((403, 1));
+      return Ok(TunnelRttProbeResult {
+        latency_ms,
+        target_blocked: true,
+        target_status: Some(status),
+      });
     }
     Err(first_error.unwrap_or_else(|| "节点不可用：没有可用的测试站点".to_string()))
   };
@@ -4223,9 +4279,9 @@ mod desktop_runtime {
     app: &AppHandle,
     nodes: &[SubscriptionNode],
     bypass_tun: bool,
-  ) -> Result<Vec<(String, String, Result<(u64, String), String>)>, String> {
+  ) -> Result<Vec<(String, String, Result<(u64, String, bool), String>)>, String> {
     // 未受支持的传输方式不放进测速进程，直接返回原因。
-    let unsupported_results: Vec<(String, String, Result<(u64, String), String>)> = nodes
+    let unsupported_results: Vec<(String, String, Result<(u64, String, bool), String>)> = nodes
       .iter()
       .filter(|n| n.enabled)
       .filter_map(|n| {
@@ -4285,7 +4341,7 @@ mod desktop_runtime {
 
     let run_sb_fut = async {
       if sb_active.is_empty() {
-        return Ok::<Vec<(String, String, Result<(u64, String), String>)>, String>(Vec::new());
+        return Ok::<Vec<(String, String, Result<(u64, String, bool), String>)>, String>(Vec::new());
       }
       let bin = resolve_singbox_binary()?;
       let ports = sb_ports;
@@ -4328,9 +4384,20 @@ mod desktop_runtime {
         let suffix = bypass_tag.clone();
         tasks.push(tokio::spawn(async move {
           let _permit = permit_sem.acquire_owned().await;
-          let res = measure_tunnel_rtt(port, Duration::from_secs(6))
+          let res = measure_tunnel_rtt_with_status(port, Duration::from_secs(6))
             .await
-            .map(|delay| (delay, format!("节点连通 · 延迟 {delay}ms{suffix}")))
+            .map(|probe| {
+              let message = if probe.target_blocked {
+                format!(
+                  "目标站受限 · HTTP {} · 延迟 {}ms{suffix}",
+                  probe.target_status.unwrap_or(403),
+                  probe.latency_ms
+                )
+              } else {
+                format!("节点连通 · 延迟 {}ms{suffix}", probe.latency_ms)
+              };
+              (probe.latency_ms, message, probe.target_blocked)
+            })
             .map_err(|err| {
               if stale_xhttp_hint {
                 format!("{err}（疑似旧版导入缺少 XHTTP 参数，请刷新订阅或重新导入 Clash 配置）")
@@ -4354,7 +4421,7 @@ mod desktop_runtime {
 
     let run_xray_fut = async {
       if xray_active.is_empty() {
-        return Ok::<Vec<(String, String, Result<(u64, String), String>)>, String>(Vec::new());
+        return Ok::<Vec<(String, String, Result<(u64, String, bool), String>)>, String>(Vec::new());
       }
       let bin = resolve_xray_binary()?;
       let inbound_ports = xray_ports;
@@ -4390,9 +4457,20 @@ mod desktop_runtime {
         let suffix = bypass_tag.clone();
         tasks.push(tokio::spawn(async move {
           let _permit = permit_sem.acquire_owned().await;
-          let res = measure_tunnel_rtt(port, Duration::from_secs(8))
+          let res = measure_tunnel_rtt_with_status(port, Duration::from_secs(8))
             .await
-            .map(|delay| (delay, format!("节点连通 · 延迟 {delay}ms{suffix}")));
+            .map(|probe| {
+              let message = if probe.target_blocked {
+                format!(
+                  "目标站受限 · HTTP {} · 延迟 {}ms{suffix}",
+                  probe.target_status.unwrap_or(403),
+                  probe.latency_ms
+                )
+              } else {
+                format!("节点连通 · 延迟 {}ms{suffix}", probe.latency_ms)
+              };
+              (probe.latency_ms, message, probe.target_blocked)
+            });
           (node_id, label, res)
         }));
       }
@@ -4764,6 +4842,16 @@ proxies:
   }
 
   #[test]
+  fn rtt_status_classifies_target_restrictions_separately() {
+    for status in [403, 429, 451] {
+      assert!(is_target_access_restriction_status(status));
+      assert!(!is_usable_rtt_status(status));
+    }
+    assert!(is_usable_rtt_status(204));
+    assert!(!is_usable_rtt_status(500));
+  }
+
+  #[test]
   fn rtt_test_inbounds_route_each_port_to_its_node() {
     let a = make_node("ss", "a".to_string(), "a.example.com".to_string(), 1, json!({"type": "shadowsocks"}));
     let b = make_node("ss", "b".to_string(), "b.example.com".to_string(), 2, json!({"type": "shadowsocks"}));
@@ -4819,7 +4907,52 @@ proxies:
         }
         pending.clear();
         tokio::time::sleep(Duration::from_millis(40)).await;
-        sock.write_all(b"HTTP/1.1 204 No Content\r\n\r\n").await.unwrap();
+        let response = if mode == "blocked" {
+          b"HTTP/1.1 403 Forbidden\r\n\r\n".as_slice()
+        } else {
+          b"HTTP/1.1 204 No Content\r\n\r\n".as_slice()
+        };
+        sock.write_all(response).await.unwrap();
+      }
+    });
+    port
+  }
+
+  async fn spawn_fake_blocked_tunnel_proxy() -> u16 {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+      for _ in 0..RTT_TEST_TARGETS.len() {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let mut buf = [0u8; 1024];
+        let mut pending = Vec::new();
+        loop {
+          let n = sock.read(&mut buf).await.unwrap_or(0);
+          if n == 0 {
+            break;
+          }
+          pending.extend_from_slice(&buf[..n]);
+          if pending.windows(4).any(|w| w == b"\r\n\r\n") {
+            break;
+          }
+        }
+        sock
+          .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+          .await
+          .unwrap();
+        pending.clear();
+        loop {
+          let n = sock.read(&mut buf).await.unwrap_or(0);
+          if n == 0 {
+            break;
+          }
+          pending.extend_from_slice(&buf[..n]);
+          if pending.windows(4).any(|w| w == b"\r\n\r\n") {
+            sock.write_all(b"HTTP/1.1 403 Forbidden\r\n\r\n").await.unwrap();
+            break;
+          }
+        }
       }
     });
     port
@@ -4828,22 +4961,39 @@ proxies:
   #[tokio::test]
   async fn tunnel_rtt_measures_round_trip_on_open_connection() {
     let port = spawn_fake_tunnel_proxy("ok").await;
-    let ms = measure_tunnel_rtt(port, Duration::from_secs(3)).await.expect("rtt");
-    assert!((40..400).contains(&ms), "rtt {ms}ms");
+    let result = measure_tunnel_rtt_with_status(port, Duration::from_secs(3))
+      .await
+      .expect("rtt");
+    assert!((40..400).contains(&result.latency_ms), "rtt {}ms", result.latency_ms);
+    assert!(!result.target_blocked);
   }
 
   #[tokio::test]
   async fn tunnel_rtt_reports_dropped_connection() {
     let port = spawn_fake_tunnel_proxy("drop").await;
-    let err = measure_tunnel_rtt(port, Duration::from_secs(3)).await.unwrap_err();
+    let err = measure_tunnel_rtt_with_status(port, Duration::from_secs(3))
+      .await
+      .unwrap_err();
     assert!(err.contains("中断或拒绝"), "{err}");
   }
 
   #[tokio::test]
   async fn tunnel_rtt_reports_timeout() {
     let port = spawn_fake_tunnel_proxy("silent").await;
-    let err = measure_tunnel_rtt(port, Duration::from_millis(300)).await.unwrap_err();
+    let err = measure_tunnel_rtt_with_status(port, Duration::from_millis(300))
+      .await
+      .unwrap_err();
     assert_eq!(err, "节点连接超时");
+  }
+
+  #[tokio::test]
+  async fn tunnel_rtt_marks_all_target_restrictions_without_marking_node_healthy() {
+    let port = spawn_fake_blocked_tunnel_proxy().await;
+    let result = measure_tunnel_rtt_with_status(port, Duration::from_secs(3))
+      .await
+      .expect("target restriction result");
+    assert!(result.target_blocked);
+    assert_eq!(result.target_status, Some(403));
   }
 
   #[test]

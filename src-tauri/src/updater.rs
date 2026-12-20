@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::cmp::Ordering as VersionOrdering;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tauri::AppHandle;
@@ -162,6 +163,41 @@ fn is_newer_version(current: &str, latest: &str) -> bool {
     }
   }
   c.is_prerelease && !l.is_prerelease
+}
+
+fn compare_versions(left: &str, right: &str) -> VersionOrdering {
+  let l = parse_version(left);
+  let r = parse_version(right);
+  let max_len = l.nums.len().max(r.nums.len());
+  for i in 0..max_len {
+    let lv = *l.nums.get(i).unwrap_or(&0);
+    let rv = *r.nums.get(i).unwrap_or(&0);
+    if lv != rv {
+      return lv.cmp(&rv);
+    }
+  }
+  match (l.is_prerelease, r.is_prerelease) {
+    (true, false) => VersionOrdering::Less,
+    (false, true) => VersionOrdering::Greater,
+    _ => VersionOrdering::Equal,
+  }
+}
+
+fn select_best_manifest_candidate(
+  candidates: Vec<UpdateCheckResult>,
+) -> Option<UpdateCheckResult> {
+  let mut candidates = candidates.into_iter();
+  let mut best = candidates.next()?;
+  for candidate in candidates {
+    let version_order = compare_versions(&candidate.latest_version, &best.latest_version);
+    let prefer_same_version = version_order == VersionOrdering::Equal
+      && ((candidate.download_url.is_some() && best.download_url.is_none())
+        || (candidate.has_update && !best.has_update));
+    if version_order == VersionOrdering::Greater || prefer_same_version {
+      best = candidate;
+    }
+  }
+  Some(best)
 }
 
 fn is_allowed_github_host(host: &str) -> bool {
@@ -333,7 +369,7 @@ pub async fn check_for_updates(app: &AppHandle) -> Result<UpdateCheckResult, Str
   let current_version = app.package_info().version.to_string();
   let platform_key = crate::platform::current_platform_name();
   let user_agent = format!("agent-me/{current_version}");
-  let mut fallback_without_asset: Option<UpdateCheckResult> = None;
+  let mut manifest_candidates = Vec::new();
 
   for manifest_url in [LATEST_MANIFEST_URL, RAW_MANIFEST_URL, JSDELIVR_MANIFEST_URL] {
     if let Ok((200..=299, body)) =
@@ -364,27 +400,15 @@ pub async fn check_for_updates(app: &AppHandle) -> Result<UpdateCheckResult, Str
             .release_page_url
             .unwrap_or_else(|| RELEASES_PAGE_URL.to_string()),
         };
-        if !has_update {
-          if fallback_without_asset.is_none() {
-            return Ok(res);
-          }
-          continue;
-        }
-        if download_url.is_some() {
-          let fallback_is_newer = fallback_without_asset
-            .as_ref()
-            .is_some_and(|prev| is_newer_version(&res.latest_version, &prev.latest_version));
-          if !fallback_is_newer {
-            return Ok(res);
-          }
-        }
-        let replace_fallback = fallback_without_asset.as_ref().is_none_or(|prev| {
-          is_newer_version(&prev.latest_version, &res.latest_version)
-        });
-        if replace_fallback {
-          fallback_without_asset = Some(res);
-        }
+        manifest_candidates.push(res);
       }
+    }
+  }
+
+  let fallback_without_asset = select_best_manifest_candidate(manifest_candidates);
+  if let Some(candidate) = fallback_without_asset.as_ref() {
+    if candidate.has_update && candidate.download_url.is_some() {
+      return Ok(candidate.clone());
     }
   }
 
@@ -1215,6 +1239,54 @@ mod tests {
     .is_ok());
     assert!(validate_download_url("http://github.com/evil.zip").is_err());
     assert!(validate_download_url("https://evil.example.com/app.zip").is_err());
+  }
+
+  #[test]
+  fn update_manifest_selection_prefers_newer_mirror() {
+    let candidate = |version: &str, download_url: Option<&str>| UpdateCheckResult {
+      current_version: "0.8.20".to_string(),
+      latest_version: version.to_string(),
+      has_update: is_newer_version("0.8.20", version),
+      release_notes: String::new(),
+      pub_date: None,
+      download_url: download_url.map(str::to_string),
+      sha256: None,
+      filename: None,
+      size: None,
+      release_page_url: RELEASES_PAGE_URL.to_string(),
+    };
+
+    let selected = select_best_manifest_candidate(vec![
+      candidate("0.8.20", Some("https://github.com/current")),
+      candidate("0.8.21", Some("https://github.com/new")),
+    ])
+    .expect("manifest candidate");
+    assert_eq!(selected.latest_version, "0.8.21");
+    assert_eq!(selected.download_url.as_deref(), Some("https://github.com/new"));
+  }
+
+  #[test]
+  fn update_manifest_selection_keeps_newer_candidate_without_asset_for_api_fallback() {
+    let candidate = |version: &str, download_url: Option<&str>| UpdateCheckResult {
+      current_version: "0.8.20".to_string(),
+      latest_version: version.to_string(),
+      has_update: is_newer_version("0.8.20", version),
+      release_notes: String::new(),
+      pub_date: None,
+      download_url: download_url.map(str::to_string),
+      sha256: None,
+      filename: None,
+      size: None,
+      release_page_url: RELEASES_PAGE_URL.to_string(),
+    };
+
+    let selected = select_best_manifest_candidate(vec![
+      candidate("0.8.21", None),
+      candidate("0.8.20", Some("https://github.com/current")),
+    ])
+    .expect("manifest candidate");
+    assert_eq!(selected.latest_version, "0.8.21");
+    assert!(selected.download_url.is_none());
   }
 
   #[cfg(target_os = "macos")]

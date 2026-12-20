@@ -2030,7 +2030,7 @@ impl SessionManager {
     auto_include_proxy: bool,
   ) -> Result<crate::sync_bundle::CloudSyncConfigQrResult, String> {
     let payload = crate::sync_bundle::CloudSyncSharePayload {
-      v: 1,
+      v: 2,
       provider: cfg.provider,
       url: cfg.url.trim().to_string(),
       username: cfg.username.trim().to_string(),
@@ -2041,6 +2041,7 @@ impl SessionManager {
       gist_id: cfg.gist_id.trim().to_string(),
       slot_id: crate::sync_bundle::normalize_cloud_slot_id(&cfg.slot_id)?,
       sync_passphrase,
+      encrypted_secrets: String::new(),
       auto_sync_enabled,
       auto_pull_on_startup,
       auto_push_on_auth,
@@ -2056,17 +2057,20 @@ impl SessionManager {
     self: &Arc<Self>,
     app: &AppHandle,
     raw_uri: String,
+    sync_passphrase: String,
     pull_now: bool,
   ) -> Result<ManagerSnapshot, String> {
     let payload = crate::sync_bundle::decode_cloud_sync_config_uri(&raw_uri)?;
+    let (password, auth_token, imported_passphrase) =
+      crate::sync_bundle::decrypt_cloud_sync_config_secrets(&payload, &sync_passphrase)?;
     let req_cfg = crate::sync_bundle::CloudSyncRequestConfig {
       provider: payload.provider,
       url: payload.url,
       username: payload.username,
-      password: payload.password,
+      password,
       filename: Some(payload.filename),
       auth_header_name: payload.auth_header_name,
-      auth_token: payload.auth_token,
+      auth_token,
       gist_id: payload.gist_id,
       slot_id: payload.slot_id,
       sync_realtime_enabled: payload.sync_realtime_enabled,
@@ -2075,7 +2079,7 @@ impl SessionManager {
       .update_cloud_sync_config(
         app,
         req_cfg.clone(),
-        &payload.sync_passphrase,
+        &imported_passphrase,
         payload.auto_sync_enabled,
         payload.auto_pull_on_startup,
         payload.auto_push_on_auth,
@@ -2092,7 +2096,7 @@ impl SessionManager {
         .pull_cloud_sync(
           app,
           req_cfg,
-          payload.sync_passphrase,
+          imported_passphrase,
           payload.auto_include_proxy,
         )
         .await

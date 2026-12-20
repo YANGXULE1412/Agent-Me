@@ -1275,19 +1275,22 @@ pub struct CloudSyncSharePayload {
   pub url: String,
   #[serde(default)]
   pub username: String,
-  #[serde(default)]
+  #[serde(default, skip_serializing)]
   pub password: String,
   #[serde(default)]
   pub filename: String,
   #[serde(default)]
   pub auth_header_name: String,
-  #[serde(default)]
+  #[serde(default, skip_serializing)]
   pub auth_token: String,
   #[serde(default)]
   pub gist_id: String,
   #[serde(default)]
   pub slot_id: String,
+  #[serde(default, skip_serializing)]
   pub sync_passphrase: String,
+  #[serde(default)]
+  pub encrypted_secrets: String,
   #[serde(default = "default_true_flag")]
   pub auto_sync_enabled: bool,
   #[serde(default = "default_true_flag")]
@@ -1312,11 +1315,22 @@ fn default_interval_flag() -> u16 {
   10
 }
 
-pub const CLOUD_SYNC_CFG_PREFIX: &str = "maam-cloud-cfg://v1/";
+const LEGACY_CLOUD_SYNC_CFG_PREFIX: &str = "maam-cloud-cfg://v1/";
+pub const CLOUD_SYNC_CFG_PREFIX: &str = "maam-cloud-cfg://v2/";
+const CLOUD_SYNC_CFG_SCOPE: &str = "cloud-sync-config-v2";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CloudSyncProtectedSecrets {
+  password: String,
+  auth_token: String,
+  sync_passphrase: String,
+}
 
 #[allow(dead_code)]
 pub fn is_cloud_sync_config_uri(raw: &str) -> bool {
-  raw.trim().starts_with(CLOUD_SYNC_CFG_PREFIX)
+  let trimmed = raw.trim();
+  trimmed.starts_with(CLOUD_SYNC_CFG_PREFIX) || trimmed.starts_with(LEGACY_CLOUD_SYNC_CFG_PREFIX)
 }
 
 pub fn normalize_cloud_filename(raw: Option<&str>) -> String {
@@ -1503,8 +1517,20 @@ pub fn encode_cloud_sync_config_uri(
     sync_realtime_enabled: payload.sync_realtime_enabled,
   };
   validate_cloud_sync_request_config(&req_cfg, true)?;
-  let _ = validate_sync_passphrase(&payload.sync_passphrase)?;
-  let json = serde_json::to_vec(payload).map_err(|e| format!("序列化云同步配置失败: {e}"))?;
+  let passphrase = validate_sync_passphrase(&payload.sync_passphrase)?;
+  let protected = CloudSyncProtectedSecrets {
+    password: payload.password.clone(),
+    auth_token: payload.auth_token.clone(),
+    sync_passphrase: passphrase.clone(),
+  };
+  let encrypted_secrets = encrypt_sync_event_json(&protected, &passphrase, CLOUD_SYNC_CFG_SCOPE)?;
+  let mut public_payload = payload.clone();
+  public_payload.v = 2;
+  public_payload.password.clear();
+  public_payload.auth_token.clear();
+  public_payload.sync_passphrase.clear();
+  public_payload.encrypted_secrets = encrypted_secrets;
+  let json = serde_json::to_vec(&public_payload).map_err(|e| format!("序列化云同步配置失败: {e}"))?;
   let encoded = URL_SAFE_NO_PAD.encode(json);
   let config_uri = format!("{CLOUD_SYNC_CFG_PREFIX}{encoded}");
   let qr_svg = render_qr_svg(&config_uri)?;
@@ -1513,9 +1539,12 @@ pub fn encode_cloud_sync_config_uri(
 
 pub fn decode_cloud_sync_config_uri(raw: &str) -> Result<CloudSyncSharePayload, String> {
   let trimmed = raw.trim();
+  if trimmed.starts_with(LEGACY_CLOUD_SYNC_CFG_PREFIX) {
+    return Err("旧版云同步配置码包含明文凭据，请在源设备重新生成二维码".to_string());
+  }
   let encoded = trimmed
     .strip_prefix(CLOUD_SYNC_CFG_PREFIX)
-    .ok_or_else(|| "云同步配置码格式无效（应以 maam-cloud-cfg://v1/ 开头）".to_string())?;
+    .ok_or_else(|| "云同步配置码格式无效（应以 maam-cloud-cfg://v2/ 开头）".to_string())?;
   let bytes = URL_SAFE_NO_PAD
     .decode(encoded.trim())
     .map_err(|_| "云同步配置码编码损坏".to_string())?;
@@ -1524,28 +1553,59 @@ pub fn decode_cloud_sync_config_uri(raw: &str) -> Result<CloudSyncSharePayload, 
   }
   let mut payload: CloudSyncSharePayload =
     serde_json::from_slice(&bytes).map_err(|_| "云同步配置码解析失败".to_string())?;
-  if payload.v != 1 {
+  if payload.v != 2 {
     return Err("不支持的云同步配置码版本".to_string());
+  }
+  if payload.encrypted_secrets.trim().is_empty() {
+    return Err("云同步配置码缺少加密凭据，请在源设备重新生成二维码".to_string());
   }
   payload.auto_push_interval_mins = payload.auto_push_interval_mins.clamp(1, 1440);
   if payload.filename.trim().is_empty() {
     payload.filename = "maam-sync.maam".to_string();
   }
-  let req_cfg = CloudSyncRequestConfig {
-    provider: payload.provider,
-    url: payload.url.clone(),
-    username: payload.username.clone(),
-    password: payload.password.clone(),
-    filename: Some(payload.filename.clone()),
-    auth_header_name: payload.auth_header_name.clone(),
-    auth_token: payload.auth_token.clone(),
-    gist_id: payload.gist_id.clone(),
-    slot_id: payload.slot_id.clone(),
-    sync_realtime_enabled: payload.sync_realtime_enabled,
-  };
-  validate_cloud_sync_request_config(&req_cfg, true)?;
-  let _ = validate_sync_passphrase(&payload.sync_passphrase)?;
+  validate_cloud_sync_public_payload(&payload)?;
   Ok(payload)
+}
+
+fn validate_cloud_sync_public_payload(payload: &CloudSyncSharePayload) -> Result<(), String> {
+  match payload.provider {
+    CloudSyncProvider::Webdav => {
+      let _ = normalize_webdav_target(&payload.url, Some(&payload.filename))?;
+    }
+    CloudSyncProvider::Http => {
+      let _ = normalize_http_sync_url(&payload.url, "HTTP 同步端点")?;
+    }
+    CloudSyncProvider::Cloudflare => {
+      let _ = normalize_http_sync_url(&payload.url, "Cloudflare Worker")?;
+      let _ = normalize_cloud_slot_id(&payload.slot_id)?;
+    }
+    CloudSyncProvider::GithubGist => {
+      let _ = normalize_github_gist_filename(Some(&payload.filename))?;
+      if normalize_github_gist_id(&payload.gist_id)?.is_none() {
+        return Err("尚未绑定 GitHub Gist ID，请先从源设备上传或填写已有 Gist ID".to_string());
+      }
+    }
+    CloudSyncProvider::SelfHosted => {
+      let _ = crate::self_hosted_sync::normalize_self_hosted_url(&payload.url)?;
+    }
+  }
+  Ok(())
+}
+
+pub fn decrypt_cloud_sync_config_secrets(
+  payload: &CloudSyncSharePayload,
+  passphrase: &str,
+) -> Result<(String, String, String), String> {
+  let passphrase = validate_sync_passphrase(passphrase)?;
+  let protected: CloudSyncProtectedSecrets = decrypt_sync_event_json(
+    &payload.encrypted_secrets,
+    &passphrase,
+    CLOUD_SYNC_CFG_SCOPE,
+  )?;
+  if protected.sync_passphrase != passphrase {
+    return Err("同步口令不匹配或配置二维码已损坏".to_string());
+  }
+  Ok((protected.password, protected.auth_token, protected.sync_passphrase))
 }
 
 fn build_github_headers(token: &str) -> HashMap<String, String> {
@@ -2684,6 +2744,7 @@ mod tests {
       gist_id: String::new(),
       slot_id: "mac-mini".to_string(),
       sync_passphrase: "my-e2ee-passphrase".to_string(),
+      encrypted_secrets: String::new(),
       auto_sync_enabled: true,
       auto_pull_on_startup: true,
       auto_push_on_auth: true,
@@ -2695,11 +2756,20 @@ mod tests {
     let qr = encode_cloud_sync_config_uri(&payload).expect("encode cfg");
     assert!(is_cloud_sync_config_uri(&qr.config_uri));
     assert!(qr.qr_svg.contains("<svg"));
+    assert!(!qr.config_uri.contains("slot-token-9988"));
+    assert!(!qr.config_uri.contains("my-e2ee-passphrase"));
     let decoded = decode_cloud_sync_config_uri(&qr.config_uri).expect("decode cfg");
     assert_eq!(decoded.provider, CloudSyncProvider::Cloudflare);
     assert_eq!(decoded.slot_id, "mac-mini");
-    assert_eq!(decoded.auth_token, "slot-token-9988");
-    assert_eq!(decoded.sync_passphrase, "my-e2ee-passphrase");
+    let (password, token, passphrase) =
+      decrypt_cloud_sync_config_secrets(&decoded, "my-e2ee-passphrase").expect("decrypt cfg");
+    assert!(password.is_empty());
+    assert_eq!(token, "slot-token-9988");
+    assert_eq!(passphrase, "my-e2ee-passphrase");
+    assert!(decrypt_cloud_sync_config_secrets(&decoded, "wrong-passphrase").is_err());
+
+    let legacy = qr.config_uri.replacen("maam-cloud-cfg://v2/", "maam-cloud-cfg://v1/", 1);
+    assert!(decode_cloud_sync_config_uri(&legacy).is_err());
 
     let mut gist_payload = payload.clone();
     gist_payload.provider = CloudSyncProvider::GithubGist;
