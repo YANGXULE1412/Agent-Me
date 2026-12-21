@@ -4179,9 +4179,9 @@ where
   })
 }
 
-const PROXY_LATENCY_PROBE_PRIMARY: &str = "http://www.gstatic.com/generate_204";
-const PROXY_LATENCY_PROBE_FALLBACK: &str = "http://cp.cloudflare.com/generate_204";
-const PROXY_LATENCY_PROBE_LAST_RESORT: &str = "http://example.com/";
+const PROXY_LATENCY_PROBE_PRIMARY: &str = "https://www.gstatic.com/generate_204";
+const PROXY_LATENCY_PROBE_FALLBACK: &str = "https://cp.cloudflare.com/generate_204";
+const PROXY_LATENCY_PROBE_LAST_RESORT: &str = "https://example.com/";
 
 async fn probe_generate_204(
   client: &reqwest::Client,

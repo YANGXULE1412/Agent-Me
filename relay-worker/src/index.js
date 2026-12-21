@@ -5,6 +5,8 @@ const CLOUD_STORAGE_BATCH = 128;
 const HEX_ID_RE = /^[a-f0-9]{24,64}$/;
 const SLOT_ID_RE = /^[a-zA-Z0-9_-]{1,64}$/;
 const SHA256_HEX_RE = /^[a-f0-9]{64}$/;
+const DROP_RATE_LIMIT_DEFAULT = 20;
+const DROP_RATE_WINDOW_MS_DEFAULT = 60_000;
 
 const BASE_HEADERS = {
   "Cache-Control": "no-store",
@@ -17,6 +19,31 @@ function jsonResp(status, body) {
     status,
     headers: BASE_HEADERS,
   });
+}
+
+function parseBoundedInt(raw, fallback, min, max) {
+  const n = Number(raw);
+  return Number.isFinite(n) ? Math.min(max, Math.max(min, Math.trunc(n))) : fallback;
+}
+
+function getDropRateConfig(env) {
+  return {
+    max: parseBoundedInt(env?.DROP_RATE_LIMIT, DROP_RATE_LIMIT_DEFAULT, 1, 10_000),
+    windowMs:
+      parseBoundedInt(
+        env?.DROP_RATE_WINDOW_SECS,
+        DROP_RATE_WINDOW_MS_DEFAULT / 1000,
+        1,
+        86_400
+      ) * 1000,
+  };
+}
+
+function getClientAddress(request) {
+  const cfAddress = (request.headers.get("CF-Connecting-IP") || "").trim();
+  if (cfAddress) return cfAddress;
+  const forwarded = (request.headers.get("X-Forwarded-For") || "").split(",")[0].trim();
+  return forwarded || "unknown";
 }
 
 async function sha256Hex(raw) {
@@ -262,6 +289,69 @@ export class RelayDropDO {
   }
 }
 
+export class RelayRateLimitDO {
+  constructor(state) {
+    this.state = state;
+  }
+
+  async alarm() {
+    await this.state.storage.delete("bucket");
+  }
+
+  async fetch(request) {
+    if (request.method !== "POST") {
+      return jsonResp(405, { error: "method_not_allowed" });
+    }
+    const max = parseBoundedInt(
+      request.headers.get("x-rate-limit-max"),
+      DROP_RATE_LIMIT_DEFAULT,
+      1,
+      10_000
+    );
+    const windowMs =
+      parseBoundedInt(
+        request.headers.get("x-rate-limit-window-ms"),
+        DROP_RATE_WINDOW_MS_DEFAULT,
+        1_000,
+        86_400_000
+      );
+    const now = Date.now();
+    let bucket = await this.state.storage.get("bucket");
+    if (
+      !bucket ||
+      !Number.isFinite(bucket.startedAtMs) ||
+      now - bucket.startedAtMs >= windowMs ||
+      !Number.isFinite(bucket.count) ||
+      bucket.count < 0
+    ) {
+      bucket = { startedAtMs: now, count: 0 };
+    }
+    if (bucket.count >= max) {
+      const retryAfter = Math.max(1, Math.ceil((bucket.startedAtMs + windowMs - now) / 1000));
+      return new Response(JSON.stringify({ error: "rate_limited", retryAfter }), {
+        status: 429,
+        headers: {
+          ...BASE_HEADERS,
+          "Retry-After": String(retryAfter),
+          "X-RateLimit-Limit": String(max),
+          "X-RateLimit-Remaining": "0",
+        },
+      });
+    }
+    bucket.count += 1;
+    await this.state.storage.put("bucket", bucket);
+    await this.state.storage.setAlarm(bucket.startedAtMs + windowMs);
+    return new Response(null, {
+      status: 204,
+      headers: {
+        ...BASE_HEADERS,
+        "X-RateLimit-Limit": String(max),
+        "X-RateLimit-Remaining": String(Math.max(0, max - bucket.count)),
+      },
+    });
+  }
+}
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
@@ -272,6 +362,22 @@ export default {
     }
 
     if (request.method === "POST" && path === "/v1/drop") {
+      if (!env?.RELAY_LIMITER || typeof env.RELAY_LIMITER.idFromName !== "function" || typeof env.RELAY_LIMITER.get !== "function") {
+        return jsonResp(503, { error: "rate_limiter_unavailable" });
+      }
+      const rateConfig = getDropRateConfig(env);
+      const addressHash = await sha256Hex(getClientAddress(request));
+      const limiter = env.RELAY_LIMITER.get(env.RELAY_LIMITER.idFromName(addressHash));
+      const limitResponse = await limiter.fetch("https://relay.internal/rate-limit", {
+        method: "POST",
+        headers: {
+          "x-rate-limit-max": String(rateConfig.max),
+          "x-rate-limit-window-ms": String(rateConfig.windowMs),
+        },
+      });
+      if (limitResponse.status !== 204) {
+        return limitResponse;
+      }
       const contentLen = Number(request.headers.get("content-length") || "0");
       if (contentLen > MAX_BODY_BYTES) {
         return jsonResp(413, { error: "payload_too_large" });

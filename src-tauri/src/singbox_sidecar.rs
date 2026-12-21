@@ -2758,9 +2758,9 @@ pub fn add_rtt_test_inbounds(cfg: &mut Value, inbound_ports: &[u16]) {
 
 const RTT_TEST_TARGETS: &[(&str, &str)] = &[
   // 不把单一站点的地区封锁或短时故障误判成节点故障。
-  ("www.gstatic.com", "/generate_204"),
-  ("cp.cloudflare.com", "/generate_204"),
-  ("example.com", "/"),
+  ("https://www.gstatic.com", "/generate_204"),
+  ("https://cp.cloudflare.com", "/generate_204"),
+  ("https://example.com", "/"),
 ];
 
 fn is_usable_rtt_status(status: u16) -> bool {
@@ -2790,69 +2790,53 @@ impl From<String> for RttProbeError {
   }
 }
 
-async fn read_rtt_http_head(stream: &mut tokio::net::TcpStream) -> Result<String, String> {
-  use tokio::io::AsyncReadExt;
-
-  let mut buf = Vec::with_capacity(512);
-  let mut chunk = [0u8; 512];
-  loop {
-    let n = stream
-      .read(&mut chunk)
-      .await
-      .map_err(|_| "节点不可用：连接被服务器中断或拒绝".to_string())?;
-    if n == 0 {
-      return Err("节点不可用：连接被服务器中断或拒绝".to_string());
-    }
-    buf.extend_from_slice(&chunk[..n]);
-    if buf.windows(4).any(|w| w == b"\r\n\r\n") {
-      return Ok(String::from_utf8_lossy(&buf).into_owned());
-    }
-    if buf.len() > 16 * 1024 {
-      return Err("节点不可用：响应异常".to_string());
-    }
-  }
-}
-
 /// 经本地代理入口逐个尝试多个测试站点，每个站点使用一次独立连接。
-/// 这样不会把站点封锁、目标站关闭长连接或单次响应异常误判成节点不可用。
+/// 通过 HTTPS/443 验证实际浏览器可用的隧道，避免只支持 HTTPS 的节点被 HTTP/80 误判。
 pub(crate) async fn measure_tunnel_rtt_with_status(
   proxy_port: u16,
   total_timeout: Duration,
 ) -> Result<TunnelRttProbeResult, String> {
+  measure_tunnel_rtt_with_targets(proxy_port, total_timeout, RTT_TEST_TARGETS).await
+}
+
+async fn measure_tunnel_rtt_with_targets(
+  proxy_port: u16,
+  total_timeout: Duration,
+  targets: &[(&str, &str)],
+) -> Result<TunnelRttProbeResult, String> {
+  let proxy = reqwest::Proxy::http(format!("http://127.0.0.1:{proxy_port}"))
+    .map_err(|e| format!("测速代理地址无效: {e}"))?;
+  let client = reqwest::Client::builder()
+    .proxy(proxy)
+    .redirect(reqwest::redirect::Policy::none())
+    .connect_timeout(total_timeout)
+    .timeout(total_timeout)
+    .user_agent("AgentMe proxy health check")
+    .build()
+    .map_err(|e| format!("初始化测速客户端失败: {e}"))?;
+
   async fn probe_target(
-    proxy_port: u16,
+    client: &reqwest::Client,
     host: &str,
     path: &str,
   ) -> Result<u64, RttProbeError> {
-    use tokio::io::AsyncWriteExt;
-
-    let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", proxy_port))
-      .await
-      .map_err(|e| format!("测速请求失败: {e}"))?;
-    let _ = stream.set_nodelay(true);
-    let connect = format!("CONNECT {host}:80 HTTP/1.1\r\nHost: {host}:80\r\n\r\n");
-    stream
-      .write_all(connect.as_bytes())
-      .await
-      .map_err(|e| format!("测速请求失败: {e}"))?;
-    let head = read_rtt_http_head(&mut stream).await?;
-    if !head.split_whitespace().nth(1).is_some_and(|code| code == "200") {
-      return Err(RttProbeError::Message("节点不可用：代理拒绝建立隧道".to_string()));
-    }
+    let target = format!("{host}{path}");
     let started = Instant::now();
-    let request = format!(
-      "HEAD {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"
-    );
-    stream
-      .write_all(request.as_bytes())
+    let response = client
+      .get(&target)
+      .header(reqwest::header::RANGE, "bytes=0-0")
+      .header(reqwest::header::CONNECTION, "close")
+      .send()
       .await
-      .map_err(|_| "节点不可用：连接被服务器中断或拒绝".to_string())?;
-    let response = read_rtt_http_head(&mut stream).await?;
-    let status = response
-      .split_whitespace()
-      .nth(1)
-      .and_then(|code| code.parse::<u16>().ok())
-      .ok_or_else(|| "节点不可用：响应异常".to_string())?;
+      .map_err(|err| {
+        if err.is_timeout() {
+          "节点连接超时".to_string()
+        } else {
+          "节点不可用：连接被服务器中断或拒绝".to_string()
+        }
+      })?;
+    let status = response.status().as_u16();
+    let _ = response.bytes().await;
     let latency_ms = (started.elapsed().as_millis() as u64).max(1);
     if is_target_access_restriction_status(status) {
       return Err(RttProbeError::TargetBlocked { status, latency_ms });
@@ -2867,12 +2851,12 @@ pub(crate) async fn measure_tunnel_rtt_with_status(
 
   let probe = async move {
     let mut first_error = None;
-    let mut blocked_results = Vec::with_capacity(RTT_TEST_TARGETS.len());
+    let mut blocked_results = Vec::with_capacity(targets.len());
     let per_target_timeout = total_timeout
-      .checked_div(RTT_TEST_TARGETS.len() as u32)
+      .checked_div(targets.len() as u32)
       .unwrap_or(total_timeout);
-    for (host, path) in RTT_TEST_TARGETS {
-      match tokio::time::timeout(per_target_timeout, probe_target(proxy_port, host, path)).await {
+    for (host, path) in targets {
+      match tokio::time::timeout(per_target_timeout, probe_target(&client, host, path)).await {
         Ok(Ok(ms)) => {
           return Ok(TunnelRttProbeResult {
             latency_ms: ms,
@@ -2898,7 +2882,7 @@ pub(crate) async fn measure_tunnel_rtt_with_status(
         }
       }
     }
-    if blocked_results.len() == RTT_TEST_TARGETS.len() {
+    if blocked_results.len() == targets.len() {
       let (status, latency_ms) = blocked_results
         .into_iter()
         .min_by_key(|(_, ms)| *ms)
@@ -4852,6 +4836,15 @@ proxies:
   }
 
   #[test]
+  fn rtt_targets_use_https_port_443() {
+    for (host, path) in RTT_TEST_TARGETS {
+      let target = Url::parse(&format!("{host}{path}")).expect("valid RTT target URL");
+      assert_eq!(target.scheme(), "https");
+      assert_eq!(target.port_or_known_default(), Some(443));
+    }
+  }
+
+  #[test]
   fn rtt_test_inbounds_route_each_port_to_its_node() {
     let a = make_node("ss", "a".to_string(), "a.example.com".to_string(), 1, json!({"type": "shadowsocks"}));
     let b = make_node("ss", "b".to_string(), "b.example.com".to_string(), 2, json!({"type": "shadowsocks"}));
@@ -4866,46 +4859,39 @@ proxies:
     assert_eq!(cfg["outbounds"][1]["tag"], "out_1");
   }
 
-  /// 本地假代理：先答应 CONNECT，再按要求处理后续请求，用来验证测速只计纯往返。
+  const TEST_RTT_TARGETS: &[(&str, &str)] = &[
+    ("http://rtt-test-1.invalid", "/generate_204"),
+    ("http://rtt-test-2.invalid", "/generate_204"),
+    ("http://rtt-test-3.invalid", "/"),
+  ];
+
+  /// 本地假 HTTP 代理，用来验证测速的状态、超时和往返计时。
   async fn spawn_fake_tunnel_proxy(mode: &'static str) -> u16 {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let port = listener.local_addr().unwrap().port();
     tokio::spawn(async move {
-      let (mut sock, _) = listener.accept().await.unwrap();
-      let mut buf = vec![0u8; 1024];
-      let mut pending = Vec::new();
-      loop {
-        let n = sock.read(&mut buf).await.unwrap_or(0);
-        if n == 0 {
-          return;
-        }
-        pending.extend_from_slice(&buf[..n]);
-        if pending.windows(4).any(|w| w == b"\r\n\r\n") {
-          break;
-        }
-      }
-      pending.clear();
-      if mode == "silent" {
-        tokio::time::sleep(Duration::from_secs(5)).await;
-        return;
-      }
-      sock.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n").await.unwrap();
-      if mode == "drop" {
-        return;
-      }
-      for _ in 0..3 {
+      for _ in 0..TEST_RTT_TARGETS.len() {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let mut buf = vec![0u8; 1024];
+        let mut pending = Vec::new();
         loop {
           let n = sock.read(&mut buf).await.unwrap_or(0);
           if n == 0 {
-            return;
+            break;
           }
           pending.extend_from_slice(&buf[..n]);
           if pending.windows(4).any(|w| w == b"\r\n\r\n") {
             break;
           }
         }
-        pending.clear();
+        if mode == "silent" {
+          tokio::time::sleep(Duration::from_secs(5)).await;
+          continue;
+        }
+        if mode == "drop" {
+          continue;
+        }
         tokio::time::sleep(Duration::from_millis(40)).await;
         let response = if mode == "blocked" {
           b"HTTP/1.1 403 Forbidden\r\n\r\n".as_slice()
@@ -4918,50 +4904,10 @@ proxies:
     port
   }
 
-  async fn spawn_fake_blocked_tunnel_proxy() -> u16 {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    tokio::spawn(async move {
-      for _ in 0..RTT_TEST_TARGETS.len() {
-        let (mut sock, _) = listener.accept().await.unwrap();
-        let mut buf = [0u8; 1024];
-        let mut pending = Vec::new();
-        loop {
-          let n = sock.read(&mut buf).await.unwrap_or(0);
-          if n == 0 {
-            break;
-          }
-          pending.extend_from_slice(&buf[..n]);
-          if pending.windows(4).any(|w| w == b"\r\n\r\n") {
-            break;
-          }
-        }
-        sock
-          .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
-          .await
-          .unwrap();
-        pending.clear();
-        loop {
-          let n = sock.read(&mut buf).await.unwrap_or(0);
-          if n == 0 {
-            break;
-          }
-          pending.extend_from_slice(&buf[..n]);
-          if pending.windows(4).any(|w| w == b"\r\n\r\n") {
-            sock.write_all(b"HTTP/1.1 403 Forbidden\r\n\r\n").await.unwrap();
-            break;
-          }
-        }
-      }
-    });
-    port
-  }
-
   #[tokio::test]
   async fn tunnel_rtt_measures_round_trip_on_open_connection() {
     let port = spawn_fake_tunnel_proxy("ok").await;
-    let result = measure_tunnel_rtt_with_status(port, Duration::from_secs(3))
+    let result = measure_tunnel_rtt_with_targets(port, Duration::from_secs(3), TEST_RTT_TARGETS)
       .await
       .expect("rtt");
     assert!((40..400).contains(&result.latency_ms), "rtt {}ms", result.latency_ms);
@@ -4971,7 +4917,7 @@ proxies:
   #[tokio::test]
   async fn tunnel_rtt_reports_dropped_connection() {
     let port = spawn_fake_tunnel_proxy("drop").await;
-    let err = measure_tunnel_rtt_with_status(port, Duration::from_secs(3))
+    let err = measure_tunnel_rtt_with_targets(port, Duration::from_secs(3), TEST_RTT_TARGETS)
       .await
       .unwrap_err();
     assert!(err.contains("中断或拒绝"), "{err}");
@@ -4980,7 +4926,7 @@ proxies:
   #[tokio::test]
   async fn tunnel_rtt_reports_timeout() {
     let port = spawn_fake_tunnel_proxy("silent").await;
-    let err = measure_tunnel_rtt_with_status(port, Duration::from_millis(300))
+    let err = measure_tunnel_rtt_with_targets(port, Duration::from_millis(300), TEST_RTT_TARGETS)
       .await
       .unwrap_err();
     assert_eq!(err, "节点连接超时");
@@ -4988,8 +4934,8 @@ proxies:
 
   #[tokio::test]
   async fn tunnel_rtt_marks_all_target_restrictions_without_marking_node_healthy() {
-    let port = spawn_fake_blocked_tunnel_proxy().await;
-    let result = measure_tunnel_rtt_with_status(port, Duration::from_secs(3))
+    let port = spawn_fake_tunnel_proxy("blocked").await;
+    let result = measure_tunnel_rtt_with_targets(port, Duration::from_secs(3), TEST_RTT_TARGETS)
       .await
       .expect("target restriction result");
     assert!(result.target_blocked);

@@ -11,6 +11,14 @@ compatibility_date = "2026-01-01"
 name = "RELAY_DROPS"
 class_name = "RelayDropDO"
 
+[[durable_objects.bindings]]
+name = "RELAY_LIMITER"
+class_name = "RelayRateLimitDO"
+
 [[migrations]]
 tag = "v1"
 new_sqlite_classes = ["RelayDropDO"]
+
+[[migrations]]
+tag = "v2"
+new_sqlite_classes = ["RelayRateLimitDO"]

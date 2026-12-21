@@ -896,3 +896,89 @@ async fn pairing_member_identity_and_late_dispatched_result() {
 
   let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn browser_pairing_rejects_policy_escalation_and_keeps_primary_member() {
+  let (base, dir) = spawn_test_server(RegisterMode::FirstOnly, None).await;
+  let http = reqwest::Client::new();
+
+  let reg: Value = http
+    .post(format!("{base}/v1/auth/register"))
+    .json(&json!({ "username": "pair-policy", "password": "password123" }))
+    .send()
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+  let sync_token = reg["accessToken"].as_str().unwrap().to_string();
+  let device_key = format!("dev_{}", Uuid::new_v4().simple());
+  let primary_key = format!("muse_{}", Uuid::new_v4().simple());
+  let member_key = format!("muse_{}", Uuid::new_v4().simple());
+  let primary_account = Uuid::new_v4().to_string();
+  let member_account = Uuid::new_v4().to_string();
+
+  let duplicate = http
+    .post(format!("{base}/v1/browser/device/register"))
+    .bearer_auth(&sync_token)
+    .json(&json!({
+      "deviceKey": device_key,
+      "museKey": primary_key,
+      "readOnly": true,
+      "background": false,
+      "members": [{ "account": member_account, "museKey": primary_key }]
+    }))
+    .send()
+    .await
+    .unwrap();
+  assert_eq!(duplicate.status().as_u16(), 400);
+
+  let registered = http
+    .post(format!("{base}/v1/browser/device/register"))
+    .bearer_auth(&sync_token)
+    .json(&json!({
+      "deviceKey": device_key,
+      "museKey": primary_key,
+      "readOnly": true,
+      "background": false,
+      "members": [{ "account": member_account, "museKey": member_key }]
+    }))
+    .send()
+    .await
+    .unwrap();
+  assert_eq!(registered.status().as_u16(), 200);
+
+  let lease = Uuid::new_v4().to_string();
+  let escalated = http
+    .post(format!("{base}/browser/device/start"))
+    .bearer_auth(&device_key)
+    .json(&json!({
+      "lease": lease,
+      "account": primary_account,
+      "background": true,
+      "readOnly": false
+    }))
+    .send()
+    .await
+    .unwrap();
+  assert_eq!(escalated.status().as_u16(), 403);
+
+  let start: Value = http
+    .post(format!("{base}/browser/device/start"))
+    .bearer_auth(&device_key)
+    .json(&json!({
+      "lease": lease,
+      "account": primary_account,
+      "background": false,
+      "readOnly": true
+    }))
+    .send()
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+  assert_eq!(start["members"], json!([primary_account, member_account]));
+
+  let _ = std::fs::remove_dir_all(&dir);
+}

@@ -287,10 +287,11 @@ pub async fn register_browser_device_handler(
       "deviceKey 与 museKey 须为不同的 32~160 位 URL 安全密钥",
     );
   }
+  let muse_hash = sha256_hex(muse_k.as_bytes());
   let mut member_rows: Vec<(String, String)> = Vec::new();
   if let Some(ref members) = body.members {
     let mut seen_accounts = HashSet::new();
-    let mut seen_hashes = HashSet::new();
+    let mut seen_hashes = HashSet::from([muse_hash.clone()]);
     for m in members {
       let Some(acc) = valid_caller_token(&m.account) else {
         return json_error(StatusCode::BAD_REQUEST, "invalid_member", "成员账号标识格式无效");
@@ -319,7 +320,6 @@ pub async fn register_browser_device_handler(
     }
   }
   let dev_hash = sha256_hex(dev_k.as_bytes());
-  let muse_hash = sha256_hex(muse_k.as_bytes());
   let now = now_ms() as i64;
   {
     let Ok(conn) = state.db.lock() else {
@@ -523,21 +523,38 @@ pub async fn device_start_handler(
     .and_then(Value::as_str)
     .unwrap_or(&pairing.user_id)
     .to_string();
-  let background = body
+  let requested_background = body
     .get("background")
     .and_then(Value::as_bool)
     .unwrap_or(pairing.background);
-  let read_only = body
+  let requested_read_only = body
     .get("readOnly")
     .and_then(Value::as_bool)
     .unwrap_or(pairing.read_only);
+  if requested_background && !pairing.background {
+    return json_error(
+      StatusCode::FORBIDDEN,
+      "pairing_policy",
+      "当前浏览器配对未授权后台共享",
+    );
+  }
+  if !requested_read_only && pairing.read_only {
+    return json_error(
+      StatusCode::FORBIDDEN,
+      "pairing_policy",
+      "当前浏览器配对仅允许只读操作",
+    );
+  }
+  let background = requested_background;
+  let read_only = requested_read_only;
   let now = now_ms();
   let registered = registered_member_accounts(&state, &pairing.user_id);
-  let members = if registered.is_empty() {
-    vec![host_account.clone()]
-  } else {
-    registered
-  };
+  let mut members = registered;
+  if members.is_empty() {
+    members.push(host_account.clone());
+  } else if !members.iter().any(|account| account == &host_account) {
+    members.insert(0, host_account.clone());
+  }
   let mut guard = state.browser_relay.slots.lock().await;
   start_or_replace_slot(
     &mut guard,

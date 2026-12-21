@@ -672,20 +672,28 @@ async function collectDomSnapshot(tab, opts = {}) {
   let screenshotMime = null;
   if (opts.includeScreenshot) {
     try {
-      await chrome.scripting.executeScript({
-        target: { tabId: tab.id },
-        func: () => window.__diehaoBridge?.setRedaction?.(true),
-      });
-      await delay(40);
-      const dataUrl = await chrome.tabs.captureVisibleTab(tab.windowId, {
-        format: "jpeg",
-        quality: 68,
-      });
-      if (typeof dataUrl === "string" && dataUrl.startsWith("data:")) {
-        const comma = dataUrl.indexOf(",");
-        if (comma > 0) {
-          screenshotMime = "image/jpeg";
-          screenshotBase64 = dataUrl.slice(comma + 1);
+      const activeTabs = await chrome.tabs.query({ active: true, windowId: tab.windowId });
+      if (activeTabs?.[0]?.id === tab.id) {
+        await chrome.scripting.executeScript({
+          target: { tabId: tab.id },
+          func: () => window.__diehaoBridge?.setRedaction?.(true),
+        });
+        await delay(40);
+        const dataUrl = await chrome.tabs.captureVisibleTab(tab.windowId, {
+          format: "jpeg",
+          quality: 68,
+        });
+        const activeAfterCapture = await chrome.tabs.query({ active: true, windowId: tab.windowId });
+        if (
+          activeAfterCapture?.[0]?.id === tab.id &&
+          typeof dataUrl === "string" &&
+          dataUrl.startsWith("data:")
+        ) {
+          const comma = dataUrl.indexOf(",");
+          if (comma > 0) {
+            screenshotMime = "image/jpeg";
+            screenshotBase64 = dataUrl.slice(comma + 1);
+          }
         }
       }
     } catch {
@@ -722,7 +730,7 @@ async function collectTabSnapshot(tabId, opts = {}) {
     );
   }
 
-  const preferCdp = Boolean(opts.preferCdp) && !takeoverPaused;
+  const preferCdp = (Boolean(opts.preferCdp) || Boolean(opts.includeScreenshot)) && !takeoverPaused;
   let snapshot = null;
   if (preferCdp && self.DiehaoCdpEngine) {
     try {

@@ -5,6 +5,8 @@ const MAX_EVENTS_BATCH = 200;
 const MAX_EVENT_CIPHERTEXT_BYTES = 2 * 1024 * 1024;
 const SHA256_HEX_RE = /^[a-f0-9]{64}$/;
 const USERNAME_RE = /^[a-z0-9._@-]{3,64}$/;
+const BROWSER_SHARE_IDLE_MS = 35_000;
+const BROWSER_JOB_TOMBSTONE_MS = 300_000;
 
 const CORS_HEADERS = {
   "Access-Control-Allow-Origin": "*",
@@ -194,6 +196,7 @@ export class SyncHubDO {
     this.sql = ctx.storage.sql;
     this.schemaReady = false;
     this.browserShares = new Map();
+    this.browserSharesLoaded = false;
   }
 
   ensureSchema() {
@@ -280,6 +283,34 @@ export class SyncHubDO {
         updated_at_ms INTEGER NOT NULL,
         PRIMARY KEY(user_id, member_account)
       );
+
+      CREATE TABLE IF NOT EXISTS browser_share_slots (
+        user_id TEXT PRIMARY KEY,
+        lease_id TEXT NOT NULL,
+        host_account TEXT NOT NULL,
+        background INTEGER NOT NULL,
+        read_only INTEGER NOT NULL,
+        last_seen_ms INTEGER NOT NULL,
+        updated_at_ms INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS browser_share_jobs (
+        user_id TEXT NOT NULL,
+        job_id TEXT NOT NULL,
+        rpc_key TEXT NOT NULL,
+        job_json TEXT NOT NULL,
+        state TEXT NOT NULL,
+        created_at_ms INTEGER NOT NULL,
+        updated_at_ms INTEGER NOT NULL,
+        timed_out_at_ms INTEGER,
+        result_is_error INTEGER,
+        result_text TEXT,
+        PRIMARY KEY(user_id, job_id),
+        UNIQUE(user_id, rpc_key)
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_browser_share_jobs_state
+        ON browser_share_jobs(user_id, state, updated_at_ms);
     `);
     this.schemaReady = true;
   }
@@ -397,6 +428,7 @@ export class SyncHubDO {
 
   async fetch(request) {
     this.ensureSchema();
+    await this.restoreBrowserShares();
 
     if (request.method === "OPTIONS") {
       return new Response(null, { status: 204, headers: BASE_HEADERS });
@@ -954,10 +986,11 @@ export class SyncHubDO {
       if (!keyOk(devKey) || !keyOk(museKey) || constantTimeEqualText(devKey, museKey)) {
         return jsonError(400, "invalid_keys", "deviceKey 与 museKey 须为不同的 32~160 位 URL 安全密钥");
       }
+      const museHash = await sha256HexText(museKey);
       const memberRows = [];
       if (Array.isArray(parsed.data.members)) {
         const seenAcc = new Set();
-        const seenKeys = new Set();
+        const seenKeys = new Set([museHash]);
         for (const m of parsed.data.members) {
           const acc = m && typeof m.account === "string" ? m.account.trim() : "";
           const mk = m && typeof m.museKey === "string" ? m.museKey.trim() : "";
@@ -985,7 +1018,6 @@ export class SyncHubDO {
       const readOnly = parsed.data.readOnly !== false;
       const background = parsed.data.background !== false;
       const devHash = await sha256HexText(devKey);
-      const museHash = await sha256HexText(museKey);
       const allHashes = [devHash, museHash, ...memberRows.map((m) => m.museHash)];
       for (const h of allHashes) {
         const c1 = this.sql
@@ -1039,6 +1071,7 @@ export class SyncHubDO {
         this.closeBrowserShareSlot(prevSlot);
         this.browserShares.delete(auth.userId);
       }
+      this.deletePersistedBrowserShare(auth.userId);
       return jsonResp(200, { ok: true, readOnly, background });
     }
 
@@ -1055,13 +1088,153 @@ export class SyncHubDO {
     return jsonError(404, "not_found", "未知接口路径");
   }
 
+  async restoreBrowserShares() {
+    if (this.browserSharesLoaded) return;
+    this.ensureSchema();
+    const now = Date.now();
+    const rows = this.sql
+      .exec(
+        "SELECT user_id, lease_id, host_account, background, read_only, last_seen_ms FROM browser_share_slots"
+      )
+      .toArray();
+    for (const row of rows) {
+      const userId = String(row.user_id);
+      const lastSeenMs = Number(row.last_seen_ms || 0);
+      if (!Number.isFinite(lastSeenMs) || now - lastSeenMs > BROWSER_SHARE_IDLE_MS) {
+        this.deletePersistedBrowserShare(userId);
+        continue;
+      }
+      const slot = {
+        userId,
+        leaseId: String(row.lease_id),
+        hostAccount: String(row.host_account),
+        background: Number(row.background) !== 0,
+        readOnly: Number(row.read_only) !== 0,
+        lastSeenMs,
+        inFlight: new Map(),
+        queue: [],
+        pollResolve: null,
+        pollJobsOnly: false,
+        restored: true,
+      };
+      const jobs = this.sql
+        .exec(
+          "SELECT job_id, rpc_key, job_json, state, timed_out_at_ms, updated_at_ms FROM browser_share_jobs WHERE user_id = ? ORDER BY created_at_ms ASC",
+          userId
+        )
+        .toArray();
+      for (const rowJob of jobs) {
+        if (rowJob.state === "queued" || rowJob.state === "done") {
+          // A request body or result may contain page text or user input. Do not
+          // replay or retain it after a Durable Object restart.
+          this.deletePersistedBrowserJob({ userId }, rowJob.job_id);
+          continue;
+        }
+        let job;
+        try {
+          job = JSON.parse(String(rowJob.job_json));
+        } catch {
+          this.sql.exec("DELETE FROM browser_share_jobs WHERE user_id = ? AND job_id = ?", userId, rowJob.job_id);
+          continue;
+        }
+        if (!job || typeof job !== "object" || String(job.id) !== String(rowJob.job_id)) {
+          this.sql.exec("DELETE FROM browser_share_jobs WHERE user_id = ? AND job_id = ?", userId, rowJob.job_id);
+          continue;
+        }
+        const safeJob = {
+          id: String(job.id),
+          action: typeof job.action === "string" ? job.action : "",
+          account: typeof job.account === "string" ? job.account : "",
+          args: {},
+        };
+        this.sql.exec(
+          "UPDATE browser_share_jobs SET rpc_key = ?, job_json = ?, result_is_error = NULL, result_text = NULL WHERE user_id = ? AND job_id = ?",
+          safeJob.id,
+          JSON.stringify(safeJob),
+          userId,
+          rowJob.job_id
+        );
+        if (rowJob.state === "inflight" || rowJob.state === "timed_out") {
+          slot.inFlight.set(String(rowJob.job_id), {
+            job: safeJob,
+            rpcKey: null,
+            resolve: null,
+            timedOutAtMs:
+              rowJob.state === "timed_out" && rowJob.timed_out_at_ms != null
+                ? Number(rowJob.timed_out_at_ms)
+                : now,
+            restored: true,
+          });
+        } else {
+          this.deletePersistedBrowserJob({ userId }, rowJob.job_id);
+        }
+      }
+      this.browserShares.set(userId, slot);
+    }
+    this.browserSharesLoaded = true;
+  }
+
+  persistBrowserShareSlot(slot) {
+    if (!slot || !slot.userId) return;
+    this.sql.exec(
+      `INSERT OR REPLACE INTO browser_share_slots
+       (user_id, lease_id, host_account, background, read_only, last_seen_ms, updated_at_ms)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      slot.userId,
+      slot.leaseId,
+      slot.hostAccount,
+      slot.background ? 1 : 0,
+      slot.readOnly ? 1 : 0,
+      slot.lastSeenMs,
+      Date.now()
+    );
+  }
+
+  deletePersistedBrowserShare(userId) {
+    this.ctx.storage.transactionSync(() => {
+      this.sql.exec("DELETE FROM browser_share_jobs WHERE user_id = ?", userId);
+      this.sql.exec("DELETE FROM browser_share_slots WHERE user_id = ?", userId);
+    });
+  }
+
+  persistBrowserJob(slot, call, state, extra = {}) {
+    if (!slot?.userId || !this.sql || !call?.job) return;
+    const persistedJob = {
+      id: String(call.job.id),
+      action: typeof call.job.action === "string" ? call.job.action : "",
+      account: typeof call.job.account === "string" ? call.job.account : "",
+      args: {},
+    };
+    this.sql.exec(
+      `INSERT OR REPLACE INTO browser_share_jobs
+       (user_id, job_id, rpc_key, job_json, state, created_at_ms, updated_at_ms, timed_out_at_ms, result_is_error, result_text)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      slot.userId,
+      call.job.id,
+      call.rpcKey || call.job.id,
+      JSON.stringify(persistedJob),
+      state,
+      call.createdAtMs || Date.now(),
+      Date.now(),
+      extra.timedOutAtMs ?? null,
+      null,
+      null
+    );
+  }
+
+  deletePersistedBrowserJob(slot, jobId) {
+    if (!slot?.userId || !jobId) return;
+    this.sql.exec("DELETE FROM browser_share_jobs WHERE user_id = ? AND job_id = ?", slot.userId, jobId);
+  }
+
   pruneBrowserInFlight(slot, now = Date.now()) {
     if (!slot || !slot.inFlight) return;
     const tombstones = [];
     for (const [id, entry] of slot.inFlight.entries()) {
       if (entry.timedOutAtMs != null) {
-        if (now - entry.timedOutAtMs > 300_000) {
+        if (now - entry.timedOutAtMs > BROWSER_JOB_TOMBSTONE_MS) {
           slot.inFlight.delete(id);
+          this.deletePersistedBrowserJob(slot, id);
         } else {
           tombstones.push([id, entry.timedOutAtMs]);
         }
@@ -1071,7 +1244,9 @@ export class SyncHubDO {
       tombstones.sort((a, b) => a[1] - b[1]);
       const excess = tombstones.length - 128;
       for (let i = 0; i < excess; i += 1) {
-        slot.inFlight.delete(tombstones[i][0]);
+        const jobId = tombstones[i][0];
+        slot.inFlight.delete(jobId);
+        this.deletePersistedBrowserJob(slot, jobId);
       }
     }
   }
@@ -1088,7 +1263,10 @@ export class SyncHubDO {
       slot.inFlight.clear();
     }
     while (slot.queue.length > 0) {
-      slot.queue.shift().resolve({ isError: true, text: msg });
+      const call = slot.queue.shift();
+      if (typeof call?.resolve === "function") {
+        call.resolve({ isError: true, text: msg });
+      }
     }
     if (slot.pollResolve) {
       slot.pollResolve([]);
@@ -1108,7 +1286,10 @@ export class SyncHubDO {
       const cost = size + (batch.length ? 1 : jobsOnly ? 0 : size);
       if (bytes + cost > 32 * 1024) {
         if (batch.length) break;
-        call.resolve({ isError: true, text: "Browser command exceeds the device response limit." });
+        if (typeof call.resolve === "function") {
+          call.resolve({ isError: true, text: "Browser command exceeds the device response limit." });
+        }
+        this.deletePersistedBrowserJob(slot, call.job.id);
         taken++;
         continue;
       }
@@ -1116,9 +1297,12 @@ export class SyncHubDO {
       taken++;
       slot.inFlight.set(call.job.id, {
         job: call.job,
+        rpcKey: call.rpcKey,
         resolve: call.resolve,
         timedOutAtMs: null,
+        restored: call.restored === true,
       });
+      this.persistBrowserJob(slot, call, "inflight");
       batch.push(call.job);
     }
     slot.queue.splice(0, taken);
@@ -1131,6 +1315,38 @@ export class SyncHubDO {
       slot.pollResolve = null;
       resolve(this.drainQueuedBrowserJobs(slot, slot.pollJobsOnly));
     }
+  }
+
+  waitForBrowserJob(slot, call, timeoutMs) {
+    return new Promise((resolve) => {
+      let settled = false;
+      const finish = (outcome) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(outcome);
+      };
+      const timer = setTimeout(() => {
+        const idx = slot.queue.indexOf(call);
+        if (idx >= 0) {
+          slot.queue.splice(idx, 1);
+          this.deletePersistedBrowserJob(slot, call.job.id);
+        } else {
+          const inflightEntry = slot.inFlight.get(call.job.id);
+          if (inflightEntry) {
+            inflightEntry.resolve = null;
+            inflightEntry.timedOutAtMs = Date.now();
+            this.persistBrowserJob(slot, inflightEntry, "timed_out", {
+              timedOutAtMs: inflightEntry.timedOutAtMs,
+            });
+          }
+        }
+        this.pruneBrowserInFlight(slot, Date.now());
+        finish({ isError: true, text: "Call timed out. Read the tab before retrying." });
+      }, timeoutMs);
+      call.resolve = finish;
+      call.timer = timer;
+    });
   }
 
   async handleBrowserRelayRequest(request, path, method) {
@@ -1200,9 +1416,10 @@ export class SyncHubDO {
     const body = parsed.data;
     const now = Date.now();
     const existing = this.browserShares.get(pairing.userId);
-    if (existing && now - existing.lastSeenMs > 35_000) {
+    if (existing && now - existing.lastSeenMs > BROWSER_SHARE_IDLE_MS) {
       this.closeBrowserShareSlot(existing);
       this.browserShares.delete(pairing.userId);
+      this.deletePersistedBrowserShare(pairing.userId);
     }
 
     if (isDevice) {
@@ -1211,18 +1428,30 @@ export class SyncHubDO {
         return jsonError(400, "invalid_lease", "缺少有效的 lease");
       }
       if (path === "/browser/device/start") {
+        const requestedBackground =
+          typeof body.background === "boolean" ? body.background : pairing.background;
+        const requestedReadOnly =
+          typeof body.readOnly === "boolean" ? body.readOnly : pairing.readOnly;
+        if (requestedBackground && !pairing.background) {
+          return jsonError(403, "pairing_policy", "当前浏览器配对未授权后台共享");
+        }
+        if (!requestedReadOnly && pairing.readOnly) {
+          return jsonError(403, "pairing_policy", "当前浏览器配对仅允许只读操作");
+        }
         const prev = this.browserShares.get(pairing.userId);
         if (prev && prev.leaseId !== lease) {
           this.closeBrowserShareSlot(prev);
           this.browserShares.delete(pairing.userId);
+          this.deletePersistedBrowserShare(pairing.userId);
         }
         let slot = this.browserShares.get(pairing.userId);
         if (!slot) {
           slot = {
+            userId: pairing.userId,
             leaseId: lease,
             hostAccount: typeof body.account === "string" ? body.account : pairing.userId,
-            background: typeof body.background === "boolean" ? body.background : pairing.background,
-            readOnly: typeof body.readOnly === "boolean" ? body.readOnly : pairing.readOnly,
+            background: requestedBackground,
+            readOnly: requestedReadOnly,
             lastSeenMs: now,
             inFlight: new Map(),
             queue: [],
@@ -1230,11 +1459,12 @@ export class SyncHubDO {
           };
         } else {
           if (typeof body.account === "string") slot.hostAccount = body.account;
-          if (typeof body.background === "boolean") slot.background = body.background;
-          if (typeof body.readOnly === "boolean") slot.readOnly = body.readOnly;
+          slot.background = requestedBackground;
+          slot.readOnly = requestedReadOnly;
         }
         slot.lastSeenMs = now;
         this.browserShares.set(pairing.userId, slot);
+        this.persistBrowserShareSlot(slot);
         const regMembers = this.sql
           .exec(
             "SELECT member_account FROM browser_pairing_members WHERE user_id = ? ORDER BY updated_at_ms ASC, member_account ASC",
@@ -1242,9 +1472,15 @@ export class SyncHubDO {
           )
           .toArray()
           .map((r) => String(r.member_account));
+        const members = regMembers.slice();
+        if (members.length === 0) {
+          members.push(slot.hostAccount);
+        } else if (!members.includes(slot.hostAccount)) {
+          members.unshift(slot.hostAccount);
+        }
         return jsonResp(200, {
           ok: true,
-          members: regMembers.length > 0 ? regMembers : [slot.hostAccount],
+          members,
         });
       }
       const slot = this.browserShares.get(pairing.userId);
@@ -1255,9 +1491,11 @@ export class SyncHubDO {
       if (path === "/browser/device/stop") {
         this.browserShares.delete(pairing.userId);
         this.closeBrowserShareSlot(slot);
+        this.deletePersistedBrowserShare(pairing.userId);
         return jsonResp(200, { ok: true });
       }
       if (path === "/browser/device/poll") {
+        this.persistBrowserShareSlot(slot);
         if (slot.pollResolve) return jsonResp(409, { error: "poll_conflict" });
         if (request.signal?.aborted) {
           return jsonResp(200, body.jobsOnly === true ? { jobs: [] } : { jobs: [], job: null });
@@ -1302,10 +1540,12 @@ export class SyncHubDO {
         const finished = slot.inFlight.get(body.id);
         slot.inFlight.delete(body.id);
         if (typeof finished.resolve === "function") {
+          this.deletePersistedBrowserJob(slot, body.id);
           finished.resolve({ isError: body.isError, text: body.text });
           this.wakeBrowserShareSlot(slot);
           return jsonResp(200, { ok: true });
         }
+        this.deletePersistedBrowserJob(slot, body.id);
         this.wakeBrowserShareSlot(slot);
         return jsonResp(200, { ok: true, late: true });
       }
@@ -1431,31 +1671,17 @@ export class SyncHubDO {
       };
       const envTimeout = Number(this.env?.MCP_CALL_TIMEOUT_MS);
       const callTimeoutMs = Number.isFinite(envTimeout) && envTimeout >= 20 ? envTimeout : 20_000;
-      const outcome = await new Promise((resolve) => {
-        const timer = setTimeout(() => {
-          const idx = liveSlot.queue.indexOf(call);
-          if (idx >= 0) {
-            liveSlot.queue.splice(idx, 1);
-          } else {
-            const inflightEntry = liveSlot.inFlight.get(job.id);
-            if (inflightEntry) {
-              inflightEntry.resolve = null;
-              inflightEntry.timedOutAtMs = Date.now();
-            }
-          }
-          this.pruneBrowserInFlight(liveSlot, Date.now());
-          resolve({ isError: true, text: "Call timed out. Read the tab before retrying." });
-        }, callTimeoutMs);
-        const call = {
-          job,
-          resolve: (res) => {
-            clearTimeout(timer);
-            resolve(res);
-          },
-        };
-        liveSlot.queue.push(call);
-        this.wakeBrowserShareSlot(liveSlot);
-      });
+      const call = {
+        job,
+        rpcKey: job.id,
+        createdAtMs: Date.now(),
+        resolve: null,
+      };
+      liveSlot.queue.push(call);
+      this.persistBrowserJob(liveSlot, call, "queued");
+      const outcomePromise = this.waitForBrowserJob(liveSlot, call, callTimeoutMs);
+      this.wakeBrowserShareSlot(liveSlot);
+      const outcome = await outcomePromise;
       return reply({ content: [{ type: "text", text: outcome.text }], isError: outcome.isError });
     }
     return rpcErr(-32601, "Method not found");

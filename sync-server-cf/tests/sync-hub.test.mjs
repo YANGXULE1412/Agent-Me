@@ -168,7 +168,12 @@ function createMockHarness(envOverrides = {}) {
     };
   }
 
-  return { req, openWs, db };
+  function restartHub() {
+    hub = new SyncHubDO(ctx, env);
+    return hub;
+  }
+
+  return { req, openWs, db, restartHub };
 }
 
 test("first_only lock, login, devices, chunked snapshot, events, ws broadcast, and blobs", async () => {
@@ -523,6 +528,156 @@ test("browser relay batches parallel caller jobs and resolves out of order", asy
   assert.equal(stop.status, 200);
 });
 
+test("browser share lease survives a Durable Object restart without persisting command contents", async () => {
+  const { req, restartHub, db } = createMockHarness({
+    ALLOW_REGISTER: "first_only",
+    MCP_CALL_TIMEOUT_MS: 60,
+  });
+  const u1 = await (
+    await req("POST", "/v1/auth/register", {
+      json: { username: "cfrestart", password: "password123" },
+    })
+  ).json();
+  const deviceKey = "dev_" + "4444555566667777888899990000aaaa";
+  const museKey = "muse_" + "bbbbccccddddeeeeffff111122223333";
+  await req("POST", "/v1/browser/device/register", {
+    token: u1.accessToken,
+    json: { deviceKey, museKey, readOnly: false, background: true },
+  });
+  const lease = crypto.randomUUID();
+  const started = await req("POST", "/browser/device/start", {
+    token: deviceKey,
+    json: { lease, account: "acc-restart", background: true, readOnly: false },
+  });
+  assert.equal(started.status, 200);
+
+  const rpc = {
+    jsonrpc: "2.0",
+    id: 42,
+    method: "tools/call",
+    params: {
+      name: "agentme_browser_type",
+      arguments: {
+        observation: "123e4567-e89b-12d3-a456-426614174000",
+        element: "1",
+        text: "secret-value-that-must-not-be-stored",
+      },
+    },
+  };
+  const callPromise = req("POST", "/browser/mcp", { token: museKey, json: rpc });
+  const poll = await (
+    await req("POST", "/browser/device/poll", {
+      token: deviceKey,
+      json: { lease },
+    })
+  ).json();
+  assert.ok(poll.job && poll.job.id);
+  const persistedJob = db
+    .prepare("SELECT job_json, result_text FROM browser_share_jobs WHERE job_id = ?")
+    .get(poll.job.id);
+  assert.ok(persistedJob);
+  assert.equal(String(persistedJob.job_json).includes("secret-value-that-must-not-be-stored"), false);
+  assert.equal(persistedJob.result_text, null);
+
+  const restoredHub = restartHub();
+  const resumed = await req("POST", "/browser/device/start", {
+    token: deviceKey,
+    json: { lease, account: "acc-restart", background: true, readOnly: false },
+  });
+  assert.equal(resumed.status, 200);
+  const userId = String(db.prepare("SELECT id FROM users WHERE username = ?").get("cfrestart").id);
+  const restoredSlot = restoredHub.browserShares.get(userId);
+  assert.ok(restoredSlot);
+  assert.equal(typeof restoredSlot.inFlight.get(poll.job.id).timedOutAtMs, "number");
+
+  const timedOut = await (await callPromise).json();
+  assert.equal(timedOut.result.isError, true);
+  const late = await req("POST", "/browser/device/result", {
+    token: deviceKey,
+    json: { lease, id: poll.job.id, isError: false, text: "recovered-read" },
+  });
+  assert.equal(late.status, 200);
+  assert.equal((await late.json()).late, true);
+
+  const retryPromise = req("POST", "/browser/mcp", { token: museKey, json: rpc });
+  const retryPoll = await (
+    await req("POST", "/browser/device/poll", {
+      token: deviceKey,
+      json: { lease },
+    })
+  ).json();
+  assert.ok(retryPoll.job && retryPoll.job.id);
+  await req("POST", "/browser/device/result", {
+    token: deviceKey,
+    json: { lease, id: retryPoll.job.id, isError: false, text: "recovered-after-retry" },
+  });
+  const retry = await (await retryPromise).json();
+  assert.equal(retry.result.content[0].text, "recovered-after-retry");
+  assert.equal(retry.result.isError, false);
+});
+
+test("browser restart tombstones stay bounded in memory and SQLite", async () => {
+  const { req, restartHub, db } = createMockHarness({ ALLOW_REGISTER: "first_only" });
+  const u1 = await (
+    await req("POST", "/v1/auth/register", {
+      json: { username: "cfbounded", password: "password123" },
+    })
+  ).json();
+  const deviceKey = "dev_" + "99990000aaaabbbbccccddddeeee1111";
+  const museKey = "muse_" + "22223333444455556666777788889999";
+  await req("POST", "/v1/browser/device/register", {
+    token: u1.accessToken,
+    json: { deviceKey, museKey, readOnly: false, background: true },
+  });
+  const lease = crypto.randomUUID();
+  await req("POST", "/browser/device/start", {
+    token: deviceKey,
+    json: { lease, account: "acc-bounded", background: true, readOnly: false },
+  });
+
+  const userId = String(db.prepare("SELECT id FROM users WHERE username = ?").get("cfbounded").id);
+  const now = Date.now();
+  const insertJob = db.prepare(
+    `INSERT INTO browser_share_jobs
+      (user_id, job_id, rpc_key, job_json, state, created_at_ms, updated_at_ms, timed_out_at_ms, result_is_error, result_text)
+     VALUES (?, ?, ?, ?, 'inflight', ?, ?, NULL, NULL, NULL)`
+  );
+  for (let i = 0; i < 129; i += 1) {
+    const id = `job-${String(i).padStart(3, "0")}`;
+    insertJob.run(
+      userId,
+      id,
+      `rpc-${id}`,
+      JSON.stringify({ id, action: "read", account: "acc-bounded", args: {} }),
+      now,
+      now
+    );
+  }
+
+  const restoredHub = restartHub();
+  await req("POST", "/browser/device/start", {
+    token: deviceKey,
+    json: { lease, account: "acc-bounded", background: true, readOnly: false },
+  });
+  const slot = restoredHub.browserShares.get(userId);
+  assert.ok(slot);
+  assert.equal(slot.inFlight.size, 129);
+  assert.equal(
+    [...slot.inFlight.values()].every((entry) => typeof entry.timedOutAtMs === "number"),
+    true
+  );
+
+  const stale = await req("POST", "/browser/device/result", {
+    token: deviceKey,
+    json: { lease, id: "job-000", isError: false, text: "stale" },
+  });
+  assert.equal(stale.status, 409);
+  const remaining = db
+    .prepare("SELECT COUNT(*) AS count FROM browser_share_jobs WHERE user_id = ?")
+    .get(userId);
+  assert.equal(Number(remaining.count), 128);
+});
+
 test("browser relay registration rejects key collision without evicting existing user", async () => {
   const { req } = createMockHarness({ ALLOW_REGISTER: "true" });
   const u1 = await (
@@ -545,6 +700,16 @@ test("browser relay registration rejects key collision without evicting existing
     json: { deviceKey: aliceDev, museKey: aliceMuse, readOnly: false, background: true },
   });
   assert.equal(reg1.status, 200);
+
+  const duplicatePrimaryMember = await req("POST", "/v1/browser/device/register", {
+    token: u1.accessToken,
+    json: {
+      deviceKey: "dev_primary_member_" + "111122223333444455556666",
+      museKey: aliceMuse,
+      members: [{ account: "acc_alice_member", museKey: aliceMuse }],
+    },
+  });
+  assert.equal(duplicatePrimaryMember.status, 400);
 
   // Bob collides with Alice's museKey -> must receive 409 and NOT delete Alice's pairing
   const reg2 = await req("POST", "/v1/browser/device/register", {
@@ -647,10 +812,10 @@ test("pairing member keys isolate MCP identities and late dispatched results suc
   const start = await (
     await req("POST", "/browser/device/start", {
       token: deviceKey,
-      json: { lease, account: "acc_alpha", background: true, readOnly: true },
+      json: { lease, account: "acc_host", background: true, readOnly: true },
     })
   ).json();
-  assert.deepEqual(start.members, ["acc_alpha", "acc_beta"]);
+  assert.deepEqual(start.members, ["acc_host", "acc_alpha", "acc_beta"]);
 
   const initA = await req("POST", "/mcp", {
     token: museKeyA,
@@ -764,7 +929,7 @@ test("pairing registration rollback preserves previous pairing and active share 
     json: {
       deviceKey: deviceKey2,
       museKey: museKey2,
-      members: [{ account: "acc_new", museKey: museKey2 }],
+      members: [{ account: "acc_new", museKey: "muse_rb_member_" + "7777888899990000aaaabbbb" }],
     },
   });
   assert.equal(reg2.status, 409);
@@ -813,7 +978,7 @@ test("/browser/device/start updates existing lease settings and validates protoc
   const museKey = "muse_upd_" + "aaaa1111bbbb2222cccc3333dddd";
   const reg = await req("POST", "/v1/browser/device/register", {
     token: u1.accessToken,
-    json: { deviceKey, museKey, readOnly: true, background: true },
+    json: { deviceKey, museKey, readOnly: false, background: true },
   });
   assert.equal(reg.status, 200);
 
@@ -911,6 +1076,48 @@ test("/browser/device/start updates existing lease settings and validates protoc
   });
   const out = await (await readCall).json();
   assert.equal(out.result.content[0].text, "ok-upd");
+});
+
+test("browser device start cannot escalate a read-only or foreground-only pairing", async () => {
+  const { req } = createMockHarness({ ALLOW_REGISTER: "first_only" });
+  const u1 = await (
+    await req("POST", "/v1/auth/register", {
+      json: { username: "cf_policy", password: "password123" },
+    })
+  ).json();
+
+  const deviceKey = "dev_policy_" + "1111222233334444555566667777";
+  const museKey = "muse_policy_" + "aaaa1111bbbb2222ccccddddeeee";
+  await req("POST", "/v1/browser/device/register", {
+    token: u1.accessToken,
+    json: { deviceKey, museKey, readOnly: true, background: false },
+  });
+  const lease = crypto.randomUUID();
+  const initial = await req("POST", "/browser/device/start", {
+    token: deviceKey,
+    json: { lease, account: "acc-policy", background: false, readOnly: true },
+  });
+  assert.equal(initial.status, 200);
+
+  const backgroundEscalation = await req("POST", "/browser/device/start", {
+    token: deviceKey,
+    json: { lease, account: "acc-policy-new", background: true, readOnly: true },
+  });
+  assert.equal(backgroundEscalation.status, 403);
+
+  const writeEscalation = await req("POST", "/browser/device/start", {
+    token: deviceKey,
+    json: { lease, account: "acc-policy-new", background: false, readOnly: false },
+  });
+  assert.equal(writeEscalation.status, 403);
+
+  const tools = await (
+    await req("POST", "/browser/mcp", {
+      token: museKey,
+      json: { jsonrpc: "2.0", id: 1, method: "tools/list", params: {} },
+    })
+  ).json();
+  assert.equal(tools.result.tools.some((tool) => tool.name === "agentme_browser_click"), false);
 });
 
 test("aborting /browser/device/poll clears waiter so immediate reconnect succeeds without 409", async () => {

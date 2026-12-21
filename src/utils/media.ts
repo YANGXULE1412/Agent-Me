@@ -42,7 +42,7 @@ export async function renderPdfPagesFromBytes(
 
   const taskPromise = (async () => {
     const [pdfjs, workerMod] = await Promise.all([
-      import("pdfjs-dist"),
+      import("pdfjs-dist/build/pdf.min.mjs"),
       import("pdfjs-dist/build/pdf.worker.min.mjs?url"),
     ]);
     if (!pdfWorkerConfigured) {
