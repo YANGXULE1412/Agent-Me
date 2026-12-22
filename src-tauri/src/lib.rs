@@ -1551,6 +1551,7 @@ async fn test_proxy_pool(
   raw_proxies: Vec<String>,
   subscription_nodes: Option<Vec<SubscriptionNode>>,
   bypass_tun: Option<bool>,
+  on_progress: Option<tauri::ipc::JavaScriptChannelId>,
 ) -> Result<Vec<session_manager::ProxyPoolNodeTestResult>, String> {
   if webview.label() != "manager" {
     return Err("仅账号管理页可以测速代理池".to_string());
@@ -1562,6 +1563,7 @@ async fn test_proxy_pool(
       &raw_proxies,
       subscription_nodes,
       bypass_tun.unwrap_or(true),
+      on_progress.map(|id| id.channel_on(webview)),
     )
     .await
 }

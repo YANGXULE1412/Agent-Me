@@ -1493,7 +1493,9 @@ impl SessionManager {
     .initialization_script(PROTOCOL_CAPTURE_INIT_JS)
     .initialization_script(WEBVIEW_BROWSER_DIRECT_CONTROL_JS);
 
-    if key_for_load.provider_id.is_hark() {
+    if key_for_load.provider_id.is_momo() {
+      builder = builder.initialization_script(MOMO_SIGNIN_INIT_JS);
+    } else if key_for_load.provider_id.is_hark() {
       builder = builder
         .initialization_script(
           r#"(() => {
@@ -4473,10 +4475,11 @@ impl SessionManager {
       if !entry_ok || locked.pending_external_auth.is_some() {
         locked.pending_external_auth = None;
       }
-      locked.notice = Some(
+      locked.notice = Some(if key.provider_id.is_momo() {
+        "请在 Momo 内置页用已绑定的邮箱或手机号收验证码。Google 登录仅在系统浏览器中生效。"
+      } else {
         "Google OAuth 按政策禁止内嵌 WebView，请使用邮箱、手机号登录，或点击账号设置使用「导入 Cookie」载入系统浏览器登录态"
-          .to_string(),
-      );
+      }.to_string());
       Some(Self::snapshot_from_locked(&locked))
     };
 

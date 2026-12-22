@@ -1,35 +1,45 @@
 import { escapeHtml, t, tHtml } from "../i18n";
-import type { ProxyPoolSubLatency } from "../state/uiTypes";
+import type { ProxyPoolNodeTestResult, ProxyPoolSubLatency } from "../state/uiTypes";
 import type { ProxyPool, SubscriptionNode } from "../types";
-import { sanitizeProxyDisplay } from "../utils/accountHelpers";
+import { redactProxyCredentialsInText, sanitizeProxyDisplay } from "../utils/accountHelpers";
 
-const NODE_LATENCY_CACHE_KEY = "agentme.poolNodeLatency.v1";
-const NODE_LATENCY_TTL_MS = 6 * 60 * 60 * 1000;
+// v4 discards pre-Mihomo measurements and expires stale health checks.
+const NODE_LATENCY_CACHE_KEY = "agentme.poolNodeLatency.v4";
+const NODE_LATENCY_TTL_MS = 5 * 60 * 1000;
+const SUBSCRIPTION_CACHE_KEY = /^[\w-]+:sb_[0-9a-f]{12}$/;
+const SAFE_DELAY_MESSAGE = /^(?:Mihomo 统一延迟 · https:\/\/(?:www\.gstatic\.com|cp\.cloudflare\.com) · \d+ms|Mihomo 未启动 · 备用测速 · 延迟 \d+ms)(?:（已绕过 TUN）)?$/;
 
-interface StoredLatencyEntry {
-  ok: boolean;
-  latencyMs: number;
-  targetBlocked?: boolean;
-  message: string;
-  ts: number;
+export function isFreshNodeLatency(entry: ProxyPoolSubLatency | undefined, now = Date.now()): entry is ProxyPoolSubLatency {
+  return !!entry && Number.isFinite(entry.measuredAt) &&
+    entry.measuredAt <= now && now - entry.measuredAt < NODE_LATENCY_TTL_MS;
+}
+
+export function isUsableNodeLatency(entry: Pick<ProxyPoolSubLatency, "ok" | "latencyMs" | "targetBlocked">): boolean {
+  return entry.ok && !entry.targetBlocked && Number.isFinite(entry.latencyMs) && entry.latencyMs > 0;
+}
+
+// Only persist stable subscription IDs and known probe summaries. Manual URLs,
+// node labels and arbitrary diagnostics can contain credentials or private hosts.
+function storedNodeLatency(key: string, entry: ProxyPoolSubLatency, now: number): ProxyPoolSubLatency | undefined {
+  if (!SUBSCRIPTION_CACHE_KEY.test(key) || !isFreshNodeLatency(entry, now)) return;
+  const { ok, latencyMs, targetBlocked, measuredAt, message } = entry;
+  if (typeof ok !== "boolean" || !Number.isFinite(latencyMs)) return;
+  return {
+    ok, latencyMs, targetBlocked: Boolean(targetBlocked), measuredAt,
+    message: typeof message === "string" && SAFE_DELAY_MESSAGE.test(message) ? message : "",
+  };
 }
 
 export function loadNodeLatencyCache(target: Map<string, ProxyPoolSubLatency>): void {
   try {
     const raw = localStorage.getItem(NODE_LATENCY_CACHE_KEY);
     if (!raw) return;
-    const parsed = JSON.parse(raw) as Record<string, StoredLatencyEntry>;
+    const parsed = JSON.parse(raw) as Record<string, ProxyPoolSubLatency>;
     if (!parsed || typeof parsed !== "object") return;
     const now = Date.now();
     for (const [k, v] of Object.entries(parsed)) {
-      if (!v || typeof v !== "object") continue;
-      if (typeof v.ts !== "number" || now - v.ts > NODE_LATENCY_TTL_MS) continue;
-      target.set(k, {
-        ok: Boolean(v.ok),
-        latencyMs: typeof v.latencyMs === "number" ? v.latencyMs : 0,
-        targetBlocked: Boolean(v.targetBlocked),
-        message: typeof v.message === "string" ? v.message : "",
-      });
+      const entry = storedNodeLatency(k, v, now);
+      if (entry) target.set(k, entry);
     }
   } catch {
     // ignore storage errors
@@ -39,17 +49,13 @@ export function loadNodeLatencyCache(target: Map<string, ProxyPoolSubLatency>): 
 export function saveNodeLatencyCache(source: Map<string, ProxyPoolSubLatency>): void {
   try {
     const now = Date.now();
-    const obj: Record<string, StoredLatencyEntry> = {};
+    const obj: Record<string, ProxyPoolSubLatency> = {};
     let count = 0;
     for (const [k, v] of source.entries()) {
       if (count >= 600) break;
-      obj[k] = {
-        ok: v.ok,
-        latencyMs: v.latencyMs,
-        targetBlocked: v.targetBlocked,
-        message: v.message,
-        ts: now,
-      };
+      const entry = storedNodeLatency(k, v, now);
+      if (!entry) continue;
+      obj[k] = entry;
       count += 1;
     }
     localStorage.setItem(NODE_LATENCY_CACHE_KEY, JSON.stringify(obj));
@@ -58,12 +64,38 @@ export function saveNodeLatencyCache(source: Map<string, ProxyPoolSubLatency>): 
   }
 }
 
+export function recordPoolNodeLatencies(
+  target: Map<string, ProxyPoolSubLatency>,
+  poolId: string | null,
+  results: (ProxyPoolNodeTestResult & { measuredAt?: number })[]
+) {
+  const now = Date.now();
+  const rows = results.map(({ nodeId, proxy, ok, latencyMs, targetBlocked, message, measuredAt = now }) => {
+    const entry = { ok, latencyMs, targetBlocked, message: redactProxyCredentialsInText(message), measuredAt };
+    // For subscription results, proxy is a display label, not another node key.
+    const key = nodeId || proxy;
+    if (poolId && key) target.set(`${poolId}:${key}`, entry);
+    return { ...entry, nodeId, proxy };
+  });
+  if (poolId && results.some((r) => r.nodeId)) saveNodeLatencyCache(target);
+  return rows;
+}
+
 export function getPoolNodeLatency(
   nodeLatencyMap: Map<string, ProxyPoolSubLatency>,
   poolId: string,
   optKey: string
 ): ProxyPoolSubLatency | undefined {
-  return nodeLatencyMap.get(`${poolId}:${optKey}`) ?? nodeLatencyMap.get(optKey);
+  const entry = nodeLatencyMap.get(`${poolId}:${optKey}`);
+  return isFreshNodeLatency(entry) ? entry : undefined;
+}
+
+export function poolNodesToTest(pool: ProxyPool, mobile: boolean, cache?: Map<string, ProxyPoolSubLatency>) {
+  const needsTest = (key: string) => !cache || !getPoolNodeLatency(cache, pool.id, key);
+  return {
+    subscriptionNodes: mobile ? [] : (pool.subscriptionNodes ?? []).filter((n) => n.enabled && !n.unsupported && needsTest(n.id)),
+    proxies: pool.proxies.filter(needsTest),
+  };
 }
 
 export function compareNodeOptionsByLatency<
@@ -74,7 +106,7 @@ export function compareNodeOptionsByLatency<
     if (item.unsupported) return 3_000_000;
     const lat = getPoolNodeLatency(nodeLatencyMap, poolId, item.optKey);
     if (!lat) return 1_000_000;
-    if (lat.ok || lat.targetBlocked) return lat.latencyMs;
+    if (isUsableNodeLatency(lat)) return lat.latencyMs;
     return 2_000_000;
   };
   const ra = rank(a);
@@ -92,13 +124,13 @@ export function getPoolBestLatency(
   for (const n of manualOnly ? [] : pool.subscriptionNodes ?? []) {
     if (!n.enabled || n.unsupported) continue;
     const lat = getPoolNodeLatency(nodeLatencyMap, pool.id, n.id);
-    if (lat && (lat.ok || lat.targetBlocked) && (!best || lat.latencyMs < best.latencyMs)) {
+    if (lat && isUsableNodeLatency(lat) && (!best || lat.latencyMs < best.latencyMs)) {
       best = lat;
     }
   }
   for (const p of pool.proxies) {
     const lat = getPoolNodeLatency(nodeLatencyMap, pool.id, p);
-    if (lat && (lat.ok || lat.targetBlocked) && (!best || lat.latencyMs < best.latencyMs)) {
+    if (lat && isUsableNodeLatency(lat) && (!best || lat.latencyMs < best.latencyMs)) {
       best = lat;
     }
   }
@@ -110,23 +142,23 @@ export function formatLatencyBadgeHtml(
   testing = false,
   placeholder = "--"
 ): string {
-  if (testing && !lat) {
+  if (testing) {
     return `<span class="route-lat loading">${tHtml("测速中")}</span>`;
   }
-  if (!lat) {
+  if (!isFreshNodeLatency(lat)) {
     return `<span class="route-lat muted">${escapeHtml(placeholder)}</span>`;
   }
-  if (!lat.ok && !lat.targetBlocked) {
+  const msg = redactProxyCredentialsInText(lat.message);
+  if (lat.targetBlocked) {
+    return `<span class="route-lat warn" title="${escapeHtml(msg)}">${tHtml("受限")}</span>`;
+  }
+  if (!isUsableNodeLatency(lat)) {
     // 只有真的超时才写「超时」；被服务器断开、内核不支持等写明原因，悬停可看完整说明。
-    const msg = lat.message ?? "";
     const label = msg.startsWith("不支持") ? t("不支持") : msg.includes("超时") ? t("超时") : t("不可用");
     return `<span class="route-lat fail" title="${escapeHtml(msg)}">${escapeHtml(label)}</span>`;
   }
-  if (lat.targetBlocked) {
-    return `<span class="route-lat warn" title="${escapeHtml(lat.message ?? "")}">${tHtml("受限")}</span>`;
-  }
   const cls = lat.latencyMs < 250 ? "fast" : lat.latencyMs < 800 ? "med" : "slow";
-  return `<span class="route-lat ${cls}">${lat.latencyMs}ms</span>`;
+  return `<span class="route-lat ${cls}" title="${escapeHtml(msg || `${lat.latencyMs}ms`)}">${lat.latencyMs}ms</span>`;
 }
 
 /** 节点行右侧的标记：内核不支持的节点不看测速结果，直接写明原因。 */
@@ -198,7 +230,9 @@ export function describeCurrentRouteSelection(opts: {
       if (sub) {
         return {
           label: `[${sub.protocol.toUpperCase()}] ${sub.name}`,
-          latency: getPoolNodeLatency(nodeLatencyMap, pool.id, sub.id),
+          latency: sub.enabled && !sub.unsupported && !opts.mobile
+            ? getPoolNodeLatency(nodeLatencyMap, pool.id, sub.id)
+            : undefined,
         };
       }
     }
@@ -254,6 +288,7 @@ export function buildRoutePickerPopoverHtml(opts: {
   pools: ProxyPool[];
   nodeLatencyMap: Map<string, ProxyPoolSubLatency>;
   testingPoolIds: Set<string>;
+  testProgress?: ReadonlyMap<string, { pending: ReadonlySet<string>; total: number }>;
 }): string {
   const {
     kind,
@@ -269,6 +304,10 @@ export function buildRoutePickerPopoverHtml(opts: {
   const mobile = Boolean(opts.mobile);
   const q = searchQuery.trim().toLowerCase();
   const isAnyTesting = testingPoolIds.size > 0;
+  const progressLabel = (id: string) => {
+    const progress = opts.testProgress?.get(id);
+    return progress?.total ? `${progress.total - progress.pending.size}/${progress.total}` : tHtml("测速中…");
+  };
 
   const matches = (label: string, extra = ""): boolean => {
     if (!q) return true;
@@ -310,6 +349,7 @@ export function buildRoutePickerPopoverHtml(opts: {
 
   for (const pool of pools) {
     const isTesting = testingPoolIds.has(pool.id);
+    const progress = isTesting ? opts.testProgress?.get(pool.id) : undefined;
     const enabledSubNodes: SubscriptionNode[] = (pool.subscriptionNodes ?? []).filter(
       (n) => n.enabled
     );
@@ -320,7 +360,7 @@ export function buildRoutePickerPopoverHtml(opts: {
         label: `[${n.protocol.toUpperCase()}] ${n.name}`,
         unsupported: mobile ? t("仅桌面端") : n.unsupported ?? null,
       }))
-      .sort((a, b) => compareNodeOptionsByLatency(a, b, pool.id, nodeLatencyMap))
+      .sort((a, b) => isTesting ? 0 : compareNodeOptionsByLatency(a, b, pool.id, nodeLatencyMap))
       .filter((item) => matches(item.label, pool.name));
 
     const manualItems = pool.proxies
@@ -330,7 +370,7 @@ export function buildRoutePickerPopoverHtml(opts: {
         label: t("[手动] {0}", sanitizeProxyDisplay(proxyAddr)),
         unsupported: null as string | null,
       }))
-      .sort((a, b) => compareNodeOptionsByLatency(a, b, pool.id, nodeLatencyMap))
+      .sort((a, b) => isTesting ? 0 : compareNodeOptionsByLatency(a, b, pool.id, nodeLatencyMap))
       .filter((item) => matches(item.label, pool.name));
 
     const autoVal = `pool:${pool.id}|`;
@@ -343,7 +383,7 @@ export function buildRoutePickerPopoverHtml(opts: {
     }
 
     const bestLat = getPoolBestLatency(pool, nodeLatencyMap, mobile);
-    sections.push(`<div class="route-picker-group-hdr"><span>${escapeHtml(pool.name)}</span>${isTesting ? `<span class="route-lat loading">${tHtml("测速中…")}</span>` : ""}</div>`);
+    sections.push(`<div class="route-picker-group-hdr"><span>${escapeHtml(pool.name)}</span>${isTesting ? `<span class="route-lat loading">${progressLabel(pool.id)}</span>` : ""}</div>`);
 
     if (showAuto) {
       const sel = currentValue === autoVal;
@@ -351,7 +391,7 @@ export function buildRoutePickerPopoverHtml(opts: {
         <button type="button" class="route-picker-opt ${sel ? "selected" : ""}" data-route-pick-value="${escapeHtml(autoVal)}" ${autoDisabled ? "disabled" : ""}>
           <span class="route-picker-opt-check">${sel ? "✓" : ""}</span>
           <span class="route-picker-opt-label">${escapeHtml(autoLabel)}</span>
-          ${autoDisabled ? `<span class="route-lat fail">${tHtml("仅桌面端")}</span>` : bestLat ? formatLatencyBadgeHtml(bestLat, isTesting, "") : isTesting ? formatLatencyBadgeHtml(undefined, true) : ""}
+          ${autoDisabled ? `<span class="route-lat fail">${tHtml("仅桌面端")}</span>` : bestLat ? formatLatencyBadgeHtml(bestLat, isTesting && !progress, "") : isTesting ? formatLatencyBadgeHtml(undefined, true) : ""}
         </button>
       `);
     }
@@ -364,7 +404,7 @@ export function buildRoutePickerPopoverHtml(opts: {
         <button type="button" class="route-picker-opt ${sel ? "selected" : ""} ${unsupported ? "unsupported" : ""}" data-route-pick-value="${escapeHtml(item.optVal)}" ${unsupported ? "disabled" : ""}>
           <span class="route-picker-opt-check">${sel ? "✓" : ""}</span>
           <span class="route-picker-opt-label" title="${escapeHtml(unsupported ? `${item.label} · ${unsupported}` : item.label)}">${escapeHtml(item.label)}</span>
-          ${mobile && unsupported ? `<span class="route-lat fail">${tHtml("仅桌面端")}</span>` : formatNodeBadgeHtml(unsupported, lat, isTesting)}
+          ${mobile && unsupported ? `<span class="route-lat fail">${tHtml("仅桌面端")}</span>` : formatNodeBadgeHtml(unsupported, lat, isTesting && (!progress || progress.pending.has(item.optKey)))}
         </button>
       `);
     }
@@ -385,7 +425,7 @@ export function buildRoutePickerPopoverHtml(opts: {
     <div class="route-picker-head">
       <input id="route-picker-search-input" class="route-picker-search" type="text" placeholder="${tHtml("搜索节点名称…")}" value="${escapeHtml(searchQuery)}" autocomplete="off" spellcheck="false" />
       <button id="route-picker-speedtest-btn" class="route-picker-test-btn" type="button" ${!pools.some(p => p.proxies.length > 0 || (!mobile && p.subscriptionNodes?.some(n => n.enabled && !n.unsupported))) || isAnyTesting ? "disabled" : ""} title="${tHtml("测速全部代理池节点")}">
-        ${isAnyTesting ? tHtml("测速中…") : tHtml("测速")}
+        ${testingPoolIds.size === 1 ? progressLabel([...testingPoolIds][0]) : isAnyTesting ? tHtml("测速中…") : tHtml("测速")}
       </button>
     </div>
     <div class="route-picker-list" role="listbox">

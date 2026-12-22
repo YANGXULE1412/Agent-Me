@@ -51,11 +51,8 @@ export type ProxyPoolNodeTestResult = {
   message: string;
 };
 
-export type ProxyPoolSubLatency = {
-  ok: boolean;
-  latencyMs: number;
-  targetBlocked?: boolean;
-  message: string;
+export type ProxyPoolSubLatency = Omit<ProxyPoolNodeTestResult, "nodeId" | "proxy"> & {
+  measuredAt: number;
 };
 
 export type AccountProxyHealthResult = {
@@ -93,7 +90,7 @@ export type ModalMode =
       subError?: string;
       subTestMap?: Record<string, ProxyPoolSubLatency>;
       testing?: boolean;
-      testResults?: ProxyPoolNodeTestResult[];
+      testResults?: (ProxyPoolSubLatency & { proxy: string })[];
       saving?: boolean;
       error?: string;
       relayEnabledDraft: boolean;

@@ -338,6 +338,186 @@ assert.match(routeStatusText(routeState, accounts[1], { ok: false }, plugin), /�
 assert.match(routeStatusText({ ...routeState, accountErrors: [accounts[1]] }, accounts[1], { ok: true }, plugin), /账号页面异常/);
 console.log("Quota freshness, tab receipts and route verification/restore checks passed.");
 
+const picker = await loadModule("src/views/routePicker.ts");
+const { renderProxyPoolModalHtml } = await loadModule("src/views/proxyPoolModal.ts");
+{
+  const storage = new Map();
+  const oldStorage = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+  Object.defineProperty(globalThis, "localStorage", { configurable: true, value: {
+    getItem: (key) => storage.get(key) ?? null,
+    setItem: (key, value) => storage.set(key, value),
+  } });
+  const realNow = Date.now;
+  let clock = now;
+  Date.now = () => clock;
+  try {
+    const cache = new Map();
+    const node = { id: "sb_0123456789ab", protocol: "ss", name: "Sample", enabled: true };
+    const other = { ...node, id: "sb_fedcba987654", name: "Other" };
+    const proxy = "http://demo:example@manual.invalid:8080";
+    const pool = { id: "pool", name: "Test", proxies: [proxy], subscriptionNodes: [
+      node, other, { ...node, id: "disabled", enabled: false }, { ...node, id: "unsupported", unsupported: "unsupported" },
+    ] };
+    const message = "Mihomo 统一延迟 · https://www.gstatic.com · 100ms";
+    const probe = { nodeId: node.id, proxy: "private-label", ok: true, latencyMs: 100, message };
+    const [entry] = picker.recordPoolNodeLatencies(cache, pool.id, [probe]);
+    assert.equal(cache.size, 1, "subscription display labels are not cache keys");
+    assert.equal(picker.getPoolNodeLatency(cache, "other-pool", node.id), undefined);
+    assert.equal(picker.getPoolNodeLatency(new Map([[node.id, entry]]), pool.id, node.id), undefined);
+    assert.deepEqual(picker.poolNodesToTest(pool, false, cache), { subscriptionNodes: [other], proxies: [proxy] });
+    assert.deepEqual(picker.poolNodesToTest(pool, true, cache), { subscriptionNodes: [], proxies: [proxy] });
+    const option = (optKey) => ({ optKey, label: optKey });
+    for (const invalid of [{ targetBlocked: true, latencyMs: 1 }, { ok: false, latencyMs: 2 },
+      { latencyMs: 0 }, { latencyMs: -1 }, { latencyMs: Infinity }, { latencyMs: NaN }]) {
+      const result = { ...entry, ...invalid };
+      cache.set(`pool:${other.id}`, result);
+      cache.set(`pool:${proxy}`, result);
+      assert.equal(picker.getPoolBestLatency(pool, cache).latencyMs, 100);
+      assert.equal(picker.getPoolBestLatency(pool, cache, true), undefined);
+      assert.ok(picker.compareNodeOptionsByLatency(option(node.id), option(other.id), pool.id, cache) < 0);
+      assert.match(picker.formatLatencyBadgeHtml(result), invalid.targetBlocked ? /route-lat warn/ : /route-lat fail/);
+    }
+    const popover = (testing) => picker.buildRoutePickerPopoverHtml({
+      kind: "account-modal", currentValue: `pool:pool|${node.id}`, directLabel: "Direct", searchQuery: "",
+      pools: [pool], nodeLatencyMap: cache, testingPoolIds: new Set(testing ? [pool.id] : []),
+    });
+    const trigger = (mobile = false) => picker.renderRoutePickerTrigger({
+      kind: "account-modal", currentValue: `pool:pool|${node.id}`, directLabel: "Direct",
+      pools: [pool], nodeLatencyMap: cache, mobile,
+    });
+    assert.ok(trigger().includes(`title="${message}">100ms`));
+    assert.doesNotMatch(trigger(true), /route-lat fast|100ms/);
+    assert.ok(popover(false).includes(`title="${message}">100ms`));
+    assert.match(popover(false), /selected[^>]*data-route-pick-value="pool:pool\|sb_0123456789ab"/);
+    assert.doesNotMatch(popover(true), /route-lat fast|100ms/);
+    assert.match(popover(true), /route-lat loading/);
+    const partial = picker.buildRoutePickerPopoverHtml({
+      kind: "pools-account", currentValue: "", directLabel: "Direct", searchQuery: "",
+      pools: [pool], nodeLatencyMap: cache, testingPoolIds: new Set([pool.id]),
+      testProgress: new Map([[pool.id, { pending: new Set([other.id, proxy]), total: 3 }]]),
+    });
+    assert.ok(partial.includes('title="' + message + '">100ms'), "one slow node must not hide measured rows");
+    assert.match(partial, /1\s*\/\s*3/, "show per-pool progress until the final result");
+    assert.doesNotMatch(partial, /NaNms|Infinityms/);
+    assert.match(picker.formatLatencyBadgeHtml({ ...entry, message: 'fallback "<test>"' }), /&quot;&lt;test&gt;&quot;/);
+    clock += 299_999;
+    const manual = picker.recordPoolNodeLatencies(cache, pool.id, [{ ...probe, nodeId: undefined, proxy }]);
+    picker.recordPoolNodeLatencies(cache, pool.id, [{ ...probe, nodeId: other.id, ok: false, message: `failed ${proxy}` }]);
+    assert.equal(storage.size, 1);
+    assert.doesNotMatch([...storage.values()][0], /private-label|manual\.invalid|demo:example|failed/);
+    const loaded = new Map();
+    picker.loadNodeLatencyCache(loaded);
+    assert.equal(picker.getPoolNodeLatency(loaded, pool.id, node.id).message, message);
+    assert.equal(picker.getPoolNodeLatency(loaded, pool.id, proxy), undefined);
+    assert.deepEqual(picker.poolNodesToTest(pool, false, cache), { subscriptionNodes: [], proxies: [] });
+    const modal = (sourceTab, testing = false) => renderProxyPoolModalHtml(
+      { platform: "macos", providers: [], accounts: [], proxyPools: [pool] },
+      { sourceTab, testing, subNodes: [node], selectedAccounts: [], subFilterDraft: "", proxiesDraft: "",
+        nameDraft: "Test", subUrlDraft: "", timezoneDraft: "", relayManualUrlDraft: "",
+        subTestMap: { [node.id]: entry }, testResults: manual },
+      "overlay", {}
+    );
+    assert.ok(modal("sub").includes(`title="${message}">100ms`));
+    assert.ok(modal("manual").includes(`title="${message}">100ms`));
+    assert.doesNotMatch(modal("manual", true), /pool-test-item ok|100ms/);
+    clock += 1;
+    assert.doesNotMatch(trigger(), /route-lat fast|100ms/);
+    assert.doesNotMatch(modal("sub"), /pool-sub-latency fast|pool-sub-keep-ok-btn|100ms/);
+    assert.equal(picker.getPoolNodeLatency(loaded, pool.id, node.id), undefined, "saving another node must not renew a measurement");
+    assert.deepEqual(picker.poolNodesToTest(pool, false, cache), { subscriptionNodes: [node], proxies: [] });
+    assert.deepEqual(picker.poolNodesToTest(pool, false), { subscriptionNodes: [node, other], proxies: [proxy] });
+    clock += 300_000;
+    assert.doesNotMatch(modal("manual"), /pool-test-item ok|100ms/);
+    assert.doesNotMatch(popover(false), /route-lat fast|100ms/);
+    assert.deepEqual(picker.poolNodesToTest(pool, false, cache), { subscriptionNodes: [node, other], proxies: [proxy] });
+    const expired = new Map();
+    picker.loadNodeLatencyCache(expired);
+    assert.equal(expired.size, 0);
+    for (const measuredAt of [undefined, clock + 1, NaN]) {
+      assert.equal(picker.isFreshNodeLatency({ ...entry, measuredAt }), false);
+    }
+  } finally {
+    Date.now = realNow;
+    if (oldStorage) Object.defineProperty(globalThis, "localStorage", oldStorage);
+    else delete globalThis.localStorage;
+  }
+}
+console.log("Node delay isolation, cache expiry, retesting, sorting and badge checks passed.");
+
+{
+  const { probePoolNodes } = await loadModule("src/utils/proxyPoolProbe.ts");
+  const originalWindow = globalThis.window;
+  const realSet = globalThis.setTimeout;
+  const realClear = globalThis.clearTimeout;
+  const callbacks = new Map();
+  const timers = new Map();
+  const calls = [];
+  let next = 0;
+  globalThis.window = { __TAURI_INTERNALS__: {
+    transformCallback(cb) { callbacks.set(++next, cb); return next; },
+    unregisterCallback(id) { callbacks.delete(id); },
+    invoke(cmd, args) {
+      assert.equal(cmd, "test_proxy_pool");
+      return new Promise((resolve, reject) => {
+        const send = callbacks.get(args.onProgress.id);
+        let index = 0;
+        calls.push({ resolve, reject, emit: (message) => send({ index: index++, message }),
+          done: () => send({ index, end: true }) });
+      });
+    },
+  } };
+  globalThis.setTimeout = (cb, ms) => { assert.equal(ms, 60_000); timers.set(++next, cb); return next; };
+  globalThis.clearTimeout = id => timers.delete(id);
+  try {
+    const request = { providerId: "momo", rawProxies: [], subscriptionNodes: [
+      { id: "slow", enabled: true }, { id: "fast", enabled: true }, { id: "disabled", enabled: false },
+    ] };
+    const rows = [];
+    const record = (key, entry) => rows.push([key, entry]);
+    const first = probePoolNodes(request, record);
+    const fast = { nodeId: "fast", latencyMs: 189, timedOut: false, targetBlocked: false };
+    const startTimer = [...timers.keys()][0];
+    calls[0].emit(fast);
+    assert.ok(!timers.has(startTimer) && timers.size === 1, "progress extends the idle deadline");
+    assert.equal(rows[0][0], "fast");
+    assert.equal(rows[0][1].latencyMs, 189);
+    calls[0].emit(fast);
+    calls[0].emit({ ...fast, nodeId: "disabled" });
+    calls[0].emit({ ...fast, nodeId: "foreign" });
+    assert.equal(rows.length, 1);
+    calls[0].resolve([{ ...fast, message: "confirmed" }, { nodeId: "slow", latencyMs: 0 }]);
+    const final = await first;
+    assert.equal(final[0].measuredAt, rows[0][1].measuredAt);
+    assert.equal(final[0].message, "confirmed");
+    assert.equal(final.length, 2, "return value fills in missed events");
+    assert.equal(timers.size, 0);
+    calls[0].emit({ ...fast, nodeId: "slow" });
+    calls[0].done();
+    const stuck = probePoolNodes(request, record);
+    [...timers.values()][0]();
+    await assert.rejects(stuck, /无响应/);
+    const retry = probePoolNodes({ ...request, subscriptionNodes: null, rawProxies: ["a", "b"] }, record);
+    calls[1].emit(fast);
+    calls[1].resolve([]);
+    calls[1].done();
+    calls[2].emit({ nodeId: null, manualIndex: 1, latencyMs: 0, timedOut: true });
+    calls[2].emit({ nodeId: null, manualIndex: 0, latencyMs: 52, targetBlocked: true });
+    calls[2].reject(new Error("interrupted"));
+    await assert.rejects(retry, /interrupted/);
+    calls[2].done();
+    assert.equal(timers.size, 0);
+    assert.equal(callbacks.size, 0);
+    assert.deepEqual(rows.map(([key]) => key), ["fast", "b", "a"]);
+    assert.equal(rows[1][1].message, "超时");
+    assert.equal(rows[2][1].ok, false);
+  } finally {
+    globalThis.setTimeout = realSet;
+    globalThis.clearTimeout = realClear;
+    globalThis.window = originalWindow;
+  }
+}
+console.log("Pool progress, delayed replies, expiry and retry checks passed.");
+
 const { PageTranslation } = await loadModule("src/utils/pageTranslation.ts");
 {
   const calls = [];

@@ -3,6 +3,7 @@ import { ICON_QR_SCAN } from "../constants/ui";
 import type { ModalMode } from "../state/uiTypes";
 import type { ManagerSnapshot } from "../types";
 import { disambiguatedAccountName, isMobilePlatform } from "../utils/accountHelpers";
+import { memberProviderTag } from "../utils/markdown";
 import { formatLocalDateTime } from "../utils/quota";
 
 export function renderSyncModalHtml(
@@ -57,18 +58,7 @@ export function renderSyncModalHtml(
                   .map((acc) => {
                     const key = `${acc.providerId}:${acc.uuid}`;
                     const checked = selectedKeySet.has(key.toLowerCase());
-                    const providerLabel =
-                      acc.providerId === "muse"
-                        ? "Muse"
-                        : acc.providerId === "hark"
-                          ? "Hark"
-                          : acc.providerId === "cue"
-                            ? "Cue"
-                            : acc.providerId === "xiaodou"
-                              ? t("小豆")
-                              : acc.providerId === "dot"
-                                ? "Dot"
-                                : acc.providerId;
+                    const providerLabel = memberProviderTag(acc.providerId);
                     const authLabel = acc.authState === "authenticated" ? t("已登录") : t("未登录");
                     return `
                       <label class="sync-account-pick-item">

@@ -1,5 +1,6 @@
 /// <reference types="vite/client" />
 import { invoke } from "@tauri-apps/api/core";
+import { probePoolNodes } from "./utils/proxyPoolProbe";
 import { listen, type EventCallback } from "@tauri-apps/api/event";
 import { ensureLanguageLoaded, escapeHtml, getLanguage, setLanguage, t, tBackend, tHtml } from "./i18n";
 
@@ -66,8 +67,11 @@ import {
 } from "./views/builtinBrowserPane";
 import {
   buildRoutePickerPopoverHtml,
+  isFreshNodeLatency,
+  isUsableNodeLatency,
   loadNodeLatencyCache,
-  saveNodeLatencyCache,
+  poolNodesToTest,
+  recordPoolNodeLatencies,
 } from "./views/routePicker";
 import type {
   AccountProxyHealthResult,
@@ -575,21 +579,11 @@ async function testSavedAccountRoute(acc: AccountRecord, source: "pools" | "draw
       message: redactProxyCredentialsInText(res.message),
       routeLabel: res.routeLabel ?? proxyHealthMap.get(key)?.routeLabel,
     });
+    // This measures an account's service endpoint, not the pool's delay probe.
     if (source === "pools") {
       poolsAccountIpResultMap.set(key, res);
     } else {
       poolsAccountIpResultMap.delete(key);
-    }
-    if (acc.proxyPoolId && acc.proxyPoolNodeId) {
-      const node = acc.proxyPoolNodeId.replace(/^manual:/, "");
-      // Account-page restrictions describe this target, not the node. Do not
-      // poison the shared node latency cache with a red result.
-      if (!res.targetBlocked) {
-        poolsNodeLatencyMap.set(`${acc.proxyPoolId}:${node}`, {
-          ok: res.ok, latencyMs: res.latencyMs, message: res.message,
-        });
-        if (source === "pools") saveNodeLatencyCache(poolsNodeLatencyMap);
-      }
     }
   } finally {
     check.finish();
@@ -1765,7 +1759,7 @@ function getPinnedRailProviders(state: ManagerSnapshot): string[] {
   if (stored !== null) {
     return stored.filter((id) => enabledIds.has(id));
   }
-  const withAccounts = ["muse", "hark", "cue", "xiaodou", "dot"].filter(
+  const withAccounts = ["muse", "hark", "momo", "cue", "xiaodou", "dot"].filter(
     (pid) => enabledIds.has(pid) && state.accounts.some((a) => a.providerId === pid)
   );
   if (withAccounts.length > 0) return withAccounts;
@@ -1818,8 +1812,8 @@ let poolsTestingPoolId: string | null = null;
 let poolsRefreshingSubPoolId: string | null = null;
 const poolsNodeLatencyMap = new Map<string, ProxyPoolSubLatency>();
 loadNodeLatencyCache(poolsNodeLatencyMap);
-const poolsTestingSet = new Set<string>();
-const poolsAutoTestedOnOpen = new Set<string>();
+const poolTestProgress = new Map<string, { pending: Set<string>; total: number }>();
+let poolProgressRender: number | undefined;
 const BB_AUTO_CONTROL_KEY = "agentme.bbAutoControl.v1";
 let bbAutoControlEnabled = (() => {
   try {
@@ -2904,77 +2898,74 @@ async function runWithConcurrency<T>(
   );
 }
 
-async function testPoolsLatencies(poolIds: string[]): Promise<void> {
+function startPoolTest(pool: ProxyPool): void {
+  const pending = new Set([
+    ...(pool.subscriptionNodes ?? []).filter(n => n.enabled && !n.unsupported).map(n => n.id),
+    ...pool.proxies,
+  ]);
+  for (const key of pending) poolsNodeLatencyMap.delete(`${pool.id}:${key}`);
+  poolTestProgress.set(pool.id, { pending, total: pending.size });
+}
+
+async function testPoolNodes(pool: ProxyPool, providerId: ProviderId): Promise<ProxyPoolNodeTestResult[]> {
+  const progress = poolTestProgress.get(pool.id);
+  const collected: ProxyPoolNodeTestResult[] = [];
+  const test = async (rawProxies: string[], subscriptionNodes: SubscriptionNode[] | null) => {
+    const rows = await probePoolNodes({
+      providerId, rawProxies, subscriptionNodes, bypassTun: pool.bypassTun ?? true,
+    }, (key, entry) => {
+      if (poolTestProgress.get(pool.id) !== progress || !progress?.pending.delete(key)) return;
+      poolsNodeLatencyMap.set(`${pool.id}:${key}`, entry);
+      if (!activeRoutePicker || poolProgressRender !== undefined) return;
+      poolProgressRender = window.setTimeout(() => {
+        poolProgressRender = undefined;
+        if (activeRoutePicker && poolTestProgress.size) renderRoutePickerPopover();
+      }, 150);
+    });
+    for (const row of rows) progress?.pending.delete(row.nodeId || row.proxy);
+    recordPoolNodeLatencies(poolsNodeLatencyMap, pool.id, rows);
+    collected.push(...rows);
+  };
+  if (pool.subscriptionNodes?.length) await test([], pool.subscriptionNodes);
+  if (pool.proxies.length) await test(pool.proxies, null);
+  return collected;
+}
+
+async function testPoolsLatencies(mode: "missing" | "all"): Promise<void> {
   if (!snapshot) return;
   const curState = snapshot;
   const mobile = isMobilePlatform(curState.platform);
-  const poolsById = new Map(curState.proxyPools?.map((p) => [p.id, p]));
-  const targetPoolIds = poolIds.filter((id) => !poolsTestingSet.has(id) && (!mobile || poolsById.get(id)?.proxies.length));
-  if (targetPoolIds.length === 0) return;
-  for (const id of targetPoolIds) {
-    poolsTestingSet.add(id);
+  const cache = mode === "missing" ? poolsNodeLatencyMap : undefined;
+  const targets = (curState.proxyPools ?? [])
+    .filter((pool) => !poolTestProgress.has(pool.id))
+    .map((pool) => ({ ...pool, ...poolNodesToTest(pool, mobile, cache) }))
+    .filter((pool) => pool.subscriptionNodes.length || pool.proxies.length);
+  if (!targets.length) return;
+  const jobs = targets.map(pool => ({
+    pool, provider: resolveProxyPoolTestProviderId(
+      [], curState.selectedProviderId, pool.subscriptionNodes.length > 0, curState.providers
+    ),
+  }));
+  for (const pool of targets) startPoolTest(pool);
+  try {
+    // The button may have been rendered before its measurement expired.
+    if (activeRoutePicker?.anchorEl.querySelector(".route-lat")) rerenderPreservingScroll();
+    renderRoutePickerPopover();
+  } catch (error) {
+    for (const pool of targets) poolTestProgress.delete(pool.id);
+    throw error;
   }
-  renderRoutePickerPopover();
-  const fallbackPid = curState.selectedProviderId;
-  await runWithConcurrency(targetPoolIds, PROXY_POOL_TEST_CONCURRENCY, async (poolId) => {
-    const pool = poolsById.get(poolId);
-    if (!pool) {
-      poolsAutoTestedOnOpen.delete(poolId);
-      poolsTestingSet.delete(poolId);
-      return;
-    }
-    const subNodes = mobile ? [] : (pool.subscriptionNodes ?? []).filter((n) => n.enabled && !n.unsupported);
-    const targetProv = resolveProxyPoolTestProviderId(
-      [],
-      fallbackPid,
-      subNodes.length > 0,
-      curState.providers
-    );
-    let completed = false;
+  await runWithConcurrency(jobs, PROXY_POOL_TEST_CONCURRENCY, async ({ pool, provider }) => {
     try {
-      const collected: ProxyPoolNodeTestResult[] = [];
-      if (subNodes.length > 0) {
-        const subRes = await invoke<ProxyPoolNodeTestResult[]>("test_proxy_pool", {
-          providerId: targetProv,
-          rawProxies: [],
-          subscriptionNodes: subNodes,
-          bypassTun: pool.bypassTun ?? true,
-        });
-        collected.push(...subRes);
-      }
-      if (pool.proxies.length > 0) {
-        const manRes = await invoke<ProxyPoolNodeTestResult[]>("test_proxy_pool", {
-          providerId: targetProv,
-          rawProxies: pool.proxies,
-          subscriptionNodes: null,
-          bypassTun: pool.bypassTun ?? true,
-        });
-        collected.push(...manRes);
-      }
-      for (const r of collected) {
-        const lat: ProxyPoolSubLatency = {
-          ok: r.ok,
-          latencyMs: r.latencyMs,
-          targetBlocked: r.targetBlocked,
-          message: r.message,
-        };
-        if (r.nodeId) poolsNodeLatencyMap.set(`${poolId}:${r.nodeId}`, lat);
-        if (r.proxy) poolsNodeLatencyMap.set(`${poolId}:${r.proxy}`, lat);
-      }
-      saveNodeLatencyCache(poolsNodeLatencyMap);
-      completed = true;
-    } catch {
-      // Leave untested nodes untouched and allow the next opening to retry.
-      poolsAutoTestedOnOpen.delete(poolId);
+      await testPoolNodes(pool, provider);
+    } catch (error) {
+      if (activeRoutePicker) showInlineNotice(redactProxyCredentialsInText(String(error)));
     } finally {
-      if (!completed) poolsAutoTestedOnOpen.delete(poolId);
-      poolsTestingSet.delete(poolId);
+      poolTestProgress.delete(pool.id);
       if (activeRoutePicker) renderRoutePickerPopover();
     }
   });
-  if (!activeRoutePicker) {
-    rerenderPreservingScroll();
-  }
+  rerenderPreservingScroll();
 }
 
 function renderRoutePickerPopover(): void {
@@ -3000,6 +2991,7 @@ function renderRoutePickerPopover(): void {
     closeRoutePicker();
     return;
   }
+  const listTop = pop.querySelector(".route-picker-list")?.scrollTop ?? 0;
   pop.innerHTML = buildRoutePickerPopoverHtml({
     kind: st.kind,
     currentValue: st.currentValue,
@@ -3009,9 +3001,12 @@ function renderRoutePickerPopover(): void {
     searchQuery: st.searchQuery,
     pools,
     nodeLatencyMap: poolsNodeLatencyMap,
-    testingPoolIds: poolsTestingSet,
+    testingPoolIds: new Set(poolTestProgress.keys()),
+    testProgress: poolTestProgress,
     mobile: isMobilePlatform(snapshot.platform),
   });
+  const list = pop.querySelector(".route-picker-list");
+  if (list && listTop) list.scrollTop = listTop;
   const searchEl = pop.querySelector<HTMLInputElement>("#route-picker-search-input");
   if (prevSearch && searchEl) {
     searchEl.focus({ preventScroll: true });
@@ -3024,11 +3019,12 @@ function renderRoutePickerPopover(): void {
   searchEl?.addEventListener("input", () => {
     if (!activeRoutePicker) return;
     activeRoutePicker.searchQuery = searchEl.value;
+    if (list) list.scrollTop = 0;
     renderRoutePickerPopover();
   });
   pop.querySelector("#route-picker-speedtest-btn")?.addEventListener("click", (ev) => {
     ev.stopPropagation();
-    void testPoolsLatencies(pools.map((p) => p.id));
+    void testPoolsLatencies("all");
   });
   pop.querySelectorAll<HTMLButtonElement>("[data-route-pick-value]").forEach((btn) => {
     btn.addEventListener("click", (ev) => {
@@ -3100,25 +3096,7 @@ function openRoutePickerFromTrigger(trigger: HTMLElement): void {
     anchorEl: trigger,
   };
   renderRoutePickerPopover();
-  const mobile = isMobilePlatform(snapshot.platform);
-  const untestedPoolIds = (snapshot.proxyPools ?? [])
-    .filter((pool) => {
-      if (poolsAutoTestedOnOpen.has(pool.id) || poolsTestingSet.has(pool.id)) return false;
-      const enabledSubs = mobile ? [] : (pool.subscriptionNodes ?? []).filter((n) => n.enabled && !n.unsupported);
-      const hasNodes = enabledSubs.length > 0 || pool.proxies.length > 0;
-      if (!hasNodes) return false;
-      return (
-        !enabledSubs.some((n) => poolsNodeLatencyMap.has(`${pool.id}:${n.id}`)) &&
-        !pool.proxies.some((p) => poolsNodeLatencyMap.has(`${pool.id}:${p}`))
-      );
-    })
-    .map((p) => p.id);
-  if (untestedPoolIds.length > 0) {
-    for (const id of untestedPoolIds) {
-      poolsAutoTestedOnOpen.add(id);
-    }
-    void testPoolsLatencies(untestedPoolIds);
-  }
+  void testPoolsLatencies("missing");
 }
 
 function syncRoutePickerPopoverAfterRender(): void {
@@ -3409,7 +3387,7 @@ function renderDesktopDetailDrawer(
   const drawerAvatarUrl = resolveAccountAvatarUrl(acc);
   const drawerName = sidebarAccountName(acc);
   const avatarInitial = Array.from((drawerName || "A").trim())[0]?.toUpperCase() || "A";
-  const toneClass = ["muse", "hark", "cue", "xiaodou", "dot"].includes(acc.providerId) ? acc.providerId : "";
+  const toneClass = ["muse", "hark", "momo", "cue", "xiaodou", "dot"].includes(acc.providerId) ? acc.providerId : "";
   const modeLabel =
     acc.providerId === "cue" || acc.providerId === "xiaodou" || acc.providerId === "dot" || lightweight
       ? t("协议模式")
@@ -5176,9 +5154,8 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
         if (modal.kind === "proxy-pool") render();
       });
     }
-    return loadedProxyPoolModal.renderProxyPoolModalHtml(state, modal, provider, modalOverlayClass(), {
+    return loadedProxyPoolModal.renderProxyPoolModalHtml(state, modal, modalOverlayClass(), {
       resolvePoolNodeDisplayName,
-      resolveProxyPoolTestProviderId,
     });
   }
   if (modal.kind === "custom-provider") {
@@ -7675,7 +7652,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
         <div class="stage-card">
           <div class="stage-logo-tile group-stage-icon">${ICON_GROUP}</div>
           <div class="placeholder-title">${tHtml("创建你的跨服务 AI 群聊")}</div>
-          <div class="placeholder-desc">${tHtml("支持 Muse / Hark / Cue 网页账号与 OpenAI API / 本地 CLI 混编入群，内置并行、评审流、A2A 接力与独立会话绑定。")}</div>
+          <div class="placeholder-desc">${tHtml("可将 Muse、Hark、Momo、Cue 等网页账号与 OpenAI API、本地 CLI 加入同一群聊，支持并行、评审流、A2A 接力与独立会话绑定。")}</div>
           <div class="stage-card-actions">
             <button id="stage-create-group-btn" class="btn primary" type="button">${tHtml("+ 创建群聊")}</button>
           </div>
@@ -9422,54 +9399,28 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     btn.addEventListener("click", async (ev) => {
       ev.stopPropagation();
       const poolId = btn.dataset.poolSpeedtest;
-      if (!poolId || poolsTestingPoolId) return;
+      if (!poolId || poolsTestingPoolId || poolTestProgress.has(poolId)) return;
       const pool = (state.proxyPools ?? []).find((p) => p.id === poolId);
       if (!pool) return;
-      const subNodes = isMobilePlatform(state.platform) ? [] : pool.subscriptionNodes ?? [];
-      if (subNodes.length === 0 && pool.proxies.length === 0) return;
+      const subNodes = isMobilePlatform(state.platform) ? [] : (pool.subscriptionNodes ?? []).filter((n) => n.enabled);
+      if (!subNodes.length && !pool.proxies.length) return;
       const targetProv = resolveProxyPoolTestProviderId([], provider.id, subNodes.length > 0, state.providers);
       poolsTestingPoolId = poolId;
+      const target = { ...pool, subscriptionNodes: subNodes };
+      startPoolTest(target);
       poolsSubMessage = null;
-      rerenderPreservingScroll();
       try {
-        const collected: ProxyPoolNodeTestResult[] = [];
-        if (subNodes.length > 0) {
-          const subRes = await invoke<ProxyPoolNodeTestResult[]>("test_proxy_pool", {
-            providerId: targetProv,
-            rawProxies: [],
-            subscriptionNodes: subNodes,
-            bypassTun: pool.bypassTun ?? true,
-          });
-          collected.push(...subRes);
-        }
-        if (pool.proxies.length > 0) {
-          const manRes = await invoke<ProxyPoolNodeTestResult[]>("test_proxy_pool", {
-            providerId: targetProv,
-            rawProxies: pool.proxies,
-            subscriptionNodes: null,
-            bypassTun: pool.bypassTun ?? true,
-          });
-          collected.push(...manRes);
-        }
-        for (const r of collected) {
-          const lat: ProxyPoolSubLatency = {
-            ok: r.ok,
-            latencyMs: r.latencyMs,
-            targetBlocked: r.targetBlocked,
-            message: r.message,
-          };
-          if (r.nodeId) poolsNodeLatencyMap.set(`${poolId}:${r.nodeId}`, lat);
-          if (r.proxy) poolsNodeLatencyMap.set(`${poolId}:${r.proxy}`, lat);
-        }
-        saveNodeLatencyCache(poolsNodeLatencyMap);
-        const okCnt = collected.filter((r) => r.ok || r.targetBlocked).length;
+        rerenderPreservingScroll();
+        const collected = await testPoolNodes(target, targetProv);
+        const okCnt = collected.filter(isUsableNodeLatency).length;
         poolsSubMessage = {
           ok: okCnt > 0,
           text: t("测速完成：{0}/{1} 个节点可用，下拉列表已按延迟排序", okCnt, collected.length),
         };
       } catch (err) {
-        poolsSubMessage = { ok: false, text: String(err) };
+        poolsSubMessage = { ok: false, text: redactProxyCredentialsInText(String(err)) };
       } finally {
+        poolTestProgress.delete(poolId);
         poolsTestingPoolId = null;
         rerenderPreservingScroll();
       }
@@ -12761,9 +12712,10 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     document.querySelector("#pool-sub-keep-ok-btn")?.addEventListener("click", () => {
       if (modal.kind !== "proxy-pool") return;
       const map = modal.subTestMap ?? {};
+      if (!Object.values(map).some((r) => isFreshNodeLatency(r))) return;
       modal.subNodes = modal.subNodes.map((n) => ({
         ...n,
-        enabled: Boolean(map[n.id]?.ok),
+        enabled: isFreshNodeLatency(map[n.id]) && isUsableNodeLatency(map[n.id]),
       }));
       render();
     });
@@ -12772,8 +12724,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       const map = modal.subTestMap ?? {};
       const rank = (n: SubscriptionNode) => {
         const r = map[n.id];
-        if (!r) return Number.MAX_SAFE_INTEGER;
-        if (!r.ok) return Number.MAX_SAFE_INTEGER - 1;
+        if (!isFreshNodeLatency(r)) return Number.MAX_SAFE_INTEGER;
+        if (!isUsableNodeLatency(r)) return Number.MAX_SAFE_INTEGER - 1;
         return r.latencyMs;
       };
       modal.subNodes = [...modal.subNodes].sort((a, b) => rank(a) - rank(b));
@@ -12908,58 +12860,37 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       cur.error = undefined;
       if (targetTab === "sub") {
         cur.subError = undefined;
+        cur.subTestMap = {};
       }
       render();
       try {
         if (targetTab === "sub") {
-          const res = await invoke<ProxyPoolNodeTestResult[]>("test_proxy_pool", {
+          const res = await probePoolNodes({
             providerId: targetProviderId,
             rawProxies: [],
             subscriptionNodes: cur.subNodes,
             bypassTun: cur.bypassTunDraft,
+          }, (key, entry) => {
+            if (modal !== cur || !cur.subTestMap) return;
+            cur.subTestMap[key] = entry;
+            const row = document.querySelector(`.pool-sub-list [data-sub-node-id="${CSS.escape(key)}"]`);
+            const badge = row?.closest(".pool-sub-item")?.querySelector(".pool-sub-latency");
+            if (badge && loadedProxyPoolModal) badge.outerHTML = loadedProxyPoolModal.renderSubProbeBadge(entry);
           });
           if (modal === cur) {
-            const nextMap: Record<string, ProxyPoolSubLatency> = {};
-            for (const r of res) {
-              if (r.nodeId) {
-                const entry = {
-                  ok: r.ok,
-                  latencyMs: r.latencyMs,
-                  targetBlocked: r.targetBlocked,
-                  message: r.message,
-                };
-                nextMap[r.nodeId] = entry;
-                if (cur.poolId) {
-                  poolsNodeLatencyMap.set(`${cur.poolId}:${r.nodeId}`, entry);
-                }
-              }
-            }
-            cur.subTestMap = nextMap;
-            if (cur.poolId) saveNodeLatencyCache(poolsNodeLatencyMap);
+            const rows = recordPoolNodeLatencies(poolsNodeLatencyMap, cur.poolId, res);
+            cur.subTestMap = Object.fromEntries(rows.filter((r) => r.nodeId).map((r) => [r.nodeId, r]));
           }
         } else {
           const lines = cur.proxiesDraft.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
-          const res = await invoke<ProxyPoolNodeTestResult[]>("test_proxy_pool", {
+          const res = await probePoolNodes({
             providerId: targetProviderId,
             rawProxies: lines,
             subscriptionNodes: null,
             bypassTun: cur.bypassTunDraft,
           });
           if (modal === cur) {
-            cur.testResults = res;
-            if (cur.poolId) {
-              for (const r of res) {
-                if (r.proxy) {
-                  poolsNodeLatencyMap.set(`${cur.poolId}:${r.proxy}`, {
-                    ok: r.ok,
-                    latencyMs: r.latencyMs,
-                    targetBlocked: r.targetBlocked,
-                    message: r.message,
-                  });
-                }
-              }
-              saveNodeLatencyCache(poolsNodeLatencyMap);
-            }
+            cur.testResults = recordPoolNodeLatencies(poolsNodeLatencyMap, cur.poolId, res);
           }
         }
       } catch (err) {
@@ -14928,19 +14859,6 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       });
       if (modal === currentModal) {
         currentModal.proxyTestResult = res;
-        const pid = currentModal.proxyPoolIdDraft.trim();
-        const nid = currentModal.proxyPoolNodeIdDraft.trim();
-        if (pid && nid) {
-          const rawKey = nid.startsWith("manual:") ? nid.slice("manual:".length) : nid;
-          if (!res.targetBlocked) {
-            poolsNodeLatencyMap.set(`${pid}:${rawKey}`, {
-              ok: res.ok,
-              latencyMs: res.latencyMs,
-              message: res.message,
-            });
-            saveNodeLatencyCache(poolsNodeLatencyMap);
-          }
-        }
       }
     } catch (err) {
       if (modal === currentModal) {

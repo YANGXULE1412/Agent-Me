@@ -2,8 +2,26 @@
 use crate::site_adapters::SiteAdapterConfig;
 
 #[cfg(desktop)]
+pub(super) const MOMO_SIGNIN_INIT_JS: &str = r#"(() => {
+  if (window.top !== window || location.origin !== 'https://hey-momo.com') return;
+  let lastClick = 0;
+  document.addEventListener('click', event => {
+    if (!event.isTrusted || document.hidden) return;
+    const button = event.target?.closest?.('main.login.signin .signin-ways button.way.google');
+    if (!button || button.disabled) return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    const now = Date.now();
+    if (now - lastClick < 1500) return;
+    lastClick = now;
+    location.assign('https://hey-momo.com/__agentme/momo-signin');
+  }, true);
+})();"#;
+
+#[cfg(desktop)]
 pub(super) const PROTOCOL_CAPTURE_INIT_JS: &str = r#"(() => {
   try {
+    if (/(^|\.)hey-momo\.com$/i.test(location.hostname)) return;
     if (window.__maamProtoCaptureInstalled) return;
     window.__maamProtoCaptureInstalled = true;
     window.__maamProtoCaptureLogs = window.__maamProtoCaptureLogs || [];
@@ -1617,12 +1635,14 @@ __MAAM_AUTO_APPROVE_WATCHER__
         try { sessionStorage.setItem('__maam_typed_phone__', window.__maamTypedPhone); } catch (_) {}
       }
     };
-    document.addEventListener('input', (e) => capture(e.target), true);
-    document.addEventListener('change', (e) => capture(e.target), true);
-    document.addEventListener('blur', (e) => capture(e.target), true);
-    document.addEventListener('submit', () => {
-      document.querySelectorAll('input').forEach(capture);
-    }, true);
+    if (!/(^|\.)hey-momo\.com$/i.test(initHost)) {
+      document.addEventListener('input', (e) => capture(e.target), true);
+      document.addEventListener('change', (e) => capture(e.target), true);
+      document.addEventListener('blur', (e) => capture(e.target), true);
+      document.addEventListener('submit', () => {
+        document.querySelectorAll('input').forEach(capture);
+      }, true);
+    }
     window.addEventListener('keydown', (e) => {
       if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey) {
         const m = e.key && e.key.match(/^[1-9]$/);
@@ -2102,6 +2122,17 @@ pub(super) const IDENTITY_PROBE_JS: &str = r#"(() => {
   try {
     const pendingHotkey = window.__maamPendingHotkey || null;
     window.__maamPendingHotkey = null;
+    // Momo uses the same URL before and after sign-in. Ignore messages and unrelated forms.
+    if (location.origin === 'https://hey-momo.com' && !window.__maamIsCustom) {
+      const visible = selector => Array.from(document.querySelectorAll(selector))
+        .some(el => el.getClientRects().length && getComputedStyle(el).visibility !== 'hidden');
+      const loggedOut = visible('main.login.signin');
+      const auth = !loggedOut && visible('.thread-body form.composer textarea.field');
+      return JSON.stringify({
+        auth, loggedOut, email: '', displayName: '', agentName: '', typed: '',
+        pendingHotkey, replyPending: auth && visible('.thread-body .msg.working, form.composer .send[data-mode="stop"]'),
+      });
+    }
     document.querySelectorAll('input').forEach((el) => {
       const v = (el.value || '').trim();
       if (/^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$/.test(v)) {
@@ -3194,10 +3225,17 @@ pub(super) const IDENTITY_PROBE_JS: &str = r#"(() => {
 })()"#;
 
 #[cfg(desktop)]
+pub(super) fn build_momo_chat_js(action: &str, id: &str, prompt: Option<&str>) -> String {
+  let args = serde_json::json!({ "action": action, "id": id, "prompt": prompt });
+  format!("({})({args})", include_str!("momo_chat.js"))
+}
+
+#[cfg(desktop)]
 pub(super) fn build_new_chat_click_js(adapter: &SiteAdapterConfig) -> String {
   let adapter_json = serde_json::to_string(adapter).unwrap_or_else(|_| "{}".to_string());
   r#"(() => {
   try {
+    if (/(^|\.)hey-momo\.com$/i.test(location.hostname)) return JSON.stringify({ clicked: false });
     const adapter = __ADAPTER__;
     const sels = Array.isArray(adapter.newChatSelectors) ? adapter.newChatSelectors : [];
     for (const sel of sels) {
@@ -3236,6 +3274,7 @@ pub(super) fn build_group_attach_file_js(adapter: &SiteAdapterConfig, attachment
   let content_json = serde_json::to_string(&attachment.content).unwrap_or_else(|_| "\"\"".to_string());
   r#"(() => {
   try {
+    if (/(^|\.)hey-momo\.com$/i.test(location.hostname)) return JSON.stringify({ dispatched: false });
     const adapter = __ADAPTER__;
     const fileName = __FILENAME__;
     const mimeType = __MIME__;
@@ -3359,6 +3398,7 @@ pub(super) fn build_group_attach_binary_file_js(
   let b64_json = serde_json::to_string(attachment.data_base64.trim()).unwrap_or_else(|_| "\"\"".to_string());
   r#"(() => {
   try {
+    if (/(^|\.)hey-momo\.com$/i.test(location.hostname)) return JSON.stringify({ dispatched: false });
     const adapter = __ADAPTER__;
     const fileName = __FILENAME__;
     const mimeType = __MIME__;
@@ -3482,6 +3522,7 @@ pub(super) fn build_group_check_attached_js(adapter: &SiteAdapterConfig, filenam
   let name_json = serde_json::to_string(filename).unwrap_or_else(|_| "\"\"".to_string());
   r#"(() => {
   try {
+    if (/(^|\.)hey-momo\.com$/i.test(location.hostname)) return JSON.stringify({ ready: false });
     const adapter = __ADAPTER__;
     const fileName = __FILENAME__;
     const isVisibleEl = (el) => {
@@ -3733,6 +3774,9 @@ pub(super) fn build_group_send_js(adapter: &SiteAdapterConfig, job_id: &str, pro
   let prompt_json = serde_json::to_string(prompt_text).unwrap_or_else(|_| "\"\"".to_string());
   r#"(() => {
   try {
+    if (/(^|\.)hey-momo\.com$/i.test(location.hostname)) {
+      return JSON.stringify({ ok: false, error: '请使用 Momo 账号并打开 Momo 本人的对话' });
+    }
     const adapter = __ADAPTER__;
     const jobId = __JOB_ID__;
     const promptText = __PROMPT__;
@@ -4289,6 +4333,9 @@ pub(super) fn build_group_poll_js(adapter: &SiteAdapterConfig, job_id: &str) -> 
   let job_json = serde_json::to_string(job_id).unwrap_or_else(|_| "\"\"".to_string());
   r#"(() => {
   try {
+    if (/(^|\.)hey-momo\.com$/i.test(location.hostname)) {
+      return JSON.stringify({ state: 'error', error: '页面已切换到 Momo，已停止读取' });
+    }
     const adapter = __ADAPTER__;
     const jobId = __JOB_ID__;
     const job = window.__maamGroupJobs && window.__maamGroupJobs[jobId];
@@ -5401,6 +5448,9 @@ pub(super) fn build_group_sync_latest_js(adapter: &SiteAdapterConfig, raw_user_c
   let query_json = serde_json::to_string(raw_user_content).unwrap_or_else(|_| "\"\"".to_string());
   r#"(() => {
   try {
+    if (/(^|\.)hey-momo\.com$/i.test(location.hostname)) {
+      return JSON.stringify({ error: '请使用 Momo 账号并打开 Momo 本人的对话' });
+    }
     const adapter = __ADAPTER__;
     const rawUserContent = __QUERY__;
     const endMarker = '（请直接回答「当前问题」，不要复述上方方括号标题）';
@@ -5826,6 +5876,7 @@ pub(super) fn build_group_sync_latest_js(adapter: &SiteAdapterConfig, raw_user_c
 
 pub(super) const WEBVIEW_BROWSER_DIRECT_CONTROL_JS: &str = r#"(() => {
   try {
+    if (/(^|\.)hey-momo\.com$/i.test(location.hostname)) return;
     if (window !== window.top || window.__maamBrowserDirectHooked) return;
     window.__maamBrowserDirectHooked = true;
     const EXCLUDE_BTN_RE = /^(?:\+|×|取消|关闭|语音|麦克风|通话|附件|文件|图片|上传|停止|新对话|voice|mic|attach|upload|stop|cancel|close)/i;

@@ -15,6 +15,10 @@ impl ProviderId {
     Self("hark".to_string())
   }
 
+  pub fn momo() -> Self {
+    Self("momo".to_string())
+  }
+
   pub fn cue() -> Self {
     Self("cue".to_string())
   }
@@ -47,6 +51,10 @@ impl ProviderId {
     self.0 == "hark"
   }
 
+  pub fn is_momo(&self) -> bool {
+    self.0 == "momo"
+  }
+
   pub fn is_cue(&self) -> bool {
     self.0 == "cue"
   }
@@ -73,7 +81,12 @@ impl ProviderId {
   }
 
   pub fn is_builtin(&self) -> bool {
-    self.is_muse() || self.is_hark() || self.is_cue() || self.is_xiaodou() || self.is_dot()
+    self.is_muse()
+      || self.is_hark()
+      || self.is_momo()
+      || self.is_cue()
+      || self.is_xiaodou()
+      || self.is_dot()
   }
 
   pub fn is_custom(&self) -> bool {
@@ -84,6 +97,7 @@ impl ProviderId {
     let clean = value.trim().to_ascii_lowercase();
     if clean == "muse"
       || clean == "hark"
+      || clean == "momo"
       || clean == "cue"
       || clean == "xiaodou"
       || clean == "dot"
@@ -188,6 +202,25 @@ pub fn builtin_provider_specs() -> Vec<ProviderSpec> {
       allowed_hosts: vec![
         "app.hark.com".to_string(),
         "hark.com".to_string(),
+        "appleid.apple.com".to_string(),
+        "idmsa.apple.com".to_string(),
+      ],
+    },
+    ProviderSpec {
+      info: ProviderInfo {
+        id: ProviderId::momo(),
+        name: "Hey Momo".to_string(),
+        short_name: "Momo".to_string(),
+        enabled: true,
+        status_text: "已启用 · 网页隔离".to_string(),
+        entry_url: "https://hey-momo.com/app#/chat/momo".to_string(),
+        homepage_url: "https://hey-momo.com/".to_string(),
+        callback_origins: vec!["https://hey-momo.com".to_string()],
+        verified_methods: vec!["email".to_string()],
+        is_custom: false,
+      },
+      allowed_hosts: vec![
+        "hey-momo.com".to_string(),
         "appleid.apple.com".to_string(),
         "idmsa.apple.com".to_string(),
       ],
@@ -433,6 +466,8 @@ fn is_embedded_widget_url(url: &Url, host: &str) -> bool {
     && url.path().starts_with("/recaptcha")
 }
 
+pub(crate) const MOMO_BROWSER_SIGNIN: &str = "https://hey-momo.com/__agentme/momo-signin";
+
 pub fn classify_top_level_url(spec: &ProviderSpec, url: &Url, allow_blank: bool) -> NavigationDecision {
   let raw = url.as_str();
   if raw == "about:srcdoc"
@@ -450,7 +485,9 @@ pub fn classify_top_level_url(spec: &ProviderSpec, url: &Url, allow_blank: bool)
   let Some(host) = url.host_str() else {
     return NavigationDecision::Deny;
   };
-  if host_matches(host, "accounts.google.com") {
+  if host_matches(host, "accounts.google.com")
+    || (spec.info.id.is_momo() && raw == MOMO_BROWSER_SIGNIN)
+  {
     return NavigationDecision::ExternalGoogleOAuth;
   }
   if spec
@@ -475,4 +512,50 @@ pub fn is_verified_callback_origin(spec: &ProviderSpec, url: &Url) -> bool {
     .callback_origins
     .iter()
     .any(|allowed| allowed.eq_ignore_ascii_case(&origin))
+}
+
+#[cfg(test)]
+mod tests {
+  use super::{classify_top_level_url, resolve_provider, NavigationDecision, ProviderId};
+  use url::Url;
+
+  #[test]
+  fn momo_is_a_builtin_web_provider() {
+    let id = ProviderId::parse("MOMO").expect("momo provider id");
+    assert!(id.is_builtin());
+    assert!(id.is_momo());
+    let spec = resolve_provider(&id).expect("momo provider spec");
+    assert_eq!(spec.info.short_name, "Momo");
+    assert_eq!(spec.info.entry_url, "https://hey-momo.com/app#/chat/momo");
+    assert_eq!(
+      classify_top_level_url(
+        &spec,
+        &Url::parse("https://hey-momo.com/app#/chat/momo").expect("momo url"),
+        false,
+      ),
+      NavigationDecision::AllowHttps
+    );
+  }
+
+  #[test]
+  fn momo_browser_signin_is_local_to_the_exact_builtin_route() {
+    let momo = resolve_provider(&ProviderId::momo()).unwrap();
+    let url = Url::parse(super::MOMO_BROWSER_SIGNIN).unwrap();
+    assert_eq!(classify_top_level_url(&momo, &url, false), NavigationDecision::ExternalGoogleOAuth);
+    let hark = resolve_provider(&ProviderId::hark()).unwrap();
+    assert_eq!(classify_top_level_url(&hark, &url, false), NavigationDecision::Deny);
+    let other = url.join("?next=elsewhere").unwrap();
+    assert_ne!(classify_top_level_url(&momo, &other, false), NavigationDecision::ExternalGoogleOAuth);
+  }
+
+  #[test]
+  fn momo_does_not_inherit_custom_site_navigation() {
+    let spec = resolve_provider(&ProviderId::momo()).unwrap();
+    for url in ["http://hey-momo.com/app", "https://hey-momo.com.example.org/app", "https://app.hark.com/"] {
+      assert_eq!(
+        classify_top_level_url(&spec, &Url::parse(url).unwrap(), false),
+        NavigationDecision::Deny
+      );
+    }
+  }
 }

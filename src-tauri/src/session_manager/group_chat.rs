@@ -154,6 +154,8 @@ impl SessionManager {
       "Muse"
     } else if provider_id.is_hark() {
       "Hark"
+    } else if provider_id.is_momo() {
+      "Momo"
     } else if provider_id.is_cue() {
       "Cue"
     } else if provider_id.is_xiaodou() {
@@ -1849,6 +1851,16 @@ impl SessionManager {
       Ok((snap, user_msg_id))
   }
 
+  // 旧版用户可能把 Momo 加成了自定义站点，同样不能走通用抓取或自动重发。
+  fn uses_momo_chat(provider: &ProviderId) -> bool {
+    provider.is_momo()
+      || (provider.is_custom()
+        && resolve_provider(provider)
+          .and_then(|spec| Url::parse(&spec.info.entry_url).ok())
+          .and_then(|url| url.host_str().map(|h| crate::providers::host_matches(h, "hey-momo.com")))
+          .unwrap_or(false))
+  }
+
   #[allow(clippy::too_many_arguments)]
   pub(super) async fn run_group_member_turn_with_failover(
     self: &Arc<Self>,
@@ -1894,7 +1906,7 @@ impl SessionManager {
       locked
         .account_cooldown_until_ms
         .insert(member_key.clone(), now + AUTO_ROUTE_COOLDOWN_MS);
-      if locked.store.settings.auto_failover_enabled {
+      if locked.store.settings.auto_failover_enabled && !Self::uses_momo_chat(&member_key.provider_id) {
         if let Some(channel_pid) = auto_channel {
         let Some(g_idx) = locked
           .store
@@ -2180,26 +2192,34 @@ impl SessionManager {
       let (wv, _) = self
         .ensure_group_member_webview_ready(app, &member_key)
         .await?;
-      Self::wake_and_settle_group_webview(&wv).await;
-
-      let host = wv
-        .url()
-        .ok()
-        .and_then(|u| u.host_str().map(|s| s.to_ascii_lowercase()))
-        .unwrap_or_default();
-      let adapter = site_adapters::resolve_adapter_for_host(&app_data_dir, &host);
-      let is_hark = host.contains("hark.com");
-
-      let sync_js = build_group_sync_latest_js(&adapter, &raw_user_content);
-      let res = Self::eval_json_callback(&wv, &sync_js)
-        .await
-        .ok_or_else(|| "读取该账号页面内容超时，请前往原生页面确认后重试".to_string())?;
+      let is_momo = Self::uses_momo_chat(&member_key.provider_id);
+      let (res, is_hark) = if is_momo {
+        let poll_js = build_momo_chat_js("poll", &msg_id, None);
+        let reply = Self::eval_momo_chat(&wv, &poll_js).await.map_err(|(_, err)| err)?;
+        if reply["state"] != "done" {
+          return Err("Momo 尚未确认完成本次回复，请稍后再同步".to_string());
+        }
+        (reply, false)
+      } else {
+        Self::wake_and_settle_group_webview(&wv).await;
+        let host = wv
+          .url()
+          .ok()
+          .and_then(|u| u.host_str().map(|s| s.to_ascii_lowercase()))
+          .unwrap_or_default();
+        let adapter = site_adapters::resolve_adapter_for_host(&app_data_dir, &host);
+        let sync_js = build_group_sync_latest_js(&adapter, &raw_user_content);
+        let reply = Self::eval_json_callback(&wv, &sync_js)
+          .await
+          .ok_or_else(|| "读取该账号页面内容超时，请前往原生页面确认后重试".to_string())?;
+        (reply, host.contains("hark.com"))
+      };
       let raw_text = res
         .get("text")
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
-      let mut final_text = Self::clean_extracted_reply_text(&raw_text);
+      let mut final_text = if is_momo { raw_text } else { Self::clean_extracted_reply_text(&raw_text) };
       if is_hark && !final_text.trim().is_empty() {
         final_text = self
           .extract_hark_expanded_card_if_needed(&wv, &final_text)
@@ -4257,6 +4277,10 @@ impl SessionManager {
     attachment: Option<&GroupAttachment>,
     hop_depth: u8,
   ) -> Option<Option<String>> {
+    // 自定义站点只走隔离 WebView。永远不要把它们落入 Muse/Cue 的原生协议分支。
+    if member_key.provider_id.is_custom() || member_key.provider_id.is_momo() {
+      return None;
+    }
     let base_key = base_account_key(member_key);
     let (enabled, proxy_url, timezone, entry_url, bound_thread_url) = {
       let locked = self.inner.lock().await;
@@ -5531,6 +5555,83 @@ impl SessionManager {
   }
 
   #[cfg(desktop)]
+  async fn eval_momo_chat(
+    wv: &tauri::Webview,
+    script: &str,
+  ) -> Result<serde_json::Value, (GroupReplyStatus, String)> {
+    if !wv.url().is_ok_and(|url| url.as_str() == "https://hey-momo.com/app#/chat/momo") {
+      return Err((GroupReplyStatus::Error, "请在该账号中打开 Momo 本人的对话，再使用群聊".to_string()));
+    }
+    let Some(result) = Self::eval_json_callback(wv, script).await else {
+      return Err((GroupReplyStatus::Error, "Momo 页面无响应，请在原网页核对，未自动重发".to_string()));
+    };
+    if let Some(error) = result["error"].as_str() {
+      let status = if result["state"] == "needs_auth" {
+        GroupReplyStatus::NeedsAuth
+      } else {
+        GroupReplyStatus::Error
+      };
+      return Err((status, error.to_string()));
+    }
+    Ok(result)
+  }
+
+  #[cfg(desktop)]
+  async fn send_momo_chat(
+    &self,
+    app: &AppHandle,
+    group_id: &str,
+    msg_id: &str,
+    wv: &tauri::Webview,
+    prompt: &str,
+  ) -> Result<String, (GroupReplyStatus, String)> {
+    let unconfirmed = || (GroupReplyStatus::Error, "请在 Momo 原网页核对发送结果，未自动重发".to_string());
+    let prepare = build_momo_chat_js("prepare", msg_id, Some(prompt));
+    if Self::eval_momo_chat(wv, &prepare).await?["state"] != "prepared" {
+      return Err(unconfirmed());
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    let pending = {
+      let locked = self.inner.lock().await;
+      locked.store.group_chats.iter().find(|g| g.id == group_id)
+        .and_then(|g| g.messages.iter().find(|m| m.id == msg_id))
+        .is_some_and(|m| m.status == GroupReplyStatus::Sending)
+    };
+    if !pending {
+      return Err((GroupReplyStatus::Error, "群聊任务已取消，未点击发送".to_string()));
+    }
+    let submit = build_momo_chat_js("submit", msg_id, None);
+    if Self::eval_momo_chat(wv, &submit).await?["state"] != "submitted" {
+      return Err(unconfirmed());
+    }
+
+    let poll = build_momo_chat_js("poll", msg_id, None);
+    let mut last = None;
+    for _ in 0..420 {
+      tokio::time::sleep(std::time::Duration::from_millis(450)).await;
+      let result = Self::eval_momo_chat(wv, &poll).await?;
+      let text = result["text"].as_str().unwrap_or("").trim();
+      match result["state"].as_str() {
+        Some("done") if !text.is_empty() => return Ok(text.to_string()),
+        Some("streaming") => {}
+        _ => return Err(unconfirmed()),
+      }
+      if last.as_deref() != Some(text) && (last.is_none() || !text.is_empty()) {
+        if !self
+          .update_group_message_state(
+            app, group_id, msg_id, GroupReplyStatus::Streaming, Some(text.to_string()), None, false,
+          )
+          .await
+        {
+          return Err(unconfirmed());
+        }
+        last = Some(text.to_string());
+      }
+    }
+    Err((GroupReplyStatus::Error, "等待 Momo 回复超时，请在原网页核对，未自动重发".to_string()))
+  }
+
+  #[cfg(desktop)]
   #[allow(clippy::too_many_arguments)]
   pub(super) async fn execute_webview_member_turn(
     self: &Arc<Self>,
@@ -5578,6 +5679,33 @@ impl SessionManager {
           return None;
         }
       };
+
+    // Momo 的好友私聊和助手共用域名，必须在通用导航、附件上传和重试之前分流。
+    if Self::uses_momo_chat(&member_key.provider_id) {
+      let text_only = {
+        let locked = self.inner.lock().await;
+        locked.store.group_chats.iter().find(|g| g.id == group_id)
+          .and_then(|g| g.messages.iter().find(|m| m.id == user_msg_id && m.role == "user"))
+          .is_some_and(|m| m.media.is_empty())
+      };
+      let stage = if attachment.is_some() { fallback_stage_instruction } else { stage_instruction };
+      let outcome = if !text_only || (attachment.is_some() && stage.is_none()) {
+        Err((GroupReplyStatus::Error, "Momo 群聊仅支持纯文本，本次未发送，请移除附件".to_string()))
+      } else {
+        let (_, _, prompt, _) = self
+          .build_turn_prompt_for_member(
+            group_id, member_key, view_instance_id, msg_id, user_msg_id, raw_user_content, stage, hop_depth,
+          )
+          .await?;
+        self.send_momo_chat(app, group_id, msg_id, &wv, &prompt).await
+      };
+      let (status, reply, error) = match outcome {
+        Ok(text) => (GroupReplyStatus::Done, Some(text), None),
+        Err((status, error)) => (status, None, Some(error)),
+      };
+      self.update_group_message_state(app, group_id, msg_id, status, reply.clone(), Some(error), true).await;
+      return reply;
+    }
 
     self
       .prepare_group_member_thread(group_id, member_key, &wv)
@@ -6928,6 +7056,13 @@ impl SessionManager {
     progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
     mut cancel_rx: tokio::sync::oneshot::Receiver<()>,
   ) -> Result<String, String> {
+    if provider_id.is_custom() || provider_id.is_momo() {
+      return Err(if provider_id.is_momo() {
+        "Momo 当前使用内置浏览器网页模式，暂不走原生直连".to_string()
+      } else {
+        "自定义站点仅支持内置浏览器网页操作".to_string()
+      });
+    }
     let uuid = if provider_id.is_external() {
       let trimmed = raw_uuid.trim();
       if trimmed.is_empty() {

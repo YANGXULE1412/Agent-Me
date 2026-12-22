@@ -4179,10 +4179,29 @@ where
   })
 }
 
+#[cfg(not(desktop))]
 const PROXY_LATENCY_PROBE_PRIMARY: &str = "https://www.gstatic.com/generate_204";
+#[cfg(not(desktop))]
 const PROXY_LATENCY_PROBE_FALLBACK: &str = "https://cp.cloudflare.com/generate_204";
-const PROXY_LATENCY_PROBE_LAST_RESORT: &str = "https://example.com/";
 
+/// Mirrors the two HEAD measurements used by Mihomo with unified-delay enabled.
+pub(crate) async fn measure_204_delay(
+  client: &reqwest::Client,
+  url: &str,
+) -> Result<(u16, u64), reqwest::Error> {
+  let once = || async {
+    let start = std::time::Instant::now();
+    let status = client.head(url).send().await?.status().as_u16();
+    Ok::<_, reqwest::Error>((status, (start.elapsed().as_millis() as u64).max(1)))
+  };
+  let first = once().await?;
+  if first.0 != 204 {
+    return Ok(first);
+  }
+  Ok(once().await.unwrap_or(first))
+}
+
+#[cfg(not(desktop))]
 async fn probe_generate_204(
   client: &reqwest::Client,
   url: &str,
@@ -4196,32 +4215,19 @@ async fn probe_generate_204(
     .unwrap_or_else(|| "generate_204".to_string());
 
   let start = std::time::Instant::now();
-  let cold_res = client.get(url).send().await;
-  let cold_ms = start.elapsed().as_millis() as u64;
-
-  let resp = match cold_res {
-    Ok(r) => r,
+  let (code, latency_ms) = match measure_204_delay(client, url).await {
+    Ok(v) => v,
     Err(err) => {
-      let reason = if err.is_timeout() {
-        "连接超时".to_string()
-      } else if err.is_connect() {
-        if used_proxy {
-          "无法连接到代理或代理握手失败".to_string()
-        } else {
-          "无法连接到测速服务器".to_string()
-        }
-      } else {
-        format!("请求失败: {err}")
-      };
+      let reason = if err.is_timeout() { "连接超时" } else { "无法连接到测速服务器" };
       return (
         ProxyTestResult {
           ok: false,
-          latency_ms: cold_ms,
+          latency_ms: start.elapsed().as_millis() as u64,
           status_code: None,
           target_host,
           used_proxy,
           target_blocked: false,
-          message: format!("{err_prefix}（{reason}，耗时 {cold_ms} ms）"),
+          message: format!("{err_prefix}（{reason}）"),
           exit_ip: None,
           exit_location: None,
           route_label: None,
@@ -4230,77 +4236,34 @@ async fn probe_generate_204(
       );
     }
   };
-
-  let code = resp.status().as_u16();
-  let _ = resp.bytes().await;
-  if let Err(reason) = classify_proxy_probe_status(code) {
-    let should_fallback = code != 407;
-    return (
-      ProxyTestResult {
-        ok: false,
-        latency_ms: cold_ms,
-        status_code: Some(code),
-        target_host,
-        used_proxy,
-        target_blocked: is_target_access_restriction(code),
-        message: if is_target_access_restriction(code) {
-          format!("{prefix} · 目标站受限（HTTP {code}，耗时 {cold_ms} ms）")
-        } else {
-          format!("{err_prefix} · {reason}（耗时 {cold_ms} ms）")
-        },
-        exit_ip: None,
-        exit_location: None,
-        route_label: None,
-      },
-      should_fallback,
-    );
-  }
-
-  let warm_start = std::time::Instant::now();
-  let warm_res = client.get(url).send().await;
-  let warm_ms = warm_start.elapsed().as_millis() as u64;
-
-  if let Ok(warm_resp) = warm_res {
-    let warm_code = warm_resp.status().as_u16();
-    let _ = warm_resp.bytes().await;
-    if classify_proxy_probe_status(warm_code).is_ok() {
-      let latency_ms = warm_ms.max(1);
-      return (
-        ProxyTestResult {
-          ok: true,
-          latency_ms,
-          status_code: Some(warm_code),
-          target_host,
-          used_proxy,
-          target_blocked: false,
-          message: format!("{prefix} · 延迟 {latency_ms}ms（首连 {cold_ms}ms）"),
-          exit_ip: None,
-          exit_location: None,
-          route_label: None,
-        },
-        false,
-      );
-    }
-  }
-
-  let latency_ms = cold_ms.max(1);
+  let blocked = is_target_access_restriction(code);
+  let message = if code == 204 {
+    format!("{prefix} · {target_host} · 延迟 {latency_ms}ms")
+  } else if blocked {
+    format!("{prefix} · 测速站受限（HTTP {code}）")
+  } else {
+    let reason = classify_proxy_probe_status(code).err()
+      .unwrap_or_else(|| format!("测速站应返回 HTTP 204，实际返回 {code}"));
+    format!("{err_prefix} · {reason}")
+  };
   (
     ProxyTestResult {
-      ok: true,
+      ok: code == 204,
       latency_ms,
       status_code: Some(code),
       target_host,
       used_proxy,
-      target_blocked: is_target_access_restriction(code),
-      message: format!("{prefix} · 首连 {latency_ms}ms (HTTP {code})"),
+      target_blocked: blocked,
+      message,
       exit_ip: None,
       exit_location: None,
       route_label: None,
     },
-    false,
+    code != 407,
   )
 }
 
+#[cfg(not(desktop))]
 pub async fn test_proxy_node_latency(raw_proxy: &str) -> Result<ProxyTestResult, String> {
   let proxy_opt = parse_account_proxy(raw_proxy)?;
   let used_proxy = proxy_opt.is_some();
@@ -4329,7 +4292,6 @@ pub async fn test_proxy_node_latency(raw_proxy: &str) -> Result<ProxyTestResult,
   for probe_url in [
     PROXY_LATENCY_PROBE_PRIMARY,
     PROXY_LATENCY_PROBE_FALLBACK,
-    PROXY_LATENCY_PROBE_LAST_RESORT,
   ] {
     let (result, should_fallback) = probe_generate_204(&client, probe_url, used_proxy).await;
     if result.ok || !should_fallback {

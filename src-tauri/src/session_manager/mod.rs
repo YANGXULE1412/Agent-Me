@@ -303,6 +303,17 @@ pub(crate) fn sanitize_proxy_display(raw: &str) -> String {
   trimmed.to_string()
 }
 
+// Progress never carries a proxy URL, a label or a core error string.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ProxyPoolProbeProgress {
+  node_id: Option<String>,
+  manual_index: Option<usize>,
+  latency_ms: u64,
+  target_blocked: bool,
+  timed_out: bool,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProxyPoolNodeTestResult {
@@ -7603,15 +7614,27 @@ impl SessionManager {
     raw_proxies: &[String],
     subscription_nodes: Option<Vec<SubscriptionNode>>,
     bypass_tun: bool,
+    on_progress: Option<tauri::ipc::Channel<ProxyPoolProbeProgress>>,
   ) -> Result<Vec<ProxyPoolNodeTestResult>, String> {
-    // A pool test may start a temporary sing-box/Xray sidecar. Limit the
+    // A pool test may start temporary proxy cores. Limit the
     // number of whole-pool tests so opening the route picker cannot create a
     // process storm, while still allowing two independent pools to progress.
-    let _pool_test_permit = self
-      .proxy_pool_test_semaphore
-      .acquire()
-      .await
-      .map_err(|_| "代理池测速调度器已关闭".to_string())?;
+    let _pool_test_permit = tokio::time::timeout(
+      std::time::Duration::from_secs(20), self.proxy_pool_test_semaphore.acquire(),
+    )
+    .await
+    .map_err(|_| "代理池测速排队超时，请稍后重试".to_string())?
+    .map_err(|_| "代理池测速调度器已关闭".to_string())?;
+    let report = |node_id: Option<&str>, manual_index, outcome: &Result<(u64, String, bool), String>| {
+      let Some(channel) = &on_progress else { return };
+      let (latency_ms, target_blocked, timed_out) = match outcome {
+        Ok((ms, _, blocked)) => (*ms, *blocked, false),
+        Err(err) => (0, false, err.contains("超时") || err.contains("timeout")),
+      };
+      let _ = channel.send(ProxyPoolProbeProgress {
+        node_id: node_id.map(str::to_owned), manual_index, latency_ms, target_blocked, timed_out,
+      });
+    };
     let has_nonempty_manual = raw_proxies
       .iter()
       .any(|l| !l.trim().is_empty() && !l.trim().starts_with('#'));
@@ -7631,44 +7654,74 @@ impl SessionManager {
     let provider_id =
       ProviderId::parse(raw_provider).ok_or_else(|| "无效的服务标识".to_string())?;
     let pid_str = provider_id.as_str().to_string();
-    let sem = Arc::new(tokio::sync::Semaphore::new(6));
-    let mut tasks = Vec::with_capacity(proxies.len());
-    for proxy in proxies {
-      let resolved = platform::resolve_proxy_url_template(&proxy, &pid_str, "probe000", Some("probe"));
-      let permit_sem = Arc::clone(&sem);
-      tasks.push(tokio::spawn(async move {
-        let _permit = permit_sem.acquire_owned().await;
-        match platform::test_proxy_node_latency(&resolved).await {
-          Ok(res) => ProxyPoolNodeTestResult {
-            node_id: None,
-            proxy,
-            ok: res.ok,
-            latency_ms: res.latency_ms,
-            target_blocked: res.target_blocked,
-            message: res.message,
-          },
-          Err(err) => ProxyPoolNodeTestResult {
-            node_id: None,
-            proxy,
-            ok: false,
-            latency_ms: 0,
-            target_blocked: false,
-            message: err,
-          },
-        }
-      }));
-    }
-    let mut results = Vec::with_capacity(tasks.len());
-    for task in tasks {
-      if let Ok(item) = task.await {
-        results.push(item);
+    let mut results = Vec::with_capacity(proxies.len() + sub_nodes.len());
+    // Cap the number of temporary listeners as well as the active probes.
+    for chunk in proxies.chunks(48) {
+      use futures_util::{stream, StreamExt};
+      let resolved: Vec<_> = chunk.iter().map(|proxy| {
+        platform::resolve_proxy_url_template(proxy, &pid_str, "probe000", Some("probe"))
+      }).collect();
+      let base = results.len();
+      let report_manual = |index, outcome| {
+        report(None, Some(base + index), &outcome);
+        (index, outcome)
+      };
+      #[cfg(desktop)]
+      let mut tests = {
+        use crate::singbox_sidecar::mihomo_delay;
+        let bridges: Vec<_> = resolved.into_iter().map(|raw| {
+          let url = platform::parse_account_proxy(&raw)?
+            .ok_or_else(|| "代理地址无效".to_string())?;
+          crate::proxy_bridge::open_ephemeral_http_bridge(&url)
+        }).collect();
+        let ports: Vec<_> = bridges.iter().filter_map(|b| b.as_ref().ok()?.url().port()).collect();
+        let batch = if ports.is_empty() { None } else { mihomo_delay::Batch::start(&ports).await.ok() };
+        let client = batch.as_ref().map(mihomo_delay::Batch::client);
+        stream::iter(bridges.into_iter().enumerate()).map(|(index, bridge)| {
+          let client = client.clone();
+          async move {
+            let result = async {
+              let guard = bridge?;
+              let port = guard.url().port().ok_or("本地测速端口无效")?;
+              mihomo_delay::measure(client.as_ref(), port, std::time::Duration::from_secs(6)).await
+            }.await;
+            report_manual(index, result)
+          }
+        }).buffer_unordered(6).collect::<Vec<_>>().await
+      };
+      #[cfg(not(desktop))]
+      let mut tests = stream::iter(resolved.into_iter().enumerate()).map(|(index, raw)| async move {
+        let result = platform::test_proxy_node_latency(&raw).await.and_then(|res| {
+          if res.ok || res.target_blocked {
+            Ok((res.latency_ms, res.message, res.target_blocked))
+          } else {
+            Err(res.message)
+          }
+        });
+        report_manual(index, result)
+      }).buffer_unordered(6).collect::<Vec<_>>().await;
+      tests.sort_unstable_by_key(|(index, _)| *index);
+      for (index, outcome) in tests {
+        let proxy = &chunk[index];
+        let (latency_ms, message, target_blocked) = outcome.unwrap_or_else(|err| {
+          (0, redact_proxy_credentials_in_text(&err), false)
+        });
+        results.push(ProxyPoolNodeTestResult {
+          node_id: None,
+          proxy: proxy.clone(),
+          ok: latency_ms > 0 && !target_blocked,
+          latency_ms,
+          target_blocked,
+          message,
+        });
       }
     }
 
     #[cfg(desktop)]
     if has_active_sub {
-      let sub_res =
-        crate::singbox_sidecar::test_subscription_nodes_temp(app, &sub_nodes, bypass_tun).await?;
+      let sub_res = crate::singbox_sidecar::test_subscription_nodes_temp(
+        app, &sub_nodes, bypass_tun, &|id, result| report(Some(id), None, result),
+      ).await?;
       for (node_id, label, outcome) in sub_res {
         match outcome {
           Ok((ms, msg, target_blocked)) => results.push(ProxyPoolNodeTestResult {

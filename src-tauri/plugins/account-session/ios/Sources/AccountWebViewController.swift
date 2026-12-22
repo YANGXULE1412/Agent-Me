@@ -796,7 +796,7 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
   }
 
   private func customProviderFlagScript(for spec: MobileAccountSessionSpec) -> String? {
-    let builtIns: Set<String> = ["muse", "hark", "cue", "xiaodou", "dot"]
+    let builtIns: Set<String> = ["muse", "hark", "momo", "cue", "xiaodou", "dot"]
     guard !builtIns.contains(spec.providerId) else { return nil }
     let host = URL(string: spec.entryUrl)?.host?.lowercased() ?? ""
     if let data = try? JSONSerialization.data(withJSONObject: [host]),
@@ -1487,6 +1487,16 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
   private static let identityProbeJs = #"""
 (() => {
   try {
+    // Momo uses the same URL before and after sign-in. Ignore messages and unrelated forms.
+    if (location.origin === 'https://hey-momo.com' && !window.__maamIsCustom) {
+      const visible = selector => Array.from(document.querySelectorAll(selector))
+        .some(el => el.getClientRects().length && getComputedStyle(el).visibility !== 'hidden');
+      const loggedOut = visible('main.login.signin');
+      const auth = !loggedOut && visible('.thread-body form.composer textarea.field');
+      return JSON.stringify({
+        auth, loggedOut, email: '', displayName: '', agentName: '', typed: '',
+      });
+    }
     document.querySelectorAll('input').forEach((el) => {
       const v = (el.value || '').trim();
       if (/^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$/.test(v)) {

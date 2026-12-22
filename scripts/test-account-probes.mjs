@@ -14,12 +14,47 @@ function extract(path, start, end) {
 }
 
 const android = "src-tauri/plugins/account-session/android/src/main/java/com/yangxule1707/accountmanager/AccountWebActivity.kt";
+const ios = "src-tauri/plugins/account-session/ios/Sources/AccountWebViewController.swift";
+for (const file of [android, ios]) {
+  const mobileSource = readFileSync(new URL("../" + file, import.meta.url), "utf8");
+  const lists = mobileSource.split("\n").filter(line => /spec\.providerId !in setOf|let builtIns: Set<String>/.test(line));
+  assert.ok(lists.length > 0 && lists.every(line => line.includes('"momo"')), "Momo must use the built-in probe on " + file);
+}
 const probes = {
   "macOS/Windows": extract("src-tauri/src/session_manager/webview_scripts.rs", 'const IDENTITY_PROBE_JS: &str = r#"', '"#;'),
   Android: extract(android, 'const val QUOTA_HOOK_INIT_SCRIPT = """', '"""') +
     extract(android, 'const val IDENTITY_PROBE_SCRIPT = QUOTA_HOOK_INIT_SCRIPT + """', '"""'),
-  iOS: extract("src-tauri/plugins/account-session/ios/Sources/AccountWebViewController.swift", 'let identityProbeJs = #"""', '"""#'),
+  iOS: extract(ios, 'let identityProbeJs = #"""', '"""#'),
 };
+
+// Only a real click on the official sign-in control can hand off to the desktop browser.
+{
+  const init = new Script(extract("src-tauri/src/session_manager/webview_scripts.rs",
+    'const MOMO_SIGNIN_INIT_JS: &str = r#"', '"#;'));
+  const simulate = ({ origin = "https://hey-momo.com", trusted = true, frame = false,
+    login = true, disabled = false, hidden = false } = {}) => {
+    const opened = [];
+    const window = {};
+    window.top = frame ? {} : window;
+    let click;
+    const document = { hidden, addEventListener(kind, handler) { if (kind === "click") click = handler; } };
+    init.runInNewContext({ window, document, location: { origin, assign: url => opened.push(url) } });
+    const event = {
+      isTrusted: trusted, target: { closest: selector => login &&
+        selector === "main.login.signin .signin-ways button.way.google" ? { disabled } : null },
+      preventDefault() { this.prevented = true; }, stopImmediatePropagation() {},
+    };
+    click?.(event);
+    click?.(event);
+    assert.equal(Boolean(event.prevented), Boolean(opened.length));
+    return opened;
+  };
+  assert.deepEqual(simulate(), ["https://hey-momo.com/__agentme/momo-signin"]);
+  for (const scenario of [{ origin: "https://hey-momo.com.example.org" }, { trusted: false },
+    { hidden: true }, { frame: true }, { login: false }, { disabled: true }]) {
+    assert.deepEqual(simulate(scenario), []);
+  }
+}
 
 const media = "data:image/png;base64," + "A".repeat(120_000);
 const sample = media + " support@site.test,Demo+one@host.test";
@@ -43,6 +78,33 @@ for (const [platform, source] of Object.entries(probes)) {
   assert.equal(read(sample).email, "demo+one@host.test", platform);
   assert.equal(read(media + " @unassigned").email, "", platform);
   assert.equal(read(media).auth, true, platform);
+  // The login screen and the signed-in conversation use the same Momo URL.
+  const location = { origin: "https://hey-momo.com", hostname: "hey-momo.com",
+    protocol: "https:", pathname: "/app", hash: "#/chat/momo" };
+  const visible = new Set();
+  const document = {
+    body: { innerText: "Contact friend@host.test" }, readyState: "complete",
+    querySelectorAll: s => visible.has(s) ? [{ getClientRects: () => [{}] }] : [],
+    addEventListener() {},
+  };
+  const window = { document, location };
+  window.top = window;
+  const readMomo = () => JSON.parse(probe.runInNewContext({
+    document, location, window, self: window, getComputedStyle: () => ({}),
+  }, { timeout: 1200 }));
+  assert.equal(readMomo().auth, false, platform);
+  assert.equal(readMomo().loggedOut, false, platform);
+  visible.add("main.login.signin");
+  assert.equal(readMomo().loggedOut, true, platform);
+  visible.add(".thread-body form.composer textarea.field");
+  assert.equal(readMomo().auth, false, platform);
+  visible.delete("main.login.signin");
+  const signedIn = readMomo();
+  assert.equal(signedIn.auth, true, platform);
+  assert.equal(signedIn.email, "", platform);
+  visible.clear();
+  visible.add("main.login.signin");
+  assert.equal(readMomo().loggedOut, true, platform);
   assert.equal(read(sample, "muse.ai", "/login").loggedOut, true, platform);
   if (platform !== "Android") {
     assert.equal(read(sample, "accountscenter.meta.com").email, "demo+one@host.test", platform);

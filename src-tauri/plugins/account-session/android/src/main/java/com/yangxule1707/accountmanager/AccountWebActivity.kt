@@ -720,6 +720,16 @@ class AccountWebActivity : AppCompatActivity() {
         private const val IDENTITY_PROBE_SCRIPT = QUOTA_HOOK_INIT_SCRIPT + """
             (() => {
               try {
+                // Momo uses the same URL before and after sign-in. Ignore messages and unrelated forms.
+                if (location.origin === 'https://hey-momo.com' && !window.__maamIsCustom) {
+                  const visible = selector => Array.from(document.querySelectorAll(selector))
+                    .some(el => el.getClientRects().length && getComputedStyle(el).visibility !== 'hidden');
+                  const loggedOut = visible('main.login.signin');
+                  const auth = !loggedOut && visible('.thread-body form.composer textarea.field');
+                  return JSON.stringify({
+                    auth, loggedOut, email: '', displayName: '', agentName: '', typed: '',
+                  });
+                }
                 if (!window.__maamHooked) {
                   window.__maamHooked = true;
                   const saveVal = (el) => {
@@ -2340,7 +2350,7 @@ class AccountWebActivity : AppCompatActivity() {
     )
 
     private fun buildProbeScript(spec: AndroidAccountSessionSpec): String {
-        val isCustom = spec.providerId !in setOf("muse", "hark", "cue", "xiaodou", "dot")
+        val isCustom = spec.providerId !in setOf("muse", "hark", "momo", "cue", "xiaodou", "dot")
         if (!isCustom) return IDENTITY_PROBE_SCRIPT
         val customHost = runCatching { Uri.parse(spec.entryUrl).host?.lowercase().orEmpty() }.getOrDefault("")
         return "window.__maamIsCustom = true; window.__maamCustomHost = ${JSONObject.quote(customHost)};\n$IDENTITY_PROBE_SCRIPT"
@@ -2595,7 +2605,7 @@ class AccountWebActivity : AppCompatActivity() {
                     "https://chatgpt.com",
                     "https://*.chatgpt.com",
                 )
-                val isCustomSpec = spec.providerId !in setOf("muse", "hark", "cue", "xiaodou", "dot")
+                val isCustomSpec = spec.providerId !in setOf("muse", "hark", "momo", "cue", "xiaodou", "dot")
                 val hookScript = if (isCustomSpec) {
                     val cHost = runCatching { Uri.parse(spec.entryUrl).host?.lowercase().orEmpty() }.getOrDefault("")
                     if (cHost.isNotEmpty()) {

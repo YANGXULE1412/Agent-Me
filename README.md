@@ -10,11 +10,12 @@
 
 ### 1. 现代桌面工作台与左侧平台收纳
 - **轻量简洁双主题 UI**：参考 cockpit-tools 视觉规范重塑亮色/暗色主题；支持顶部独立折叠 **「导航」/「列表」** 边栏及拖拽宽度自适应。
-- **左侧平台收纳器**：支持在左侧导航栏点击 **「平台」** 弹出勾选面板，自由决定哪些 AI 平台（Muse、Hark、Cue、小豆、ChatGPT Dot 及自定义站点）固定在左侧栏，未固定的平台也可在面板中点击直达。
+- **左侧平台收纳器**：支持在左侧导航栏点击 **「平台」** 弹出勾选面板，自由决定哪些 AI 平台（Muse、Hark、Hey Momo、Cue、小豆、ChatGPT Dot 及自定义站点）固定在左侧栏，未固定的平台也可在面板中点击直达。
 - **球形剩余额度进度条**：账号卡片、顶部标题栏与右侧详情抽屉均采用 SVG 环形进度条直观展示剩余额度与重置倒计时；悬浮弹出完整额度、额外额度与 Credits 详情卡。
 - **支持全平台接入**：
   - **Muse · Meta**：独立会话隔离、Noise/Protobuf 加密通道（含富媒体回传）、自动读取账号昵称、额度明细同步。
   - **Hark**：独立会话隔离、PKCE 系统浏览器免粘贴授权、每日/每月双上限额度同步。
+  - **Hey Momo** 在「平台」中选择 Momo 并新增账号，即可在隔离的内置网页中登录和聊天。桌面版点 Google 登录会打开系统浏览器中的 Momo 官网，浏览器登录状态不会自动传回内置页。要在内置页使用同一账号，请选已绑定的邮箱或手机号接收验证码。桌面群聊仅支持 Momo 本人的对话页和纯文本。已存在草稿时会停止，无法确认发送结果时不会自动重发。
   - **Cue（`cue.im`）**：原生 RPC + Socket.IO 流式协议、Google OAuth 免粘贴登录、多角色（官方 Agent + 自定义角色）。
   - **小豆（豆包原生通道）**：手机验证码、手机扫码、Cookie 三种方式免网页接入。
   - **ChatGPT · Dot**：OpenAI 官方 OAuth PKCE（`localhost:1455` 自动回调）、原生 `aeon` 协议直连与限额实时同步。
@@ -27,7 +28,10 @@
 - **AES-256-GCM 加密 Cookie 保险库**：在系统休眠唤醒、定时巡检及退出软件时自动加密备份与续期会话，并在 **「设置 → 性能与保活」** 顶部提供 **「立即全量保活」** 入口。
 
 ### 3. 代理池路由与 Clash 一键节点绑定
-- **桌面端 Clash 发现与订阅导入**：支持自动识别本机 Clash Verge / Mihomo / ClashX 配置并读取策略组，或导入订阅链接测速挑选节点，依托内置 `sing-box` 侧车实现每个账号单独绑定独立出口节点、独立代理链与时区伪装，互不串线。
+- **桌面端节点与测速** 支持导入订阅和本机 Clash 配置。Mac 与 Windows 内置 [Mihomo](src-tauri/notices/mihomo.txt)，兼容的订阅节点、前置中转和链式代理优先使用该内核，不支持的参数继续由 sing-box 或 Xray 处理。无需另装 Clash。
+- 内核选择取决于具体的传输和认证参数。例如，VMess 和 Trojan 的 XHTTP 线路保留 Xray。兼容性判断在启动前完成，测速失败不会触发自动换节点或改为直连。
+- 代理池逐条显示测速结果和完成进度，优先显示 Mihomo 统一延迟。测速目标为 Google 或 Cloudflare 的 HTTPS 204 页面，账号线路验证单独访问对应服务。对比其他客户端时，请核对测试地址、统一延迟开关和是否绕过 TUN。
+- 如果 Clash 开启 TUN 后，域名节点在本软件中超时，请检查是否启用「绕过 TUN」及物理网卡是否可用。Mihomo 只有在实际绑定物理网卡时才用 `223.5.5.5` 和 `119.29.29.29` 解析相应节点域名，以免物理线路连接到 TUN 返回的虚拟地址。测速和账号连接共用 `singbox_sidecar/mihomo_delay.rs` 中的配置。普通代理池与绕过 TUN 的代理池由 `mihomo_runtime.rs` 分开运行。
 
 ### 4. 多 AI 协同群聊、全局笔记本与外部消息通道
 - **4 种群聊编排模式**：**并行广播**、**串行交叉评审**、**接力协同 (A2A)**、**指挥官派活**，支持 `@` 点名、多模态文件互传与防循环保护。
@@ -58,7 +62,7 @@
   ```bash
   xattr -rd com.apple.quarantine /Applications/AgentMe.app
   ```
-- **Windows**：下载 `-setup.exe` 安装运行（内置 `sing-box` 与 WebView2 多账号数据隔离目录）。
+- **Windows**：下载 `-setup.exe` 安装运行（内置 Mihomo、sing-box、Xray 与 WebView2 多账号隔离支持）。
 - **Android / iOS** 支持 ARM64 `.apk` 与未签名 `.ipa` 自签安装。手机可选手动代理、包含手动节点的代理池或直连。订阅节点和前置中转需要桌面端，手机会保留同步来的配置并提示重新选择线路。
 - **自建零知识同步服务端**：提供 Docker 镜像 `ghcr.io/yangxule1412/agent-me-sync-server:latest`（[`sync-server/`](sync-server)）与 Cloudflare Workers 一键部署（[`sync-server-cf/`](sync-server-cf)）。
 
@@ -70,6 +74,9 @@
 
 ```bash
 npm ci
+node scripts/fetch-mihomo.mjs
+node scripts/fetch-sing-box.mjs
+node scripts/fetch-xray.mjs
 npm run tauri -- dev
 npm run tauri -- build --config src-tauri/tauri.desktop.conf.json
 ```
@@ -83,6 +90,7 @@ node scripts/benchmark-search.mjs
 node scripts/test-account-switch.mjs
 node scripts/test-account-probes.mjs
 node scripts/test-page-translation.mjs
+node scripts/test-momo-chat.mjs
 npm run build
 cargo test --manifest-path src-tauri/Cargo.toml --locked --offline --lib --quiet
 cargo test --manifest-path src-tauri/Cargo.toml --locked --offline --lib --release --features tauri/custom-protocol benchmark_account -- --ignored --nocapture --test-threads=1
@@ -97,6 +105,14 @@ cargo test --manifest-path src-tauri/Cargo.toml --locked --offline --lib --relea
 排查账号首次显示慢时，分别测量启动到对话内容出现、点击账号到网页可交互的时间。前端在 `src/main.ts` 的 `bootstrap` 并行注册事件。桌面端在 `session_manager/webview_lifecycle.rs` 检查前台账号、容器绑定、导航代次、网址和输入控件，符合条件时可在图片加载完成前显示网页。Windows 代理窗口仍等待原生导航结果。移动端在需要校验已有资料时才枚举资料列表。
 
 桌面端的 `WarmHistory` 参考近 7 天内最多 32 条成功使用记录和本次运行的前台切换。闲置回收默认 30 分钟，最近使用的少量网页可多保留一个周期。设为 0 可关闭按时间回收。检查 `has_active_work` 时覆盖群聊、单聊回复、浏览器操作和任务结束后超出上限的情形。Android 的 `RecentAccountPages` 根据可用内存保留 0 至 2 个最近页面。iOS 的 `AccountWebViewController` 在收到内存警告时降低已确认页面的例行检查频率。
+
+Momo 的入口由 `providers.rs` 维护。登录页和聊天页共用地址，三端身份探针依据登录表单与对话输入框判断状态。桌面群聊由 `session_manager/momo_chat.js` 核对页面、收件人和回显。网页改版时用 `scripts/test-account-probes.mjs` 和 `scripts/test-momo-chat.mjs` 回归，再在测试账号中验证。
+
+桌面代理排查顺序为 `singbox_sidecar/mihomo_config.rs` 的协议转换、`mihomo_runtime.rs` 的节点和中转端口、`mihomo_delay.rs` 的 URL 测速与状态校验，最后检查 `src/views/routePicker.ts` 的显示缓存。准备好三个内核后，可运行以下命令检查本地模拟线路、统一延迟和兼容配置。该命令跳过真实代理口测速。
+
+```sh
+cargo test --manifest-path src-tauri/Cargo.toml --offline --locked --lib packaged_core_ -- --ignored --skip packaged_core_checks_selected_loopback_proxy
+```
 
 切换节点后若仍提示旧节点失效，检查 `src/utils/routeChecks.ts` 和 `proxy_bridge.rs` 的 `route_revision`。单账号保存后只复测该账号。代理池面板与账号详情都通过 `src/main.ts` 的 `testSavedAccountRoute` 手动测速。验证时让后台检测与手动测速交错返回，确认侧栏和详情采用手动结果。更换节点、原地编辑代理池或切换前置线路后，旧测速结果应失效。
 

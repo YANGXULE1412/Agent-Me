@@ -1,11 +1,9 @@
 import { escapeHtml, t, tBackend, tHtml } from "../i18n";
 import { TIMEZONE_PRESETS } from "../constants/ui";
-import type { ModalMode } from "../state/uiTypes";
+import type { ModalMode, ProxyPoolSubLatency } from "../state/uiTypes";
+import { isFreshNodeLatency, isUsableNodeLatency } from "./routePicker";
 import type {
-  AccountKey,
   ManagerSnapshot,
-  ProviderId,
-  ProviderInfo,
   ProxyPool,
   SubscriptionNode,
 } from "../types";
@@ -23,18 +21,32 @@ export interface ProxyPoolModalRenderDeps {
     pool: ProxyPool,
     nodeId: string | null | undefined
   ) => string | null;
-  resolveProxyPoolTestProviderId: (
-    selected: AccountKey[],
-    fallback: ProviderId,
-    isSubTab: boolean,
-    providers: ProviderInfo[]
-  ) => ProviderId;
+}
+
+export function renderSubProbeBadge(result: ProxyPoolSubLatency): string {
+  const message = redactProxyCredentialsInText(result.message);
+  if (isUsableNodeLatency(result)) {
+    const cls = result.latencyMs < 300 ? "fast" : result.latencyMs <= 1000 ? "medium" : "slow";
+    return `<span class="pool-sub-latency ${cls}" title="${escapeHtml(message || `${result.latencyMs}ms`)}">${result.latencyMs}ms</span>`;
+  }
+  if (result.targetBlocked) {
+    return `<span class="pool-sub-latency warn" title="${escapeHtml(message)}">${tHtml("受限")}</span>`;
+  }
+  const shortErr = /403|451|受限|封锁|拦截/.test(result.message)
+    ? t("受限")
+    : /429|限流/.test(result.message)
+      ? t("限流")
+      : /407|鉴权/.test(result.message)
+        ? t("鉴权")
+        : /timeout|超时/i.test(result.message)
+          ? t("超时")
+          : t("失败");
+  return `<span class="pool-sub-latency err" title="${escapeHtml(message)}">${shortErr}</span>`;
 }
 
 export function renderProxyPoolModalHtml(
   state: ManagerSnapshot,
   ppModal: Extract<ModalMode, { kind: "proxy-pool" }>,
-  provider: ProviderInfo,
   overlayClass: string,
   deps: ProxyPoolModalRenderDeps
 ): string {
@@ -49,13 +61,6 @@ export function renderProxyPoolModalHtml(
   const providerMap = new Map(state.providers.map((p) => [p.id, localizeProviderShortName(p)]));
   const isDesktop = !isMobilePlatform(platform);
   const activeTab: "sub" | "manual" = isDesktop ? ppModal.sourceTab : "manual";
-  const testTargetProviderId = deps.resolveProxyPoolTestProviderId(
-    ppModal.selectedAccounts,
-    provider.id,
-    activeTab === "sub",
-    state.providers
-  );
-  const testTargetShortName = providerMap.get(testTargetProviderId) ?? testTargetProviderId;
   const manualCount = ppModal.proxiesDraft
     .split(/\r?\n/)
     .map((s) => s.trim())
@@ -68,30 +73,12 @@ export function renderProxyPoolModalHtml(
     filterTerms.length === 0 || filterTerms.some((term) => name.toLowerCase().includes(term));
   const visibleSubNodes = ppModal.subNodes.filter((n) => matchesSubFilter(n.name));
   const enabledSubCount = ppModal.subNodes.filter((n) => n.enabled).length;
-  const hasSubLatencies = Object.keys(ppModal.subTestMap ?? {}).length > 0;
+  const hasSubLatencies = Object.values(ppModal.subTestMap ?? {}).some((r) => isFreshNodeLatency(r));
+  const manualResults = testing ? [] : ppModal.testResults?.filter((r) => isFreshNodeLatency(r)) ?? [];
   const renderSubLatency = (n: SubscriptionNode) => {
-    if (testing && n.enabled) {
-      return `<span class="pool-sub-latency pending">${tHtml("测速中")}</span>`;
-    }
     const result = ppModal.subTestMap?.[n.id];
-    if (!result) return "";
-    if (result.ok) {
-      const cls = result.latencyMs < 300 ? "fast" : result.latencyMs <= 1000 ? "medium" : "slow";
-      return `<span class="pool-sub-latency ${cls}" title="${escapeHtml(result.message || `${result.latencyMs}ms`)}">${result.latencyMs}ms</span>`;
-    }
-    if (result.targetBlocked) {
-      return `<span class="pool-sub-latency warn" title="${escapeHtml(result.message)}">${tHtml("受限")}</span>`;
-    }
-    const shortErr = /403|451|受限|封锁|拦截/.test(result.message)
-      ? t("受限")
-      : /429|限流/.test(result.message)
-        ? t("限流")
-        : /407|鉴权/.test(result.message)
-          ? t("鉴权")
-          : /timeout|超时/i.test(result.message)
-            ? t("超时")
-            : t("失败");
-    return `<span class="pool-sub-latency err" title="${escapeHtml(result.message)}">${shortErr}</span>`;
+    if (isFreshNodeLatency(result)) return renderSubProbeBadge(result);
+    return testing && n.enabled ? `<span class="pool-sub-latency pending">${tHtml("测速中")}</span>` : "";
   };
 
   const relayPool = ppModal.relayPoolIdDraft
@@ -200,7 +187,7 @@ export function renderProxyPoolModalHtml(
                       `
                       : `<span class="modal-desc">${tHtml("手动节点列表（HTTP / SOCKS5）")}</span>`
                   }
-                  <button id="pool-test-btn" class="btn mini-test-btn" type="button" title="${escapeHtml(t("按「{0}」入口真实测速", testTargetShortName))}" ${busyPool ? "disabled" : ""}>${testing ? t("测速中...") : t("测速")}</button>
+                  <button id="pool-test-btn" class="btn mini-test-btn" type="button" ${busyPool ? "disabled" : ""}>${testing ? t("测速中...") : t("测速")}</button>
                 </div>
                 ${
                   activeTab === "sub"
@@ -251,13 +238,15 @@ export function renderProxyPoolModalHtml(
                       <textarea id="pool-proxies-input" class="modal-input pool-textarea" rows="4" placeholder="http://{account}:TOKEN@127.0.0.1:2260&#10;http://127.0.0.1:17891-17895&#10;socks5://user:pass@1.2.3.4:1080" spellcheck="false" ${saving ? "disabled" : ""}>${escapeHtml(ppModal.proxiesDraft)}</textarea>
                       <div class="modal-hint">${tHtml("支持纯动态入口（如 socks5://user:pass@host:1000）及模板占位符：{0}（按账号粘性会话，可一键换 IP）、{1}（按连接随机换 IP）", "<code>{session}</code>", "<code>{rand}</code>")}</div>
                       ${
-                        ppModal.testResults && ppModal.testResults.length > 0
+                        manualResults.length > 0
                           ? `<div class="pool-test-list">
-                              ${ppModal.testResults
-                                .map(
-                                  (r) =>
-                                    `<div class="pool-test-item ${r.ok ? "ok" : "err"}"><span class="pool-test-url">${escapeHtml(sanitizeProxyDisplay(r.proxy))}</span><span>${r.ok ? `${r.latencyMs}ms` : escapeHtml(redactProxyCredentialsInText(r.message))}</span></div>`
-                                )
+                              ${manualResults
+                                .map((r) => {
+                                  const ok = isUsableNodeLatency(r);
+                                  const message = redactProxyCredentialsInText(r.message);
+                                  const label = ok ? `${r.latencyMs}ms` : r.targetBlocked ? t("受限") : message || t("失败");
+                                  return `<div class="pool-test-item ${ok ? "ok" : "err"}"><span class="pool-test-url">${escapeHtml(sanitizeProxyDisplay(r.proxy))}</span><span title="${escapeHtml(message)}">${escapeHtml(label)}</span></div>`;
+                                })
                                 .join("")}
                             </div>`
                           : ""

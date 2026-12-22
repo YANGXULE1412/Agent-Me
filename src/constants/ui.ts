@@ -17,6 +17,7 @@ export const ICON_PROXY_STATUS = `<svg viewBox="0 0 16 16" width="13" height="13
 export const PROVIDER_LOGOS: Record<string, ProviderLogoSpec> = {
   muse: { src: "/logos/muse.png", fullBleed: true },
   hark: { src: "/logos/hark.svg", fullBleed: false, monoDark: true },
+  momo: { src: "/logos/momo.png", fullBleed: true },
   cue: { src: "/logos/cue.png", fullBleed: true },
   xiaodou: { src: "/logos/xiaodou.png", fullBleed: true },
   dot: { src: "/logos/dot.png", fullBleed: false },

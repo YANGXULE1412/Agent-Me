@@ -70,7 +70,7 @@ export function renderDashboardModalHtml(
   const tasks = state.scheduledTasks ?? [];
   const extAgents = state.externalAgents ?? [];
   const taskTargetOptions = [
-    ...allAccs.map((a) => {
+    ...allAccs.filter((a) => a.providerId !== "momo").map((a) => {
       const prov = provMap.get(a.providerId);
       return {
         providerId: a.providerId,

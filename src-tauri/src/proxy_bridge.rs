@@ -830,7 +830,11 @@ pub fn resolve_ephemeral_local_http_proxy(upstream: &url::Url) -> Result<Ephemer
       shutdown_tx: None,
     });
   }
+  open_ephemeral_http_bridge(upstream)
+}
 
+// A batch delay test passes only fresh loopback ports to the packaged core.
+pub(crate) fn open_ephemeral_http_bridge(upstream: &url::Url) -> Result<EphemeralProxyBridge, String> {
   let std_listener = std::net::TcpListener::bind("127.0.0.1:0")
     .map_err(|e| format!("启动临时本地代理转发失败: {e}"))?;
   std_listener

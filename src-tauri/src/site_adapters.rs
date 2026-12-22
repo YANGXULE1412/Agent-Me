@@ -226,6 +226,33 @@ pub fn builtin_site_adapters() -> Vec<SiteAdapterConfig> {
       async_agent: true,
     },
     SiteAdapterConfig {
+      id: "hey_momo".to_string(),
+      name: "Hey Momo".to_string(),
+      host_patterns: svec(&["hey-momo.com"]),
+      composer_selectors: svec(&[
+        ".thread-body .chat-col form.composer .composer-row textarea.field#field-momo",
+      ]),
+      send_button_selectors: svec(&[
+        ".thread-body .chat-col form.composer button.send[type=\"submit\"]",
+      ]),
+      stop_button_selectors: svec(&[
+        ".thread-body .chat-col form.composer .send[data-mode=\"stop\"]",
+        ".thread-body .chat-col .msg.working",
+      ]),
+      message_list_selectors: svec(&[".thread-body .chat-col"]),
+      assistant_message_selectors: svec(&[
+        ".thread-body .chat-col .msg[data-id]:not(.you):not(.own-msg) .bubble.body.md",
+      ]),
+      // 仅固定收件人可代发，由 momo_chat.js 核对当前路由和表单，不自动切换对话。
+      new_chat_selectors: Vec::new(),
+      new_chat_url: None,
+      thread_url_patterns: Vec::new(),
+      transient_status_words: Vec::new(),
+      chat_api_patterns: Vec::new(),
+      prefer_enter_submit: false,
+      async_agent: true,
+    },
+    SiteAdapterConfig {
       id: "generic".to_string(),
       name: "通用适配兜底".to_string(),
       host_patterns: svec(&["*"]),
@@ -425,6 +452,7 @@ pub fn reset_overrides(app_data_dir: &Path) -> Result<SiteAdaptersSnapshot, Stri
 #[cfg(desktop)]
 pub const NET_HOOK_INIT_JS: &str = r#"(() => {
   try {
+    if (/(^|\.)hey-momo\.com$/i.test(location.hostname)) return;
     if (window.__maamNet && window.__maamNet.installed) return;
     const state = {
       installed: true,
@@ -720,6 +748,11 @@ mod tests {
     assert_eq!(resolve_adapter_for_host(&dir, "muse.ai").id, "muse");
     assert_eq!(resolve_adapter_for_host(&dir, "sub.muse.ai").id, "muse");
     assert_eq!(resolve_adapter_for_host(&dir, "app.hark.com").id, "hark");
+    let momo = resolve_adapter_for_host(&dir, "hey-momo.com");
+    assert_eq!(momo.id, "hey_momo");
+    assert!(momo.composer_selectors.iter().all(|s| s.ends_with("#field-momo")));
+    assert!(!momo.prefer_enter_submit && momo.new_chat_selectors.is_empty());
+    assert_eq!(resolve_adapter_for_host(&dir, "cdn.hey-momo.com").id, "generic");
     assert_eq!(resolve_adapter_for_host(&dir, "unknown.example.org").id, "generic");
     let _ = fs::remove_dir_all(&dir);
   }

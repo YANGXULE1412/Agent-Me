@@ -766,9 +766,13 @@ impl SessionManager {
       self
         .trigger_hark_browser_login_from_webview(app, &key.uuid, &oauth_url)
         .await;
+    } else if key.provider_id.is_momo() && oauth_url == crate::providers::MOMO_BROWSER_SIGNIN {
+      // Open only the clean, built-in web entry. Momo has no verified AgentMe callback.
+      let Some(spec) = resolve_provider(&key.provider_id) else { return };
+      self.open_external_signin(app, key, view_instance_id, spec.info.entry_url).await;
     } else if key.provider_id.is_muse() {
       self
-        .trigger_muse_external_google_oauth(app, key, view_instance_id, oauth_url)
+        .open_external_signin(app, key, view_instance_id, oauth_url)
         .await;
     } else {
       self
@@ -778,7 +782,7 @@ impl SessionManager {
   }
 
   #[cfg(desktop)]
-  pub(super) async fn trigger_muse_external_google_oauth(
+  async fn open_external_signin(
     &self,
     app: &AppHandle,
     key: AccountKey,
@@ -807,8 +811,7 @@ impl SessionManager {
       }
     }
 
-    let open_url = oauth_url.clone();
-    let open_res = tokio::task::spawn_blocking(move || platform::open_external_browser(&open_url))
+    let open_res = tokio::task::spawn_blocking(move || platform::open_external_browser(&oauth_url))
       .await
       .map_err(|e| format!("拉起系统浏览器任务异常: {e}"))
       .and_then(|r| r);
@@ -824,6 +827,8 @@ impl SessionManager {
         None
       } else {
         locked.notice = Some(match open_res {
+          Ok(()) if key.provider_id.is_momo() => "请在系统浏览器里选择 Google 登录 Momo。登录不会同步到这里，内置页请用已绑定的邮箱或手机号收验证码。".to_string(),
+          Err(_) if key.provider_id.is_momo() => "未能打开系统浏览器。请在 Momo 内置页用已绑定的邮箱或手机号收验证码。".to_string(),
           Ok(()) => "已在系统浏览器打开 Google 授权页；完成授权后本页连接器状态会自动同步（如回调页提示登录，请在系统浏览器登录同一 Muse 账号）".to_string(),
           Err(err) => format!("拉起系统浏览器完成 Google 授权失败：{err}"),
         });

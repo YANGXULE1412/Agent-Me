@@ -11,6 +11,7 @@ export const ALL_MENTION_KEYWORDS = ["全体成员", "所有人", "全体", "all
 export function memberProviderTag(providerId: string): string {
   if (providerId === "muse") return "Muse";
   if (providerId === "hark") return "Hark";
+  if (providerId === "momo") return "Momo";
   if (providerId === "cue") return "Cue";
   if (providerId === "xiaodou") return t("小豆");
   if (providerId === "dot") return "Dot";
