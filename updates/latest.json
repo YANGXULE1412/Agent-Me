@@ -1,32 +1,32 @@
 {
-  "version": "0.8.22",
-  "notes": "- 新增 Momo 网页接入（Google 登录暂不自动同步），桌面端内置 Mihomo 并优化节点测速与进度显示\n- chore(release): sync updates/latest.json for v0.8.21",
-  "pub_date": "2026-12-22T06:15:46Z",
-  "release_page_url": "https://github.com/YANGXULE1412/Agent-Me/releases/tag/v0.8.22",
+  "version": "0.8.23",
+  "notes": "- Mac 和 Windows 精简为双内核，优先使用 Mihomo，仅在部分 XHTTP 线路需要兼容时启用 Xray。\n- 节点测速、账号连接和前置中转使用相同的内核选择规则。固定节点不可用时会提示，不会切换到直连。\n- iOS 提供未签名 IPA，需要自行签名安装。",
+  "pub_date": "2026-12-22T07:27:42Z",
+  "release_page_url": "https://github.com/YANGXULE1412/Agent-Me/releases/tag/v0.8.23",
   "platforms": {
     "macos": {
-      "url": "https://github.com/YANGXULE1412/Agent-Me/releases/download/v0.8.22/agent-me-macos-universal.app.tar.gz",
-      "sha256": "bcbb93a69f9e6d7b3e0b7218ecdfe0238e9f89295cd227cf8b8e5d626d5a95db",
+      "url": "https://github.com/YANGXULE1412/Agent-Me/releases/download/v0.8.23/agent-me-macos-universal.app.tar.gz",
+      "sha256": "7c78f8a4b842931088d5d8c185c06b7f9c53093bf8d8a7c7ff1b2a705f56f214",
       "filename": "agent-me-macos-universal.app.tar.gz",
-      "size": 123880618
+      "size": 99921090
     },
     "windows": {
-      "url": "https://github.com/YANGXULE1412/Agent-Me/releases/download/v0.8.22/agent-me-windows-x64-setup.exe",
-      "sha256": "d3b95a2456d6af2780d2cea4f7a20320ae3202d68c89aa2e6f95edfa8282dc61",
+      "url": "https://github.com/YANGXULE1412/Agent-Me/releases/download/v0.8.23/agent-me-windows-x64-setup.exe",
+      "sha256": "d0332fc3303b143cc2053f8b22281c4ac1317a30d725be852e53e5c946b570fe",
       "filename": "agent-me-windows-x64-setup.exe",
-      "size": 46438002
+      "size": 37246161
     },
     "android": {
-      "url": "https://github.com/YANGXULE1412/Agent-Me/releases/download/v0.8.22/agent-me-android-arm64-release.apk",
-      "sha256": "2d89dafa47c94956ecb3e10f0794240d1f2af915cd636dedeff122888f6c96c3",
+      "url": "https://github.com/YANGXULE1412/Agent-Me/releases/download/v0.8.23/agent-me-android-arm64-release.apk",
+      "sha256": "8b2f3a13136a0b1932f15f5adb0e5d3e45678c8b9938ef66a782bececb32a9f9",
       "filename": "agent-me-android-arm64-release.apk",
-      "size": 30448595
+      "size": 30464979
     },
     "ios": {
-      "url": "https://github.com/YANGXULE1412/Agent-Me/releases/download/v0.8.22/agent-me-ios-unsigned.ipa",
-      "sha256": "1cd5bab3b10238f967fb436482ea52b7f6ad1565a415a64e0f1dd47175a362f2",
+      "url": "https://github.com/YANGXULE1412/Agent-Me/releases/download/v0.8.23/agent-me-ios-unsigned.ipa",
+      "sha256": "206df58d8964805617fa2e9f380ef8375bbd33f35178b93408dfda35cb53d810",
       "filename": "agent-me-ios-unsigned.ipa",
-      "size": 12996963
+      "size": 12998733
     }
   }
 }
