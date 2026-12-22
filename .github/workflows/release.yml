@@ -410,33 +410,33 @@ jobs:
     name: Publish Release
     needs: [macos_arch, macos_universal, windows, android, ios]
     if: >-
-      always() &&
-      needs.macos_arch.result != 'failure' &&
-      needs.macos_arch.result != 'cancelled' &&
-      needs.macos_universal.result != 'failure' &&
-      needs.macos_universal.result != 'cancelled' &&
-      needs.windows.result != 'failure' &&
-      needs.windows.result != 'cancelled' &&
-      needs.android.result != 'failure' &&
-      needs.android.result != 'cancelled' &&
-      needs.ios.result != 'failure' &&
-      needs.ios.result != 'cancelled' &&
+      always() && !cancelled() &&
       (
-        needs.macos_universal.result == 'success' ||
-        needs.windows.result == 'success' ||
-        needs.android.result == 'success' ||
-        needs.ios.result == 'success'
-      ) &&
-      (
-        github.ref_type == 'tag' ||
+        (github.event_name == 'push' && github.ref_type == 'tag') ||
         (
           github.event_name == 'workflow_dispatch' &&
           inputs.publish_release == true &&
+          (github.ref_type != 'tag' || inputs.platforms == 'all') &&
           (
             (inputs.platforms != 'all' && inputs.platforms != 'android') ||
             inputs.android_variant == 'release'
           )
         )
+      ) &&
+      (
+        (
+          (github.ref_type == 'tag' || inputs.platforms == 'all') &&
+          needs.macos_arch.result == 'success' && needs.macos_universal.result == 'success' &&
+          needs.windows.result == 'success' && needs.android.result == 'success' && needs.ios.result == 'success'
+        ) ||
+        (
+          (inputs.platforms == 'desktop' || inputs.platforms == 'macos') &&
+          needs.macos_arch.result == 'success' && needs.macos_universal.result == 'success' &&
+          (inputs.platforms == 'macos' || needs.windows.result == 'success')
+        ) ||
+        (inputs.platforms == 'windows' && needs.windows.result == 'success') ||
+        (inputs.platforms == 'android' && needs.android.result == 'success') ||
+        (inputs.platforms == 'ios' && needs.ios.result == 'success')
       )
     runs-on: ubuntu-24.04
     permissions:
@@ -620,19 +620,43 @@ jobs:
       - name: Create or update GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
+          REQUESTED_PLATFORMS: ${{ github.ref_type == 'tag' && 'all' || inputs.platforms }}
         run: |
+          set -euo pipefail
           pub_dir="$RUNNER_TEMP/publish"
-          files=()
-          for candidate in \
-            "$pub_dir/agent-me-macos-universal.app.tar.gz" \
-            "$pub_dir/agent-me-macos-universal.dmg" \
-            "$pub_dir/agent-me-windows-x64-setup.exe" \
-            "$pub_dir/agent-me-android-arm64-release.apk" \
-            "$pub_dir/agent-me-ios-unsigned.ipa" \
-            "$pub_dir/agent-me-browser-extension.zip" \
-            "$pub_dir/latest.json"; do
-            if [ -f "$candidate" ]; then
-              files+=("$candidate")
+          # Derive required assets from the request, even if a runner never started.
+          case "$REQUESTED_PLATFORMS" in
+            all) targets=(macos windows android ios) ;;
+            desktop) targets=(macos windows) ;;
+            macos|windows|android|ios) targets=("$REQUESTED_PLATFORMS") ;;
+            *) echo "Unknown release target" >&2; exit 1 ;;
+          esac
+          files=("$pub_dir/agent-me-browser-extension.zip" "$pub_dir/latest.json")
+          for platform in "${targets[@]}"; do
+            case "$platform" in
+              macos)
+                filename=agent-me-macos-universal.app.tar.gz
+                files+=("$pub_dir/agent-me-macos-universal.dmg") ;;
+              windows) filename=agent-me-windows-x64-setup.exe ;;
+              android) filename=agent-me-android-arm64-release.apk ;;
+              ios) filename=agent-me-ios-unsigned.ipa ;;
+            esac
+            asset="$pub_dir/$filename"
+            files+=("$asset")
+            if [ ! -s "$asset" ] || ! jq -e \
+              --arg platform "$platform" --arg file "$filename" --arg version "${RELEASE_TAG#v}" \
+              --arg url "https://github.com/$GITHUB_REPOSITORY/releases/download/$RELEASE_TAG/$filename" \
+              --arg sha "$(sha256sum "$asset" | cut -d' ' -f1)" --argjson size "$(wc -c < "$asset")" \
+              '.version == $version and .platforms[$platform] == {filename: $file, url: $url, size: $size, sha256: $sha}' \
+              "$pub_dir/latest.json" >/dev/null; then
+              echo "Missing artifact or mismatched manifest for $platform" >&2
+              exit 1
+            fi
+          done
+          for candidate in "${files[@]}" "$pub_dir/release-notes.txt"; do
+            if [ ! -s "$candidate" ]; then
+              echo "Missing or empty release file: $candidate" >&2
+              exit 1
             fi
           done
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
