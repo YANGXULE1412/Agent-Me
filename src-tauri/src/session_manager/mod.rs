@@ -1330,6 +1330,10 @@ impl SessionManager {
     let store_path = app_data_dir.join("accounts.json");
     let mut loaded = load_or_migrate_store(&store_path);
     #[cfg(desktop)]
+    for pool in &mut loaded.store.proxy_pools {
+      crate::singbox_sidecar::refresh_node_support(&mut pool.subscription_nodes);
+    }
+    #[cfg(desktop)]
     Self::set_cached_builtin_browser_proxy_mode(&loaded.store.settings.builtin_browser_proxy_mode);
     let mut healed_task_names = false;
     for acc in &mut loaded.store.accounts {
@@ -2717,6 +2721,15 @@ impl SessionManager {
     Ok(())
   }
 
+  fn inactive_subscription_ids(pool: &ProxyPool) -> HashSet<&str> {
+    pool
+      .subscription_nodes
+      .iter()
+      .filter(|n| !crate::singbox_sidecar::is_runnable_node(n))
+      .map(|n| n.id.as_str())
+      .collect()
+  }
+
   #[allow(clippy::too_many_arguments, clippy::type_complexity)]
   fn resolve_account_pool_route_candidates_with_pools(
     pools: &[ProxyPool],
@@ -2750,8 +2763,12 @@ impl SessionManager {
         candidates.push((format!("manual:{raw}"), sanitize_proxy_display(raw), url));
       }
     }
+    // A refresh can invalidate a node before the previous listener is retired.
+    let inactive = Self::inactive_subscription_ids(pool);
     for n in sb_nodes {
-      candidates.push((n.node_id, n.name, n.url));
+      if !inactive.contains(n.node_id.as_str()) {
+        candidates.push((n.node_id, n.name, n.url));
+      }
     }
     let clean_pref = preferred_node_id.map(str::trim).filter(|s| !s.is_empty());
     let (active_idx, pinned) = if let Some(pref) = clean_pref {
@@ -2763,6 +2780,9 @@ impl SessionManager {
           sanitize_proxy_display(raw_manual)
         ));
       } else if let Some(sub_node) = pool.subscription_nodes.iter().find(|n| n.id == pref) {
+        if let Some(reason) = &sub_node.unsupported {
+          return Err(format!("账号固定的节点「{}」不可用，{reason}", sub_node.name));
+        }
         if sub_node.enabled {
           return Err(format!(
             "账号固定的节点「{}」未启动或超出运行上限（单池最多运行 {} 个节点）",
@@ -2881,6 +2901,8 @@ impl SessionManager {
       {
         return Err("账号已开启通过全局前置代理，但本机尚未配置可用的全局前置代理（待配置）".to_string());
       }
+      #[cfg(desktop)]
+      crate::singbox_sidecar::chained_account_spec(account)?;
       return crate::singbox_sidecar::get_chained_account_proxy(&account.uuid)
         .map(Some)
         .ok_or_else(|| "账号前置中转代理尚未就绪".to_string());
@@ -4028,7 +4050,7 @@ impl SessionManager {
         tokio::time::sleep(std::time::Duration::from_millis(initial_delay_ms)).await;
 
         // Prioritize all eligible cold keep_ready desktop accounts with concurrency bounds
-        // and wait briefly for foreground initial commit or sing-box readiness instead of
+        // and wait briefly for foreground initial commit or proxy readiness instead of
         // skipping rounds blindly.
         for _ in 0..24 {
           let (has_cold_kr, kr_needs_singbox, fg_loading, in_flight, at_cap) = {
@@ -5675,13 +5697,16 @@ impl SessionManager {
             ));
           }
         } else if let Some(sub) = pool.subscription_nodes.iter().find(|n| n.id == nid) {
+          if let Some(reason) = &sub.unsupported {
+            return Err(format!("账号固定的节点「{}」不可用，{reason}", sub.name));
+          }
           if !sub.enabled {
             return Err(format!("账号固定的节点「{}」已被停用，请先启用或更换节点", sub.name));
           }
         } else {
           return Err(format!("账号固定的代理节点不存在（{nid}）"));
         }
-      } else if pool.proxies.is_empty() && !pool.subscription_nodes.iter().any(|n| n.enabled) {
+      } else if pool.proxies.is_empty() && !pool.subscription_nodes.iter().any(crate::singbox_sidecar::is_runnable_node) {
         return Err(format!("代理池「{}」暂无可用节点", pool.name));
       }
     } else if acc.proxy_via_relay {
@@ -5704,6 +5729,8 @@ impl SessionManager {
       {
         return Err("开启通过全局前置线路中转时，请先在「代理池」中配置并启用可用的全局前置代理".to_string());
       }
+      #[cfg(desktop)]
+      crate::singbox_sidecar::chained_account_spec(acc)?;
     }
     Ok(())
   }
@@ -6676,6 +6703,12 @@ impl SessionManager {
       .iter()
       .any(|l| !l.trim().is_empty() && !l.trim().starts_with('#'));
     let sub_nodes = subscription_nodes.unwrap_or_default();
+    #[cfg(desktop)]
+    let sub_nodes = {
+      let mut nodes = sub_nodes;
+      crate::singbox_sidecar::refresh_node_support(&mut nodes);
+      nodes
+    };
     let has_active_sub = sub_nodes.iter().any(|n| n.enabled);
     if !has_nonempty_manual && !has_active_sub {
       return Err("请至少输入一条有效代理地址，或拉取并勾选至少 1 个订阅节点".to_string());
@@ -7609,7 +7642,7 @@ impl SessionManager {
 
   pub async fn test_proxy_pool(
     &self,
-    app: &AppHandle,
+    _app: &AppHandle,
     raw_provider: &str,
     raw_proxies: &[String],
     subscription_nodes: Option<Vec<SubscriptionNode>>,
@@ -7720,7 +7753,7 @@ impl SessionManager {
     #[cfg(desktop)]
     if has_active_sub {
       let sub_res = crate::singbox_sidecar::test_subscription_nodes_temp(
-        app, &sub_nodes, bypass_tun, &|id, result| report(Some(id), None, result),
+        &sub_nodes, bypass_tun, &|id, result| report(Some(id), None, result),
       ).await?;
       for (node_id, label, outcome) in sub_res {
         match outcome {
@@ -7744,7 +7777,7 @@ impl SessionManager {
       }
     }
     #[cfg(not(desktop))]
-    let (_app, _bypass_tun) = (app, bypass_tun);
+    let _ = bypass_tun;
 
     Ok(results)
   }
@@ -7786,8 +7819,11 @@ impl SessionManager {
             );
             ordered.push((format!("manual:{p}"), sanitize_proxy_display(p), resolved_p));
           }
+          let inactive = Self::inactive_subscription_ids(pool);
           for (nid, nname, nurl) in sb_nodes {
-            ordered.push((nid.clone(), nname.clone(), nurl.clone()));
+            if !inactive.contains(nid.as_str()) {
+              ordered.push((nid.clone(), nname.clone(), nurl.clone()));
+            }
           }
           let total_nodes = ordered.len();
           let clean_pref = acc
@@ -7813,23 +7849,20 @@ impl SessionManager {
                 },
               });
             } else {
+              let node = pool.subscription_nodes.iter().find(|n| n.id == pref);
               let pref_display = pref
                 .strip_prefix("manual:")
                 .map(sanitize_proxy_display)
-                .or_else(|| {
-                  pool
-                    .subscription_nodes
-                    .iter()
-                    .find(|n| n.id == pref)
-                    .map(|n| n.name.clone())
-                })
+                .or_else(|| node.map(|n| n.name.clone()))
                 .unwrap_or_else(|| pref.to_string());
+              let reason = node.and_then(|n| n.unsupported.as_deref())
+                .unwrap_or("已失效或被停用，请重新选择节点");
               planned.push(PlannedAccountProxyProbe {
                 provider_id: acc.provider_id.clone(),
                 uuid: acc.uuid.clone(),
                 target: PlannedProxyTarget::Unready {
                   message: format!(
-                    "代理池「{}」中固定节点「{pref_display}」已失效或被停用，请重新选择节点",
+                    "代理池「{}」中固定节点「{pref_display}」{reason}",
                     pool.name
                   ),
                   route_label: Some(format!("{} · 固定节点已失效", pool.name)),

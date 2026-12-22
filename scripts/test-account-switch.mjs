@@ -418,6 +418,27 @@ const { renderProxyPoolModalHtml } = await loadModule("src/views/proxyPoolModal.
       "overlay", {}
     );
     assert.ok(modal("sub").includes(`title="${message}">100ms`));
+    const oldNode = { ...node, unsupported: "Unsupported <option>" };
+    const oldPool = { ...pool, proxies: [], subscriptionNodes: [oldNode] };
+    const blocked = picker.buildRoutePickerPopoverHtml({
+      kind: "account-modal", currentValue: `pool:pool|${node.id}`, directLabel: "Direct", searchQuery: "",
+      pools: [oldPool], nodeLatencyMap: cache, testingPoolIds: new Set(),
+    });
+    assert.match(blocked, /data-route-pick-value="pool:pool\|" disabled/);
+    assert.match(blocked, /data-route-pick-value="pool:pool\|sb_0123456789ab" disabled/);
+    assert.doesNotMatch(blocked, /100ms|route-lat fast/);
+    const rejected = renderProxyPoolModalHtml(
+      { platform: "windows", providers: [], accounts: [], proxyPools: [oldPool] },
+      { sourceTab: "sub", subNodes: [oldNode], selectedAccounts: [], subFilterDraft: "", proxiesDraft: "",
+        nameDraft: "Test", subUrlDraft: "", timezoneDraft: "", relayManualUrlDraft: "",
+        relayEnabledDraft: true, relayPoolIdDraft: oldPool.id, relayNodeIdDraft: oldNode.id,
+        subTestMap: { [node.id]: entry } },
+      "overlay", {}
+    );
+    assert.match(rejected, /pool-sub-latency err" title="Unsupported &lt;option&gt;"/);
+    assert.match(rejected, /value="sb_0123456789ab" selected disabled/);
+    assert.match(rejected, /已勾选 1 个节点，内核支持 0 个|1 selected, 0 supported/);
+    assert.doesNotMatch(rejected, /100ms|pool-sub-latency pending|pool-sub-keep-ok-btn|pool-sub-sort-btn/);
     assert.ok(modal("manual").includes(`title="${message}">100ms`));
     assert.doesNotMatch(modal("manual", true), /pool-test-item ok|100ms/);
     clock += 1;

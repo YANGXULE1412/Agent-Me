@@ -602,7 +602,7 @@ pub struct SubscriptionNode {
   pub outbound: serde_json::Value,
   #[serde(default = "default_sub_node_enabled")]
   pub enabled: bool,
-  /// 当前双内核（sing-box / Xray-core）均无法使用这个节点时的原因。这类节点保留在列表里供查看，
+  /// 当前双内核（Mihomo / Xray）均无法使用这个节点时的原因。这类节点保留在列表里供查看，
   /// 但不启动、不参与自动选择，测速直接返回这个原因，不再等待超时。
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub unsupported: Option<String>,

@@ -403,16 +403,13 @@ fn unsupported_transport_reason(net: Option<&str>) -> Option<String> {
   }
 }
 
-pub(crate) fn is_xray_outbound(outbound: &Value) -> bool {
+// XHTTP is a transport. The engine is selected separately from the full outbound.
+pub(crate) fn has_xhttp_transport(outbound: &Value) -> bool {
   outbound
     .get("transport")
     .and_then(|t| t.get("type"))
     .and_then(Value::as_str)
     .is_some_and(|t| t.eq_ignore_ascii_case("xhttp") || t.eq_ignore_ascii_case("splithttp"))
-}
-
-pub(crate) fn is_xray_node(node: &SubscriptionNode) -> bool {
-  is_xray_outbound(&node.outbound)
 }
 
 fn mark_unsupported_transport(mut node: SubscriptionNode, net: Option<&str>) -> SubscriptionNode {
@@ -423,6 +420,19 @@ fn mark_unsupported_transport(mut node: SubscriptionNode, net: Option<&str>) -> 
 /// 已启用且至少有一种内置内核可处理的节点。
 pub(crate) fn is_runnable_node(node: &SubscriptionNode) -> bool {
   node.enabled && node.unsupported.is_none()
+}
+
+#[cfg(desktop)]
+pub(crate) fn refresh_node_support(nodes: &mut [SubscriptionNode]) {
+  for node in nodes {
+    // Preserve parser diagnostics (e.g. an unrepresentable transport was omitted on import).
+    if node.unsupported.as_deref().is_some_and(|reason| reason != mihomo_runtime::UNSUPPORTED) {
+      continue;
+    }
+    node.unsupported = mihomo_runtime::select(&node.outbound, "check", None)
+      .is_none()
+      .then(|| mihomo_runtime::UNSUPPORTED.to_string());
+  }
 }
 
 fn convert_clash_proxy_to_node(obj: &Value) -> Option<SubscriptionNode> {
@@ -1019,6 +1029,10 @@ fn push_unique_node(
 ) {
   if nodes.len() < MAX_PARSED_NODES && seen_ids.insert(n.id.clone()) {
     nodes.push(n);
+    #[cfg(desktop)]
+    if let Some(node) = nodes.last_mut() {
+      refresh_node_support(std::slice::from_mut(node));
+    }
   }
 }
 
@@ -2078,18 +2092,6 @@ pub fn parse_windows_bypass_interface(json_output: &str) -> Option<String> {
 #[cfg(any(desktop, test))]
 const BYPASS_DNS_SERVERS: [&str; 2] = ["223.5.5.5", "119.29.29.29"];
 
-#[cfg(any(desktop, test))]
-fn build_bypass_dns_block() -> Value {
-  json!({
-    "servers": [
-      { "tag": "direct_dns", "address": BYPASS_DNS_SERVERS[0], "detour": "direct_bypass" },
-      { "tag": "direct_dns_2", "address": BYPASS_DNS_SERVERS[1], "detour": "direct_bypass" }
-    ],
-    "final": "direct_dns",
-    "strategy": "ipv4_only"
-  })
-}
-
 #[derive(Debug, Clone)]
 #[cfg_attr(not(desktop), allow(dead_code))]
 pub struct RelayOutboundSpec {
@@ -2105,12 +2107,7 @@ pub struct ChainedAccountSpec {
   pub landing_url: String,
 }
 
-pub fn build_manual_proxy_outbound(
-  raw_url: &str,
-  tag: &str,
-  detour: Option<&str>,
-  bind_interface: Option<&str>,
-) -> Result<Value, String> {
+fn build_manual_proxy_outbound(raw_url: &str, tag: &str) -> Result<Value, String> {
   let parsed = crate::platform::parse_account_proxy(raw_url)?
     .ok_or_else(|| "代理地址不能为空".to_string())?;
   let server = parsed
@@ -2155,13 +2152,14 @@ pub fn build_manual_proxy_outbound(
     }
   }
 
-  if let Some(d) = detour.map(str::trim).filter(|s| !s.is_empty()) {
-    out.insert("detour".to_string(), json!(d));
-  } else if let Some(iface) = bind_interface.map(str::trim).filter(|s| !s.is_empty()) {
-    out.insert("bind_interface".to_string(), json!(iface));
-  }
-
   Ok(Value::Object(out))
+}
+
+fn manual_relay(raw_url: &str) -> Option<Value> {
+  let out = build_manual_proxy_outbound(raw_url, "out_relay").ok()?;
+  #[cfg(desktop)]
+  mihomo_config::convert(&out, "relay")?;
+  Some(out)
 }
 
 pub fn resolve_relay_outbound(
@@ -2186,7 +2184,7 @@ pub fn resolve_relay_outbound(
       }
       if let Some(manual_raw) = pref_id.strip_prefix("manual:") {
         if pool.proxies.iter().any(|p| p == manual_raw) {
-          if let Ok(ob) = build_manual_proxy_outbound(manual_raw, "out_relay", None, None) {
+          if let Some(ob) = manual_relay(manual_raw) {
             let safe_manual = crate::session_manager::sanitize_proxy_display(manual_raw);
             return Some(RelayOutboundSpec {
               outbound: ob,
@@ -2207,7 +2205,7 @@ pub fn resolve_relay_outbound(
       });
     }
     if let Some(first_proxy) = pool.proxies.first() {
-      if let Ok(ob) = build_manual_proxy_outbound(first_proxy, "out_relay", None, None) {
+      if let Some(ob) = manual_relay(first_proxy) {
         let safe_first = crate::session_manager::sanitize_proxy_display(first_proxy);
         return Some(RelayOutboundSpec {
           outbound: ob,
@@ -2224,199 +2222,12 @@ pub fn resolve_relay_outbound(
     .as_deref()
     .map(str::trim)
     .filter(|s| !s.is_empty())?;
-  let ob = build_manual_proxy_outbound(manual, "out_relay", None, None).ok()?;
+  let ob = manual_relay(manual)?;
   Some(RelayOutboundSpec {
     outbound: ob,
     bypass_tun: relay.bypass_tun,
     label: crate::session_manager::sanitize_proxy_display(manual),
   })
-}
-
-#[cfg(any(desktop, test))]
-#[allow(dead_code)]
-pub fn build_singbox_config(
-  entries: &[(u16, &SubscriptionNode, bool)],
-  bypass_iface: Option<&str>,
-) -> Value {
-  build_singbox_config_full(entries, None, None, &[], bypass_iface)
-}
-
-#[cfg(any(desktop, test))]
-pub fn build_singbox_config_full(
-  entries: &[(u16, &SubscriptionNode, bool)],
-  relay: Option<&RelayOutboundSpec>,
-  relay_port: Option<u16>,
-  chained: &[(u16, &ChainedAccountSpec)],
-  bypass_iface: Option<&str>,
-) -> Value {
-  let mut inbounds = Vec::with_capacity(entries.len() + chained.len() + 1);
-  let mut outbounds = Vec::with_capacity(entries.len() + chained.len() + 3);
-  let mut rules = Vec::with_capacity(entries.len() + chained.len() + 1);
-  let mut any_bypass = false;
-
-  for (idx, (port, node, bypass_tun)) in entries.iter().enumerate() {
-    let in_tag = format!("in_{idx}");
-    let out_tag = format!("out_{idx}");
-    inbounds.push(json!({
-      "type": "mixed",
-      "tag": in_tag,
-      "listen": "127.0.0.1",
-      "listen_port": port,
-    }));
-    let mut ob = match node.outbound.clone() {
-      Value::Object(map) => map,
-      _ => serde_json::Map::new(),
-    };
-    ob.insert("tag".to_string(), json!(out_tag));
-    if *bypass_tun {
-      if let Some(iface) = bypass_iface {
-        ob.insert("bind_interface".to_string(), json!(iface));
-        any_bypass = true;
-      }
-    }
-    outbounds.push(Value::Object(ob));
-    rules.push(json!({
-      "inbound": [in_tag],
-      "outbound": out_tag,
-    }));
-  }
-
-  if let Some(relay_spec) = relay {
-    let mut ob = match relay_spec.outbound.clone() {
-      Value::Object(map) => map,
-      _ => serde_json::Map::new(),
-    };
-    ob.insert("tag".to_string(), json!("out_relay"));
-    ob.remove("detour");
-    if relay_spec.bypass_tun {
-      if let Some(iface) = bypass_iface {
-        ob.insert("bind_interface".to_string(), json!(iface));
-        any_bypass = true;
-      }
-    }
-    outbounds.push(Value::Object(ob));
-
-    if let Some(rp) = relay_port {
-      inbounds.push(json!({
-        "type": "mixed",
-        "tag": "in_relay",
-        "listen": "127.0.0.1",
-        "listen_port": rp,
-      }));
-      rules.push(json!({
-        "inbound": ["in_relay"],
-        "outbound": "out_relay",
-      }));
-    }
-
-    for (idx, (port, spec)) in chained.iter().enumerate() {
-      let in_tag = format!("in_chain_{idx}");
-      let out_tag = format!("out_chain_{idx}");
-      if let Ok(ob_val) = build_manual_proxy_outbound(&spec.landing_url, &out_tag, Some("out_relay"), None) {
-        inbounds.push(json!({
-          "type": "mixed",
-          "tag": in_tag,
-          "listen": "127.0.0.1",
-          "listen_port": port,
-        }));
-        outbounds.push(ob_val);
-        rules.push(json!({
-          "inbound": [in_tag],
-          "outbound": out_tag,
-        }));
-      }
-    }
-  }
-
-  outbounds.push(json!({
-    "type": "direct",
-    "tag": "direct",
-  }));
-  if any_bypass {
-    if let Some(iface) = bypass_iface {
-      outbounds.push(json!({
-        "type": "direct",
-        "tag": "direct_bypass",
-        "bind_interface": iface,
-      }));
-    }
-  }
-
-  let mut root = json!({
-    "log": { "level": "error" },
-    "inbounds": inbounds,
-    "outbounds": outbounds,
-    "route": {
-      "rules": rules,
-      "final": "direct",
-    }
-  });
-  if any_bypass && bypass_iface.is_some() {
-    if let Some(obj) = root.as_object_mut() {
-      obj.insert("dns".to_string(), build_bypass_dns_block());
-    }
-  }
-  root
-}
-
-#[cfg(any(desktop, test))]
-pub fn build_singbox_test_config(
-  nodes: &[&SubscriptionNode],
-  clash_api_port: u16,
-  bypass_iface: Option<&str>,
-) -> Value {
-  let mut outbounds = Vec::with_capacity(nodes.len() + 2);
-  for (idx, node) in nodes.iter().enumerate() {
-    let out_tag = format!("out_{idx}");
-    let mut ob = match node.outbound.clone() {
-      Value::Object(map) => map,
-      _ => serde_json::Map::new(),
-    };
-    ob.insert("tag".to_string(), json!(out_tag));
-    if let Some(iface) = bypass_iface {
-      ob.insert("bind_interface".to_string(), json!(iface));
-    }
-    outbounds.push(Value::Object(ob));
-  }
-  outbounds.push(json!({
-    "type": "direct",
-    "tag": "direct",
-  }));
-  if let Some(iface) = bypass_iface {
-    outbounds.push(json!({
-      "type": "direct",
-      "tag": "direct_bypass",
-      "bind_interface": iface,
-    }));
-  }
-
-  let route = match bypass_iface {
-    Some(iface) => json!({
-      "default_interface": iface,
-      "final": "direct",
-    }),
-    None => json!({
-      "final": "direct",
-    }),
-  };
-
-  let mut root = json!({
-    "log": { "level": "error" },
-    "inbounds": [],
-    "outbounds": outbounds,
-    "route": route,
-    "experimental": {
-      "clash_api": {
-        "external_controller": format!("127.0.0.1:{clash_api_port}"),
-      }
-    }
-  });
-  if bypass_iface.is_some() {
-    if let Some(obj) = root.as_object_mut() {
-      obj.insert("dns".to_string(), build_bypass_dns_block());
-    }
-  }
-  root
 }
 
 #[cfg(any(desktop, test))]
@@ -2732,31 +2543,6 @@ pub fn build_xray_config_full(
   Ok(root)
 }
 
-/// 给仍需 sing-box 的节点分配独立入口，让统一测速经由对应的实际出站。
-pub fn add_rtt_test_inbounds(cfg: &mut Value, inbound_ports: &[u16]) {
-  let inbounds: Vec<Value> = inbound_ports
-    .iter()
-    .enumerate()
-    .map(|(idx, port)| {
-      json!({
-        "type": "mixed",
-        "tag": format!("in_{idx}"),
-        "listen": "127.0.0.1",
-        "listen_port": port,
-      })
-    })
-    .collect();
-  let rules: Vec<Value> = (0..inbound_ports.len())
-    .map(|idx| json!({ "inbound": [format!("in_{idx}")], "outbound": format!("out_{idx}") }))
-    .collect();
-  if let Some(root) = cfg.as_object_mut() {
-    root.insert("inbounds".to_string(), Value::Array(inbounds));
-    if let Some(route) = root.get_mut("route").and_then(Value::as_object_mut) {
-      route.insert("rules".to_string(), Value::Array(rules));
-    }
-  }
-}
-
 #[cfg(desktop)]
 pub(crate) mod mihomo_delay;
 #[cfg(desktop)]
@@ -2955,18 +2741,8 @@ mod desktop_runtime {
   use std::path::PathBuf;
   use std::process::{Child, Command, Stdio};
   use std::sync::{Mutex, OnceLock};
-  use tauri::{AppHandle, Manager};
+  use tauri::AppHandle;
 
-  struct ManagedChild {
-    config_hash: String,
-    child: Child,
-    pool_nodes: Vec<(String, PoolLocalNode)>,
-    relay_url: Option<Url>,
-    chained_urls: HashMap<String, Url>,
-  }
-
-  static CHILD_STATE: OnceLock<Mutex<Option<ManagedChild>>> = OnceLock::new();
-  static XRAY_CHILD_STATE: OnceLock<Mutex<Option<ManagedChild>>> = OnceLock::new();
   static TEMP_CHILD_PIDS: OnceLock<Mutex<HashMap<u64, u32>>> = OnceLock::new();
   static NEXT_TEMP_CHILD_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
@@ -2996,11 +2772,10 @@ mod desktop_runtime {
   pub(super) struct TempSidecarGuard {
     id: u64,
     child: Option<Child>,
-    cfg_path: PathBuf,
   }
 
   impl TempSidecarGuard {
-    pub(super) fn new(child: Child, cfg_path: PathBuf) -> Self {
+    pub(super) fn new(child: Child) -> Self {
       let id = NEXT_TEMP_CHILD_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
       let pid = child.id();
       if let Ok(mut guard) = TEMP_CHILD_PIDS.get_or_init(|| Mutex::new(HashMap::new())).lock() {
@@ -3009,7 +2784,6 @@ mod desktop_runtime {
       Self {
         id,
         child: Some(child),
-        cfg_path,
       }
     }
 
@@ -3031,7 +2805,6 @@ mod desktop_runtime {
           guard.remove(&self.id);
         }
       }
-      let _ = std::fs::remove_file(&self.cfg_path);
     }
   }
 
@@ -3142,13 +2915,6 @@ mod desktop_runtime {
     }
   }
 
-  pub fn resolve_singbox_binary() -> Result<PathBuf, String> {
-    resolve_core_binary(
-      "sing-box",
-      "未找到内置 sing-box 核心可执行文件，请检查安装完整性或运行 scripts/fetch-sing-box.mjs",
-    )
-  }
-
   pub fn resolve_xray_binary() -> Result<PathBuf, String> {
     resolve_core_binary(
       "xray",
@@ -3254,53 +3020,58 @@ mod desktop_runtime {
     buf
   }
 
-  fn spawn_core_process(
-    bin: &PathBuf,
-    config_path: &PathBuf,
-    core_name: &str,
-  ) -> Result<(Child, std::sync::Arc<std::sync::Mutex<Vec<u8>>>), String> {
-    let mut cmd = Command::new(bin);
-    cmd
-      .arg("run")
-      .arg("-c")
-      .arg(config_path)
-      .stdin(Stdio::null())
-      .stdout(Stdio::null())
-      .stderr(Stdio::piped());
-    #[cfg(windows)]
-    {
-      use std::os::windows::process::CommandExt;
-      const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-      cmd.creation_flags(CREATE_NO_WINDOW);
+  pub(super) struct XrayBatch {
+    pub ports: Vec<u16>,
+    pub relay_port: Option<u16>,
+    process: TempSidecarGuard,
+  }
+
+  impl XrayBatch {
+    pub(super) fn running(&mut self) -> bool {
+      matches!(self.process.child_mut().try_wait(), Ok(None))
     }
-    let mut child = cmd
-      .spawn()
-      .map_err(|e| format!("启动 {core_name} 内核失败: {e}"))?;
-    let stderr_buf = attach_stderr_drain(&mut child);
-    Ok((child, stderr_buf))
-  }
 
-  fn spawn_singbox_process(
-    bin: &PathBuf,
-    config_path: &PathBuf,
-  ) -> Result<(Child, std::sync::Arc<std::sync::Mutex<Vec<u8>>>), String> {
-    spawn_core_process(bin, config_path, "sing-box")
-  }
+    pub(super) async fn start(
+      nodes: &[(&SubscriptionNode, bool)],
+      relay: Option<&RelayOutboundSpec>,
+      iface: Option<&str>,
+    ) -> Result<Self, String> {
+      let mut ports = allocate_free_ports(nodes.len() + usize::from(relay.is_some()))?;
+      let relay_port = relay.map(|_| ports[nodes.len()]);
+      let entries = nodes.iter().zip(&ports).map(|((n, bypass), port)| (*port, *n, *bypass))
+        .collect::<Vec<_>>();
+      let config = build_xray_config_full(&entries, relay.zip(relay_port), iface)?;
+      let process = Self::launch(config, &ports).await?;
+      ports.truncate(nodes.len());
+      Ok(Self { ports, relay_port, process })
+    }
 
-  fn spawn_xray_process(
-    bin: &PathBuf,
-    config_path: &PathBuf,
-  ) -> Result<(Child, std::sync::Arc<std::sync::Mutex<Vec<u8>>>), String> {
-    spawn_core_process(bin, config_path, "xray")
-  }
-
-  async fn wait_port_ready(
-    port: u16,
-    child: &mut Child,
-    stderr_buf: &std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
-    core_name: &str,
-  ) -> Result<(), String> {
-    wait_ports_ready(&[port], child, stderr_buf, core_name).await
+    pub(super) async fn launch(config: Value, ports: &[u16]) -> Result<TempSidecarGuard, String> {
+      use std::io::Write;
+      // Both engines receive configuration through stdin, including temporary probes.
+      let mut cmd = Command::new(resolve_xray_binary()?);
+      cmd.args(["run", "-format", "json", "-c", "stdin:"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+      #[cfg(windows)]
+      {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+      }
+      let mut process = TempSidecarGuard::new(cmd.spawn().map_err(|_| "Xray 启动失败")?);
+      let stderr = attach_stderr_drain(process.child_mut());
+      let mut input = process.child_mut().stdin.take().ok_or("无法打开 Xray 配置通道")?;
+      let writing = tokio::task::spawn_blocking(move || input.write_all(config.to_string().as_bytes()));
+      tokio::time::timeout(Duration::from_secs(5), writing)
+        .await
+        .map_err(|_| "Xray 配置超时")?
+        .map_err(|_| "Xray 配置任务中止")?
+        .map_err(|_| "无法传送 Xray 配置")?;
+      wait_ports_ready(ports, process.child_mut(), &stderr, "Xray").await
+        .map_err(|_| "Xray 未能启动，请检查 XHTTP 节点配置")?;
+      Ok(process)
+    }
   }
 
   pub(super) async fn wait_ports_ready(
@@ -3345,17 +3116,6 @@ mod desktop_runtime {
     Err(format!("等待 {core_name} 本地端口就绪超时"))
   }
 
-  fn kill_child_state(slot: &OnceLock<Mutex<Option<ManagedChild>>>) {
-    if let Some(lock) = slot.get() {
-      if let Ok(mut guard) = lock.lock() {
-        if let Some(mut managed) = guard.take() {
-          let _ = managed.child.kill();
-          let _ = managed.child.wait();
-        }
-      }
-    }
-  }
-
   pub fn shutdown_all() {
     stop_runtime();
     if let Some(map) = TEMP_CHILD_PIDS.get() {
@@ -3372,8 +3132,6 @@ mod desktop_runtime {
   // Clearing saved routes must not interrupt an independent pool test.
   pub(super) fn stop_runtime() {
     mihomo_runtime::shutdown();
-    kill_child_state(&CHILD_STATE);
-    kill_child_state(&XRAY_CHILD_STATE);
     if let Some(map) = POOL_LOCAL_URLS.get() {
       if let Ok(mut w) = map.write() {
         w.clear();
@@ -3421,15 +3179,6 @@ mod desktop_runtime {
       .get()
       .and_then(|m| m.read().ok())
       .and_then(|r| r.clone())
-  }
-
-  fn runtime_dir(app: &AppHandle) -> Result<PathBuf, String> {
-    let dir = app
-      .path()
-      .app_data_dir()
-      .map_err(|e| format!("获取应用数据目录失败: {e}"))?;
-    std::fs::create_dir_all(&dir).map_err(|e| format!("创建数据目录失败: {e}"))?;
-    Ok(dir)
   }
 
   fn detect_physical_bypass_interface() -> BypassIfaceProbe {
@@ -3573,6 +3322,19 @@ mod desktop_runtime {
     resolved
   }
 
+  pub(crate) fn chained_account_spec(account: &crate::storage::AccountRecord) -> Result<ChainedAccountSpec, String> {
+    let raw = account.proxy_url.as_deref().unwrap_or_default().trim();
+    let landing_url = resolve_chained_landing_url(
+      raw,
+      account.provider_id.as_str(),
+      &account.uuid,
+      Some(&account.alias),
+      account.proxy_session_nonce.as_deref(),
+    );
+    mihomo_runtime::landing_proxy(&landing_url, "check")?;
+    Ok(ChainedAccountSpec { account_uuid: account.uuid.clone(), landing_url })
+  }
+
   #[allow(dead_code)]
   pub async fn sync_pools(app: &AppHandle, pools: &[ProxyPool]) -> Result<(), String> {
     sync_runtime(
@@ -3585,7 +3347,7 @@ mod desktop_runtime {
   }
 
   pub async fn sync_runtime(
-    app: &AppHandle,
+    _app: &AppHandle,
     pools: &[ProxyPool],
     relay: &crate::storage::RelayProxyConfig,
     accounts: &[crate::storage::AccountRecord],
@@ -3643,26 +3405,8 @@ mod desktop_runtime {
       accounts
         .iter()
         .filter(|a| a.proxy_pool_id.is_none() && a.proxy_via_relay)
-        .filter_map(|a| {
-          let raw = a.proxy_url.as_deref()?.trim();
-          if raw.is_empty() {
-            return None;
-          }
-          let resolved = resolve_chained_landing_url(
-            raw,
-            a.provider_id.as_str(),
-            &a.uuid,
-            Some(&a.alias),
-            a.proxy_session_nonce.as_deref(),
-          );
-          if build_manual_proxy_outbound(&resolved, "check", Some("out_relay"), None).is_err() {
-            return None;
-          }
-          Some(ChainedAccountSpec {
-            account_uuid: a.uuid.clone(),
-            landing_url: resolved,
-          })
-        })
+        // A legacy landing that cannot be represented must not block other accounts.
+        .filter_map(|a| chained_account_spec(a).ok())
         .collect()
     } else {
       Vec::new()
@@ -3710,386 +3454,18 @@ mod desktop_runtime {
       None
     };
 
-    let mut preferred = mihomo_runtime::Plan::prepare(
+    let mut plan = mihomo_runtime::Plan::prepare(
       &flat_items, relay_spec.as_ref(), &chained_specs, bypass_iface.as_deref(), true,
-    ).await.unwrap_or_default();
-    let (relay_spec, chained_specs) = if preferred.routes.relay.is_some() {
-      (None, Vec::new())
-    } else {
-      (relay_spec, chained_specs)
-    };
-    let fallback = flat_items.iter().filter(|(pid, node, _)| {
-      !preferred.routes.nodes.contains_key(&(pid.clone(), node.id.clone()))
-    });
-    let sb_items: Vec<(String, &SubscriptionNode, bool)> = fallback.clone()
-      .filter(|(_, node, _)| !is_xray_node(node))
-      .cloned()
-      .collect();
-    let xray_items: Vec<(String, &SubscriptionNode, bool)> = fallback
-      .filter(|(_, node, _)| is_xray_node(node))
-      .cloned()
-      .collect();
-    let relay_is_xray = relay_spec.as_ref().is_some_and(|r| is_xray_outbound(&r.outbound));
-
-    let rdir = runtime_dir(app)?;
-
-    // 1. 准备或复用 Xray-core（仅当存在 XHTTP 节点或 XHTTP 前置时启动）
-    enum XrayAction {
-      Stop,
-      Keep {
-        pool_nodes: Vec<(String, PoolLocalNode)>,
-        relay_url: Option<Url>,
-      },
-      Spawned(ManagedChild),
-    }
-
-    let xray_action = if xray_items.is_empty() && !relay_is_xray {
-      XrayAction::Stop
-    } else {
-      let mut xray_hasher = Sha256::new();
-      xray_hasher.update(bypass_iface.as_deref().unwrap_or("").as_bytes());
-      xray_hasher.update(b"\n");
-      for (pid, node, bypass) in &xray_items {
-        xray_hasher.update(pid.as_bytes());
-        xray_hasher.update(b"|");
-        xray_hasher.update(node.id.as_bytes());
-        xray_hasher.update(b"|");
-        xray_hasher.update(if *bypass { b"1" } else { b"0" });
-        xray_hasher.update(b"|");
-        xray_hasher.update(node.outbound.to_string().as_bytes());
-        xray_hasher.update(b"\n");
-      }
-      if relay_is_xray {
-        if let Some(ref rs) = relay_spec {
-          xray_hasher.update(b"XRAY_RELAY|");
-          xray_hasher.update(if rs.bypass_tun { b"1" } else { b"0" });
-          xray_hasher.update(b"|");
-          xray_hasher.update(rs.outbound.to_string().as_bytes());
-          xray_hasher.update(b"\n");
-        }
-      }
-      let xray_hash = format!("{:x}", xray_hasher.finalize());
-
-      let existing_xray = XRAY_CHILD_STATE
-        .get_or_init(|| Mutex::new(None))
-        .lock()
-        .ok()
-        .and_then(|mut guard| {
-          if let Some(ref mut existing) = *guard {
-            if existing.config_hash == xray_hash && matches!(existing.child.try_wait(), Ok(None)) {
-              return Some((existing.pool_nodes.clone(), existing.relay_url.clone()));
-            }
-          }
-          None
-        });
-
-      if let Some((pool_nodes, relay_url)) = existing_xray {
-        XrayAction::Keep { pool_nodes, relay_url }
-      } else {
-        let total_xray_ports = xray_items.len() + if relay_is_xray { 1 } else { 0 };
-        let xray_bin = resolve_xray_binary()?;
-        let xray_ports = allocate_free_ports(total_xray_ports)?;
-        let xray_pool_ports = &xray_ports[..xray_items.len()];
-        let xray_relay_port = if relay_is_xray {
-          Some(xray_ports[xray_items.len()])
-        } else {
-          None
-        };
-        let xray_cfg_entries: Vec<(u16, &SubscriptionNode, bool)> = xray_pool_ports
-          .iter()
-          .zip(xray_items.iter())
-          .map(|(p, (_, n, bypass))| (*p, *n, *bypass))
-          .collect();
-        let xray_relay_pair = relay_spec
-          .as_ref()
-          .filter(|_| relay_is_xray)
-          .and_then(|rs| xray_relay_port.map(|rp| (rs, rp)));
-        let xray_cfg_json =
-          build_xray_config_full(&xray_cfg_entries, xray_relay_pair, bypass_iface.as_deref())?;
-        let xray_cfg_path = rdir.join("xray-runtime.json");
-        let xray_staging_path = rdir.join("xray-runtime.staging.json");
-        let xray_cfg_bytes = serde_json::to_vec_pretty(&xray_cfg_json)
-          .map_err(|e| format!("序列化 xray 配置失败: {e}"))?;
-        std::fs::write(&xray_staging_path, &xray_cfg_bytes)
-          .map_err(|e| format!("写入 xray 临时配置失败: {e}"))?;
-
-        let (mut xray_child, xray_stderr) = match spawn_xray_process(&xray_bin, &xray_staging_path) {
-          Ok(c) => c,
-          Err(err) => {
-            let _ = std::fs::remove_file(&xray_staging_path);
-            return Err(err);
-          }
-        };
-        if let Err(err) = wait_ports_ready(&xray_ports, &mut xray_child, &xray_stderr, "xray").await {
-          let _ = xray_child.kill();
-          let _ = xray_child.wait();
-          let _ = std::fs::remove_file(&xray_staging_path);
-          return Err(err);
-        }
-        if std::fs::rename(&xray_staging_path, &xray_cfg_path).is_err() {
-          let _ = std::fs::write(&xray_cfg_path, &xray_cfg_bytes);
-          let _ = std::fs::remove_file(&xray_staging_path);
-        }
-
-        let mut xray_pool_nodes = Vec::with_capacity(xray_items.len());
-        for ((pid, node, _), port) in xray_items.iter().zip(xray_pool_ports.iter()) {
-          if let Ok(u) = Url::parse(&format!("http://127.0.0.1:{port}")) {
-            xray_pool_nodes.push((
-              pid.clone(),
-              PoolLocalNode {
-                node_id: node.id.clone(),
-                name: node.name.clone(),
-                url: u,
-              },
-            ));
-          }
-        }
-        let xray_relay_url =
-          xray_relay_port.and_then(|p| Url::parse(&format!("http://127.0.0.1:{p}")).ok());
-        XrayAction::Spawned(ManagedChild {
-          config_hash: xray_hash,
-          child: xray_child,
-          pool_nodes: xray_pool_nodes,
-          relay_url: xray_relay_url,
-          chained_urls: HashMap::new(),
-        })
-      }
-    };
-
-    let (xray_pool_nodes, xray_relay_url) = match &xray_action {
-      XrayAction::Stop => (Vec::new(), None),
-      XrayAction::Keep {
-        pool_nodes,
-        relay_url,
-      } => (pool_nodes.clone(), relay_url.clone()),
-      XrayAction::Spawned(m) => (m.pool_nodes.clone(), m.relay_url.clone()),
-    };
-
-    // 如果全局前置是 XHTTP 节点，由 Xray 提供本地前置端口；仅在有链式落地节点时让 sing-box 对接该端口。
-    let sb_relay_spec: Option<RelayOutboundSpec> = if relay_is_xray {
-      if chained_specs.is_empty() {
-        None
-      } else if let (Some(rs), Some(rp)) = (relay_spec.as_ref(), xray_relay_url.as_ref().and_then(|u| u.port())) {
-        let local_ob = build_manual_proxy_outbound(&format!("http://127.0.0.1:{rp}"), "out_relay", None, None).ok();
-        local_ob.map(|outbound| RelayOutboundSpec {
-          outbound,
-          bypass_tun: false,
-          label: rs.label.clone(),
-        })
-      } else {
-        None
-      }
-    } else {
-      relay_spec.clone()
-    };
-
-    // 2. 准备或复用 sing-box
-    enum SbAction {
-      Stop,
-      Keep {
-        pool_nodes: Vec<(String, PoolLocalNode)>,
-        relay_url: Option<Url>,
-        chained_urls: HashMap<String, Url>,
-      },
-      Spawned(ManagedChild),
-    }
-
-    let sb_action = if sb_items.is_empty() && sb_relay_spec.is_none() {
-      SbAction::Stop
-    } else {
-      let mut hasher = Sha256::new();
-      hasher.update(bypass_iface.as_deref().unwrap_or("").as_bytes());
-      hasher.update(b"\n");
-      for (pid, node, bypass) in &sb_items {
-        hasher.update(pid.as_bytes());
-        hasher.update(b"|");
-        hasher.update(node.id.as_bytes());
-        hasher.update(b"|");
-        hasher.update(if *bypass { b"1" } else { b"0" });
-        hasher.update(b"|");
-        hasher.update(node.outbound.to_string().as_bytes());
-        hasher.update(b"\n");
-      }
-      if let Some(ref rs) = sb_relay_spec {
-        hasher.update(b"RELAY|");
-        hasher.update(if rs.bypass_tun { b"1" } else { b"0" });
-        hasher.update(b"|");
-        hasher.update(rs.outbound.to_string().as_bytes());
-        hasher.update(b"\n");
-        for cs in &chained_specs {
-          hasher.update(b"CHAIN|");
-          hasher.update(cs.account_uuid.as_bytes());
-          hasher.update(b"|");
-          hasher.update(cs.landing_url.as_bytes());
-          hasher.update(b"\n");
-        }
-      }
-      let next_hash = format!("{:x}", hasher.finalize());
-
-      let existing_sb = CHILD_STATE
-        .get_or_init(|| Mutex::new(None))
-        .lock()
-        .ok()
-        .and_then(|mut guard| {
-          if let Some(ref mut existing) = *guard {
-            if existing.config_hash == next_hash && matches!(existing.child.try_wait(), Ok(None)) {
-              return Some((
-                existing.pool_nodes.clone(),
-                existing.relay_url.clone(),
-                existing.chained_urls.clone(),
-              ));
-            }
-          }
-          None
-        });
-
-      if let Some((pool_nodes, relay_url, chained_urls)) = existing_sb {
-        SbAction::Keep {
-          pool_nodes,
-          relay_url,
-          chained_urls,
-        }
-      } else {
-        let spawn_sb_res: Result<ManagedChild, String> = (|| async {
-          let total_ports = sb_items.len()
-            + if sb_relay_spec.is_some() { 1 } else { 0 }
-            + chained_specs.len();
-          let bin = resolve_singbox_binary()?;
-          let ports = allocate_free_ports(total_ports)?;
-
-          let pool_ports = &ports[..sb_items.len()];
-          let mut cursor = sb_items.len();
-          let sb_relay_port = if sb_relay_spec.is_some() {
-            let p = ports[cursor];
-            cursor += 1;
-            Some(p)
-          } else {
-            None
-          };
-          let chain_ports = &ports[cursor..];
-
-          let cfg_entries: Vec<(u16, &SubscriptionNode, bool)> = pool_ports
-            .iter()
-            .zip(sb_items.iter())
-            .map(|(p, (_, n, bypass))| (*p, *n, *bypass))
-            .collect();
-          let chained_entries: Vec<(u16, &ChainedAccountSpec)> = chain_ports
-            .iter()
-            .zip(chained_specs.iter())
-            .map(|(p, s)| (*p, s))
-            .collect();
-          let cfg_json = build_singbox_config_full(
-            &cfg_entries,
-            sb_relay_spec.as_ref(),
-            sb_relay_port,
-            &chained_entries,
-            bypass_iface.as_deref(),
-          );
-          let cfg_path = rdir.join("sing-box-runtime.json");
-          let staging_path = rdir.join("sing-box-runtime.staging.json");
-          let cfg_bytes = serde_json::to_vec_pretty(&cfg_json)
-            .map_err(|e| format!("序列化 sing-box 配置失败: {e}"))?;
-          std::fs::write(&staging_path, &cfg_bytes)
-            .map_err(|e| format!("写入 sing-box 临时配置失败: {e}"))?;
-
-          let (mut child, sb_stderr) = match spawn_singbox_process(&bin, &staging_path) {
-            Ok(c) => c,
-            Err(err) => {
-              let _ = std::fs::remove_file(&staging_path);
-              return Err(err);
-            }
-          };
-          if let Err(err) = wait_ports_ready(&ports, &mut child, &sb_stderr, "sing-box").await {
-            let _ = child.kill();
-            let _ = child.wait();
-            let _ = std::fs::remove_file(&staging_path);
-            return Err(err);
-          }
-
-          if std::fs::rename(&staging_path, &cfg_path).is_err() {
-            let _ = std::fs::write(&cfg_path, &cfg_bytes);
-            let _ = std::fs::remove_file(&staging_path);
-          }
-
-          let mut sb_pool_nodes = Vec::with_capacity(sb_items.len());
-          for ((pid, node, _), port) in sb_items.iter().zip(pool_ports.iter()) {
-            if let Ok(u) = Url::parse(&format!("http://127.0.0.1:{port}")) {
-              sb_pool_nodes.push((
-                pid.clone(),
-                PoolLocalNode {
-                  node_id: node.id.clone(),
-                  name: node.name.clone(),
-                  url: u,
-                },
-              ));
-            }
-          }
-          let sb_relay_url =
-            sb_relay_port.and_then(|p| Url::parse(&format!("http://127.0.0.1:{p}")).ok());
-          let mut next_chained_map: HashMap<String, Url> = HashMap::new();
-          for (spec, port) in chained_specs.iter().zip(chain_ports.iter()) {
-            if let Ok(u) = Url::parse(&format!("http://127.0.0.1:{port}")) {
-              next_chained_map.insert(spec.account_uuid.clone(), u);
-            }
-          }
-          Ok(ManagedChild {
-            config_hash: next_hash,
-            child,
-            pool_nodes: sb_pool_nodes,
-            relay_url: sb_relay_url,
-            chained_urls: next_chained_map,
-          })
-        })()
-        .await;
-
-        match spawn_sb_res {
-          Ok(managed) => SbAction::Spawned(managed),
-          Err(err) => {
-            if let XrayAction::Spawned(mut new_xray) = xray_action {
-              let _ = new_xray.child.kill();
-              let _ = new_xray.child.wait();
-            }
-            return Err(err);
-          }
-        }
-      }
-    };
-
-    let (sb_pool_nodes, sb_relay_url, mut next_chained_map) = match &sb_action {
-      SbAction::Stop => (Vec::new(), None, HashMap::new()),
-      SbAction::Keep {
-        pool_nodes,
-        relay_url,
-        chained_urls,
-      } => (pool_nodes.clone(), relay_url.clone(), chained_urls.clone()),
-      SbAction::Spawned(m) => (
-        m.pool_nodes.clone(),
-        m.relay_url.clone(),
-        m.chained_urls.clone(),
-      ),
-    };
-
-    let mut sb_lookup: HashMap<(String, String), PoolLocalNode> = sb_pool_nodes
-      .into_iter()
-      .map(|(pid, n)| ((pid, n.node_id.clone()), n))
-      .collect();
-    let mut xray_lookup: HashMap<(String, String), PoolLocalNode> = xray_pool_nodes
-      .into_iter()
-      .map(|(pid, n)| ((pid, n.node_id.clone()), n))
-      .collect();
+    ).await?;
     let mut next_map: HashMap<String, Vec<PoolLocalNode>> = HashMap::new();
-    for (pid, node, _) in &flat_items {
-      let key = (pid.clone(), node.id.clone());
-      let entry = preferred.routes.nodes.remove(&key)
-        .or_else(|| xray_lookup.remove(&key))
-        .or_else(|| sb_lookup.remove(&key));
-      if let Some(local_node) = entry {
-        next_map.entry(pid.clone()).or_default().push(local_node);
+    // Keep the original pool order when both engines serve the same pool.
+    for (pid, node, _) in flat_items {
+      if let Some(local) = plan.routes.nodes.remove(&(pid.clone(), node.id.clone())) {
+        next_map.entry(pid).or_default().push(local);
       }
     }
-
-    let next_relay_url = preferred.routes.relay.take().or(if relay_is_xray { xray_relay_url } else { sb_relay_url });
-    next_chained_map.extend(preferred.routes.chains.drain());
+    let next_relay_url = plan.routes.relay.take();
+    let next_chained_map = std::mem::take(&mut plan.routes.chains);
 
     let url_lock = POOL_LOCAL_URLS.get_or_init(|| std::sync::RwLock::new(HashMap::new()));
     if let Ok(mut w) = url_lock.write() {
@@ -4110,53 +3486,17 @@ mod desktop_runtime {
     )
     .await;
 
-    preferred.commit();
-    match xray_action {
-      XrayAction::Stop => kill_child_state(&XRAY_CHILD_STATE),
-      XrayAction::Keep { .. } => {}
-      XrayAction::Spawned(managed) => {
-        let prev = XRAY_CHILD_STATE
-          .get_or_init(|| Mutex::new(None))
-          .lock()
-          .ok()
-          .and_then(|mut guard| guard.replace(managed));
-        if let Some(mut old) = prev {
-          let _ = old.child.kill();
-          let _ = old.child.wait();
-        }
-      }
-    }
-    match sb_action {
-      SbAction::Stop => kill_child_state(&CHILD_STATE),
-      SbAction::Keep { .. } => {}
-      SbAction::Spawned(managed) => {
-        let prev = CHILD_STATE
-          .get_or_init(|| Mutex::new(None))
-          .lock()
-          .ok()
-          .and_then(|mut guard| guard.replace(managed));
-        if let Some(mut old) = prev {
-          let _ = old.child.kill();
-          let _ = old.child.wait();
-        }
-      }
-    }
-
+    plan.commit();
     Ok(())
   }
 
   pub async fn probe_chained_proxy_temp(
-    app: &AppHandle,
+    _app: &AppHandle,
     relay_spec: &RelayOutboundSpec,
     landing_url: &str,
     entry_url: &str,
   ) -> Result<crate::platform::ProxyTestResult, String> {
-    let _ = build_manual_proxy_outbound(landing_url, "out_chain_0", Some("out_relay"), None)?;
-    let relay_is_xray = is_xray_outbound(&relay_spec.outbound);
-    let ports = allocate_free_ports(if relay_is_xray { 2 } else { 1 })?;
-    let port = *ports
-      .first()
-      .ok_or_else(|| "分配本地链式测速端口失败".to_string())?;
+    mihomo_runtime::landing_proxy(landing_url, "check")?;
     let bypass_iface = if relay_spec.bypass_tun {
       match detect_physical_bypass_interface_cached().await {
         BypassIfaceProbe::Found(iface) => Some(iface),
@@ -4177,82 +3517,11 @@ mod desktop_runtime {
       account_uuid: "probe".to_string(),
       landing_url: landing_url.to_string(),
     };
-    if let Ok(plan) = mihomo_runtime::Plan::prepare(
-      &[], Some(relay_spec), std::slice::from_ref(&chain_spec), bypass_iface.as_deref(), false,
-    ).await {
-      if let Some(local) = plan.routes.chains.get("probe") {
-        return check_chain_target(relay_spec, entry_url, local.as_str()).await;
-      }
-    }
-    let sb_bin = resolve_singbox_binary()?;
-    let mut _temp_xray_guard: Option<TempSidecarGuard> = None;
-    let sb_relay_spec = if relay_is_xray {
-      let xray_bin = resolve_xray_binary()?;
-      let xray_port = *ports
-        .get(1)
-        .ok_or_else(|| "分配 Xray 链式前置端口失败".to_string())?;
-      let xray_cfg = build_xray_config_full(
-        &[],
-        Some((relay_spec, xray_port)),
-        bypass_iface.as_deref(),
-      )?;
-      let xray_path =
-        runtime_dir(app)?.join(format!("xray-chain-test-{}.json", uuid::Uuid::new_v4().simple()));
-      let xray_bytes = serde_json::to_vec_pretty(&xray_cfg)
-        .map_err(|e| format!("序列化 Xray 链式配置失败: {e}"))?;
-      std::fs::write(&xray_path, xray_bytes)
-        .map_err(|e| format!("写入 Xray 链式配置失败: {e}"))?;
-      let (xchild, x_stderr) = match spawn_xray_process(&xray_bin, &xray_path) {
-        Ok(c) => c,
-        Err(err) => {
-          let _ = std::fs::remove_file(&xray_path);
-          return Err(err);
-        }
-      };
-      let mut xguard = TempSidecarGuard::new(xchild, xray_path);
-      wait_port_ready(xray_port, xguard.child_mut(), &x_stderr, "xray").await?;
-      _temp_xray_guard = Some(xguard);
-      RelayOutboundSpec {
-        outbound: build_manual_proxy_outbound(
-          &format!("http://127.0.0.1:{xray_port}"),
-          "out_relay",
-          None,
-          None,
-        )?,
-        bypass_tun: false,
-        label: relay_spec.label.clone(),
-      }
-    } else {
-      relay_spec.clone()
-    };
-
-    let chained = [(port, &chain_spec)];
-    let cfg_json = build_singbox_config_full(
-      &[],
-      Some(&sb_relay_spec),
-      None,
-      &chained,
-      if relay_is_xray { None } else { bypass_iface.as_deref() },
-    );
-    let cfg_path =
-      runtime_dir(app)?.join(format!("sing-box-chain-test-{}.json", uuid::Uuid::new_v4().simple()));
-    let cfg_bytes =
-      serde_json::to_vec_pretty(&cfg_json).map_err(|e| format!("序列化链式测速配置失败: {e}"))?;
-    std::fs::write(&cfg_path, cfg_bytes)
-      .map_err(|e| format!("写入链式测速配置失败: {e}"))?;
-
-    let (child, sb_stderr) = match spawn_singbox_process(&sb_bin, &cfg_path) {
-      Ok(c) => c,
-      Err(err) => {
-        let _ = std::fs::remove_file(&cfg_path);
-        return Err(err);
-      }
-    };
-    let mut sb_guard = TempSidecarGuard::new(child, cfg_path);
-    wait_port_ready(port, sb_guard.child_mut(), &sb_stderr, "sing-box").await?;
-
-    let local_proxy = format!("http://127.0.0.1:{port}");
-    check_chain_target(relay_spec, entry_url, &local_proxy).await
+    let plan = mihomo_runtime::Plan::prepare(
+      &[], Some(relay_spec), &[chain_spec], bypass_iface.as_deref(), false,
+    ).await?;
+    let local = plan.routes.chains.get("probe").ok_or("链式代理尚未就绪")?;
+    check_chain_target(relay_spec, entry_url, local.as_str()).await
   }
 
   async fn check_chain_target(
@@ -4283,28 +3552,40 @@ mod desktop_runtime {
   }
 
   pub async fn test_subscription_nodes_temp(
-    app: &AppHandle,
     nodes: &[SubscriptionNode],
     bypass_tun: bool,
     report: &(dyn Fn(&str, &Result<(u64, String, bool), String>) + Sync),
   ) -> Result<Vec<(String, String, Result<(u64, String, bool), String>)>, String> {
-    // 未受支持的传输方式不放进测速进程，直接返回原因。
-    let unsupported_results: Vec<(String, String, Result<(u64, String, bool), String>)> = nodes
-      .iter()
-      .filter(|n| n.enabled)
-      .filter_map(|n| {
-        n.unsupported.as_ref().map(|reason| {
-          (
-            n.id.clone(),
-            format!("[{}] {}", n.protocol.to_ascii_uppercase(), n.name),
-            Err(format!("不支持：{reason}")),
-          )
-        })
-      })
-      .collect();
-    let active: Vec<&SubscriptionNode> = nodes.iter().filter(|n| is_runnable_node(n)).collect();
-    if active.is_empty() {
-      return Ok(unsupported_results);
+    use futures_util::{stream, StreamExt};
+    use mihomo_runtime::Outbound;
+
+    let mut results = Vec::new();
+    let label = |n: &SubscriptionNode| format!("[{}] {}", n.protocol.to_ascii_uppercase(), n.name);
+    let mut failure = |node: &SubscriptionNode, message: String| {
+      let result = Err(message);
+      report(&node.id, &result);
+      results.push((node.id.clone(), label(node), result));
+    };
+    let mut native = Vec::new();
+    let mut proxies = Vec::new();
+    let mut xray = Vec::new();
+    for node in nodes.iter().filter(|n| n.enabled) {
+      if let Some(reason) = node.unsupported.as_deref() {
+        failure(node, format!("不支持：{reason}"));
+        continue;
+      }
+      let id = u16::try_from(native.len() + 1).map_err(|_| "测速节点数过多")?;
+      match mihomo_runtime::select(&node.outbound, &format!("n{id}"), None) {
+        Some(Outbound::Mihomo(out)) => {
+          proxies.push(out);
+          native.push((node, id));
+        }
+        Some(Outbound::Xray) => xray.push((node, bypass_tun)),
+        None => failure(node, format!("不支持：{}", mihomo_runtime::UNSUPPORTED)),
+      }
+    }
+    if native.is_empty() && xray.is_empty() {
+      return Ok(results);
     }
 
     let mut bypass_failed_reason: Option<String> = None;
@@ -4329,275 +3610,87 @@ mod desktop_runtime {
       String::new()
     };
 
-    // Prefer native URLTest on exactly the same outbound as the live runtime.
-    // Only unsupported transports need the local sing-box/Xray bridge.
-    let mut native = Vec::new();
-    let mut fallback = Vec::new();
-    let mut proxies = Vec::new();
-    for node in &active {
-      let id = u16::try_from(native.len() + 1).map_err(|_| "测速节点数过多")?;
-      if let Some(out) = mihomo_runtime::proxy(&node.outbound, &format!("n{id}"), bypass_iface.as_deref()) {
-        proxies.push(out);
-        native.push((*node, id));
-      } else {
-        fallback.push(*node);
+    if let Some(iface) = &bypass_iface {
+      for proxy in &mut proxies {
+        proxy["interface-name"] = json!(iface);
       }
     }
+
+    // Keep failures isolated. A failed Mihomo startup must never make a virtual
+    // proxy ID look like a local TCP port, or route an ordinary node via Xray.
+    let mut jobs = Vec::new();
+    let mut enqueue = |node: &SubscriptionNode, client: Option<reqwest::Client>, id: u16| {
+      let name = node.name.to_ascii_lowercase();
+      let stale_hint = node.outbound.get("transport").is_none()
+        && (name.contains("xhttp") || name.contains("splithttp"));
+      jobs.push((node.id.clone(), label(node), stale_hint, client, id));
+    };
     let native_batch = if proxies.is_empty() {
       None
     } else {
-      mihomo_delay::Batch::launch(mihomo_delay::config_for(proxies), &[]).await.ok()
+      match mihomo_delay::Batch::launch(mihomo_delay::config_for(proxies), &[]).await {
+        Ok(batch) => {
+          let client = batch.client();
+          for (node, id) in native {
+            enqueue(node, Some(client.clone()), id);
+          }
+          Some(batch)
+        }
+        Err(message) => {
+          for (node, _) in native {
+            failure(node, message.clone());
+          }
+          None
+        }
+      }
     };
-    if native_batch.is_none() {
-      fallback.extend(native.drain(..).map(|(node, _)| node));
-    }
-    let sb_active: Vec<&SubscriptionNode> = fallback
-      .iter()
-      .copied()
-      .filter(|n| !is_xray_node(n))
-      .collect();
-    let xray_active: Vec<&SubscriptionNode> = fallback
-      .iter()
-      .copied()
-      .filter(|n| is_xray_node(n))
-      .collect();
-
-    let sb_port_count = if sb_active.is_empty() { 0 } else { 1 + sb_active.len() };
-    let xray_port_count = xray_active.len();
-    let all_test_ports = allocate_free_ports(sb_port_count + xray_port_count)?;
-    let (sb_ports_slice, xray_ports_slice) = all_test_ports.split_at(sb_port_count);
-    let sb_ports = sb_ports_slice.to_vec();
-    let xray_ports = xray_ports_slice.to_vec();
-
-    // One isolated controller and a shared concurrency budget for both transports.
-    let delay_ports = if sb_ports.is_empty() { &all_test_ports[..] } else { &all_test_ports[1..] };
-    let delay_batch = if delay_ports.is_empty() {
+    let xray_batch = if xray.is_empty() {
       None
     } else {
-      mihomo_delay::Batch::start(delay_ports).await.ok()
-    };
-    let sb_client = delay_batch.as_ref().map(mihomo_delay::Batch::client);
-    let xray_client = sb_client.clone();
-    let sb_budget = std::sync::Arc::new(tokio::sync::Semaphore::new(6));
-    let xray_budget = sb_budget.clone();
-    let native_budget = sb_budget.clone();
-    let native_tag = bypass_tag.clone();
-    let run_native = async move {
-      use futures_util::{stream, StreamExt};
-      let Some(batch) = native_batch else { return Vec::new() };
-      let client = batch.client();
-      let jobs = native.into_iter().map(|(node, id)| {
-        (node.id.clone(), format!("[{}] {}", node.protocol.to_ascii_uppercase(), node.name), id)
-      }).collect::<Vec<_>>();
-      stream::iter(jobs).map(|(node_id, label, id)| {
-        let permit = native_budget.clone();
-        let client = client.clone();
-        let suffix = native_tag.clone();
-        async move {
-          let _permit = permit.acquire_owned().await;
-          let result = mihomo_delay::measure(Some(&client), id, Duration::from_secs(8)).await
-            .map(|(ms, detail, blocked)| (ms, format!("{detail}{suffix}"), blocked));
-          report(&node_id, &result);
-          (node_id, label, result)
-        }
-      }).buffer_unordered(6).collect::<Vec<_>>().await
-    };
-    let sb_active_for_task = sb_active.clone();
-    let xray_active_for_task = xray_active.clone();
-    let bypass_iface_sb = bypass_iface.clone();
-    let bypass_iface_xray = bypass_iface.clone();
-    let bypass_tag_sb = bypass_tag.clone();
-    let bypass_tag_xray = bypass_tag.clone();
-
-    let run_sb_fut = async move {
-      if sb_active_for_task.is_empty() {
-        return Ok::<Vec<(String, String, Result<(u64, String, bool), String>)>, String>(Vec::new());
-      }
-      let bin = resolve_singbox_binary()?;
-      let ports = sb_ports;
-      let (clash_api_port, inbound_ports) = ports
-        .split_first()
-        .map(|(api, rest)| (*api, rest.to_vec()))
-        .ok_or_else(|| "分配本地测速端口失败".to_string())?;
-      let mut cfg_json = build_singbox_test_config(&sb_active_for_task, clash_api_port, bypass_iface_sb.as_deref());
-      add_rtt_test_inbounds(&mut cfg_json, &inbound_ports);
-      let cfg_path =
-        runtime_dir(app)?.join(format!("sing-box-test-{}.json", uuid::Uuid::new_v4().simple()));
-      let cfg_bytes =
-        serde_json::to_vec_pretty(&cfg_json).map_err(|e| format!("序列化测速配置失败: {e}"))?;
-      std::fs::write(&cfg_path, cfg_bytes)
-        .map_err(|e| format!("写入测速配置失败: {e}"))?;
-
-      let (child, sb_stderr) = match spawn_singbox_process(&bin, &cfg_path) {
-        Ok(c) => c,
-        Err(err) => {
-          let _ = std::fs::remove_file(&cfg_path);
-          return Err(err);
-        }
-      };
-      let mut sb_guard = TempSidecarGuard::new(child, cfg_path);
-      wait_ports_ready(&ports, sb_guard.child_mut(), &sb_stderr, "sing-box").await?;
-
-      // Keep sidecar probes below the pool-level scheduler limit. A burst of
-      // slow or rate-limited nodes should not exhaust sockets and make healthy
-      // nodes look unavailable.
-      let sem = sb_budget;
-      let mut tasks = Vec::with_capacity(sb_active_for_task.len());
-      for (node, port) in sb_active_for_task.iter().zip(inbound_ports.iter().copied()) {
-        let node_id = node.id.clone();
-        let label = format!("[{}] {}", node.protocol.to_ascii_uppercase(), node.name);
-        let name_low = node.name.to_ascii_lowercase();
-        let stale_xhttp_hint = !is_xray_node(node)
-          && node.outbound.get("transport").is_none()
-          && (name_low.contains("xhttp") || name_low.contains("splithttp"));
-        let permit_sem = std::sync::Arc::clone(&sem);
-        let suffix = bypass_tag_sb.clone();
-        let client = sb_client.clone();
-        tasks.push(async move {
-          let _permit = permit_sem.acquire_owned().await;
-          let res = mihomo_delay::measure(client.as_ref(), port, Duration::from_secs(6))
-            .await
-            .map(|(latency_ms, message, target_blocked)| {
-              (latency_ms, format!("{message}{suffix}"), target_blocked)
-            })
-            .map_err(|err| {
-              if stale_xhttp_hint {
-                format!("{err}（疑似旧版导入缺少 XHTTP 参数，请刷新订阅或重新导入 Clash 配置）")
-              } else {
-                err
-              }
-            });
-          report(&node_id, &res);
-          (node_id, label, res)
-        });
-      }
-      let sb_out = futures_util::future::join_all(tasks).await;
-      sb_guard.stop();
-      Ok(sb_out)
-    };
-
-    let run_xray_fut = async move {
-      if xray_active_for_task.is_empty() {
-        return Ok::<Vec<(String, String, Result<(u64, String, bool), String>)>, String>(Vec::new());
-      }
-      let bin = resolve_xray_binary()?;
-      let inbound_ports = xray_ports;
-      let entries: Vec<(u16, &SubscriptionNode, bool)> = inbound_ports
-        .iter()
-        .copied()
-        .zip(xray_active_for_task.iter().copied())
-        .map(|(p, n)| (p, n, bypass_tun))
-        .collect();
-      let cfg_json = build_xray_config_full(&entries, None, bypass_iface_xray.as_deref())?;
-      let cfg_path = runtime_dir(app)?.join(format!("xray-test-{}.json", uuid::Uuid::new_v4().simple()));
-      let cfg_bytes = serde_json::to_vec_pretty(&cfg_json)
-        .map_err(|e| format!("序列化 Xray 测速配置失败: {e}"))?;
-      std::fs::write(&cfg_path, cfg_bytes)
-        .map_err(|e| format!("写入 Xray 测速配置失败: {e}"))?;
-
-      let (child, stderr_buf) = match spawn_xray_process(&bin, &cfg_path) {
-        Ok(c) => c,
-        Err(err) => {
-          let _ = std::fs::remove_file(&cfg_path);
-          return Err(err);
-        }
-      };
-      let mut xray_guard = TempSidecarGuard::new(child, cfg_path);
-      wait_ports_ready(&inbound_ports, xray_guard.child_mut(), &stderr_buf, "xray").await?;
-
-      let sem = xray_budget;
-      let mut tasks = Vec::with_capacity(xray_active_for_task.len());
-      for (node, port) in xray_active_for_task.iter().zip(inbound_ports.iter().copied()) {
-        let node_id = node.id.clone();
-        let label = format!("[{}] {}", node.protocol.to_ascii_uppercase(), node.name);
-        let permit_sem = std::sync::Arc::clone(&sem);
-        let suffix = bypass_tag_xray.clone();
-        let client = xray_client.clone();
-        tasks.push(async move {
-          let _permit = permit_sem.acquire_owned().await;
-          let res = mihomo_delay::measure(client.as_ref(), port, Duration::from_secs(8))
-            .await
-            .map(|(latency_ms, message, target_blocked)| {
-              (latency_ms, format!("{message}{suffix}"), target_blocked)
-            });
-          report(&node_id, &res);
-          (node_id, label, res)
-        });
-      }
-      let mut xray_out = futures_util::future::join_all(tasks).await;
-      xray_guard.stop();
-      let stderr_hint = stderr_buf.lock().ok().and_then(|bytes| {
-        let raw = String::from_utf8_lossy(&bytes);
-        let line = raw
-          .lines()
-          .map(str::trim)
-          .find(|l| {
-            !l.is_empty()
-              && (l.contains("error")
-                || l.contains("Error")
-                || l.contains("failed")
-                || l.contains("BindError"))
-          })
-          .or_else(|| raw.lines().map(str::trim).find(|l| !l.is_empty()))?;
-        let compact: String = line.chars().take(120).collect();
-        if compact.is_empty() { None } else { Some(compact) }
-      });
-      if let Some(hint) = stderr_hint {
-        for (_, _, res) in &mut xray_out {
-          if let Err(msg) = res {
-            *msg = format!("{msg}（Xray: {hint}）");
+      match XrayBatch::start(&xray, None, bypass_iface.as_deref()).await {
+        Ok(batch) => {
+          let delay = mihomo_delay::Batch::start(&batch.ports).await.ok();
+          let client = delay.as_ref().map(mihomo_delay::Batch::client);
+          for ((node, _), port) in xray.into_iter().zip(&batch.ports) {
+            enqueue(node, client.clone(), *port);
           }
+          Some((batch, delay))
+        }
+        Err(message) => {
+          for (node, _) in xray {
+            failure(node, message.clone());
+          }
+          None
         }
       }
-      Ok(xray_out)
     };
 
-    let (mut results, sb_res, xray_res) = tokio::join!(run_native, run_sb_fut, run_xray_fut);
-    let mut first_err: Option<String> = None;
-    let sb_err = sb_res.as_ref().err().cloned();
-    let xray_err = xray_res.as_ref().err().cloned();
-    if let Ok(list) = sb_res {
-      results.extend(list);
-    }
-    if let Ok(list) = xray_res {
-      results.extend(list);
-    }
-    if let Some(err) = sb_err {
-      first_err = Some(err.clone());
-      if !sb_active.is_empty() {
-        for node in &sb_active {
-          results.push((
-            node.id.clone(),
-            format!("[{}] {}", node.protocol.to_ascii_uppercase(), node.name),
-            Err(err.clone()),
-          ));
-        }
+    // A single per-pool concurrency limit covers both transports.
+    let measured = stream::iter(jobs).map(|(node_id, name, stale_hint, client, id)| {
+      let suffix = &bypass_tag;
+      async move {
+        let result = mihomo_delay::measure(client.as_ref(), id, Duration::from_secs(8))
+          .await
+          .map(|(ms, detail, blocked)| (ms, format!("{detail}{suffix}"), blocked))
+          .map_err(|message| {
+            if stale_hint {
+              format!("{message}（疑似旧版导入缺少 XHTTP 参数，请刷新订阅或重新导入 Clash 配置）")
+            } else {
+              message
+            }
+          });
+        report(&node_id, &result);
+        (node_id, name, result)
       }
-    }
-    if let Some(err) = xray_err {
-      if first_err.is_none() {
-        first_err = Some(err.clone());
-      }
-      if !xray_active.is_empty() {
-        for node in &xray_active {
-          results.push((
-            node.id.clone(),
-            format!("[{}] {}", node.protocol.to_ascii_uppercase(), node.name),
-            Err(err.clone()),
-          ));
-        }
-      }
-    }
-    if results.is_empty() && !active.is_empty() {
-      if let Some(err) = first_err {
-        return Err(err);
-      }
-    }
-    results.extend(unsupported_results);
+    }).buffer_unordered(6).collect::<Vec<_>>().await;
+    drop((native_batch, xray_batch));
+    results.extend(measured);
     Ok(results)
   }
 }
 
+#[cfg(desktop)]
+pub(crate) use desktop_runtime::chained_account_spec;
 #[cfg(desktop)]
 #[allow(unused_imports)]
 pub use desktop_runtime::{
@@ -4634,7 +3727,7 @@ pub async fn probe_chained_proxy_temp(
   _landing_url: &str,
   _entry_url: &str,
 ) -> Result<crate::platform::ProxyTestResult, String> {
-  Err("当前平台不支持内置 sing-box 二级链式代理测试".to_string())
+  Err("当前平台不支持内置二级链式代理测试".to_string())
 }
 
 #[cfg(not(desktop))]
@@ -4649,6 +3742,22 @@ pub fn take_last_bypass_warning() -> Option<String> {
 #[cfg(all(test, desktop))]
 mod tests {
   use super::*;
+
+  #[test]
+  fn dual_core_marks_unrepresentable_imports_before_testing_or_auto_selection() {
+    let nodes = parse_subscription_content(r#"{"outbounds":[
+      {"type":"socks","tag":"old-format","server":"localhost","server_port":1080,"version":"4a"},
+      {"type":"http","tag":"ok","server":"localhost","server_port":8080},
+      {"type":"vless","tag":"detour","server":"localhost","server_port":8443,
+       "uuid":"11111111-2222-3333-4444-555555555555","detour":"other","transport":{"type":"xhttp"}}
+    ]}"#).unwrap();
+    assert_eq!(nodes.len(), 3);
+    assert!(!is_runnable_node(&nodes[0]));
+    assert!(nodes[0].unsupported.as_deref().unwrap().contains("不支持"));
+    assert!(is_runnable_node(&nodes[1]));
+    assert!(!is_runnable_node(&nodes[2]));
+    assert_eq!(nodes[0].outbound["version"], "4a");
+  }
 
   #[test]
   fn parse_clash_yaml_supports_all_major_protocols() {
@@ -4713,30 +3822,17 @@ proxies:
     assert_eq!(nodes[4].protocol, "hysteria2");
     assert_eq!(nodes[5].protocol, "tuic");
 
-    let cfg = build_singbox_config(
-      &nodes
-        .iter()
-        .enumerate()
-        .map(|(i, n)| (18000 + i as u16, n, true))
-        .collect::<Vec<_>>(),
-      None,
-    );
-    assert_eq!(cfg["inbounds"].as_array().unwrap().len(), 6);
-    assert_eq!(cfg["outbounds"].as_array().unwrap().len(), 7);
-    assert_eq!(cfg["route"]["rules"].as_array().unwrap().len(), 6);
-
-    if let Ok(bin) = desktop_runtime::resolve_singbox_binary() {
-      let tmp = std::env::temp_dir().join(format!("singbox-test-{}.json", uuid::Uuid::new_v4()));
-      std::fs::write(&tmp, serde_json::to_vec_pretty(&cfg).unwrap()).unwrap();
-      let status = std::process::Command::new(&bin)
-        .arg("check")
-        .arg("-c")
-        .arg(&tmp)
-        .status()
-        .unwrap();
-      let _ = std::fs::remove_file(&tmp);
-      assert!(status.success(), "sing-box check failed for generated config");
-    }
+    let proxies = nodes.iter().enumerate().map(|(i, node)| {
+      assert!(is_runnable_node(node), "{}", node.protocol);
+      match mihomo_runtime::select(&node.outbound, &format!("n{i}"), None) {
+        Some(mihomo_runtime::Outbound::Mihomo(proxy)) => proxy,
+        _ => panic!("expected Mihomo for {}", node.protocol),
+      }
+    }).collect();
+    let cfg = mihomo_delay::config_for(proxies);
+    assert_eq!(cfg["proxies"].as_array().unwrap().len(), 6);
+    assert_eq!(cfg["rules"], json!(["MATCH,REJECT"]));
+    assert_eq!(cfg["unified-delay"], true);
   }
 
   #[test]
@@ -4753,7 +3849,8 @@ proxies:
     let xhttp = by_name("SG-XHTTP-Reality");
     assert_eq!(xhttp.unsupported, None);
     assert!(is_runnable_node(&xhttp));
-    assert!(is_xray_node(&xhttp));
+    assert!(has_xhttp_transport(&xhttp.outbound));
+    assert!(matches!(mihomo_runtime::select(&xhttp.outbound, "special", None), Some(mihomo_runtime::Outbound::Xray)));
     assert_eq!(xhttp.outbound["transport"]["type"], "xhttp");
     assert_eq!(xhttp.outbound["transport"]["path"], "/x");
     assert_eq!(xhttp.outbound["transport"]["host"], "cdn.example.com");
@@ -4764,11 +3861,11 @@ proxies:
     let vision = by_name("US-Vision");
     assert_eq!(vision.unsupported, None);
     assert!(is_runnable_node(&vision));
-    assert!(!is_xray_node(&vision));
+    assert!(!has_xhttp_transport(&vision.outbound));
 
     let ws = by_name("JP-WS");
     assert_eq!(ws.unsupported, None);
-    assert!(!is_xray_node(&ws));
+    assert!(!has_xhttp_transport(&ws.outbound));
     assert_eq!(ws.outbound["transport"]["type"], "ws");
   }
 
@@ -4780,7 +3877,7 @@ proxies:
     .expect("parse xhttp uri");
     assert_eq!(xhttp.unsupported, None);
     assert!(is_runnable_node(&xhttp));
-    assert!(is_xray_node(&xhttp));
+    assert!(has_xhttp_transport(&xhttp.outbound));
     assert_eq!(xhttp.outbound["transport"]["type"], "xhttp");
     assert_eq!(xhttp.outbound["transport"]["path"], "/x");
     assert_eq!(xhttp.outbound["transport"]["mode"], "auto");
@@ -4790,7 +3887,7 @@ proxies:
     )
     .expect("parse tcp uri");
     assert_eq!(tcp.unsupported, None);
-    assert!(!is_xray_node(&tcp));
+    assert!(!has_xhttp_transport(&tcp.outbound));
 
     let upgrade = parse_uri_line(
       "vless://11111111-2222-3333-4444-555555555555@hk.example.com:443?security=tls&type=httpupgrade#HK-UP",
@@ -4908,18 +4005,38 @@ proxies:
   }
 
   #[test]
-  fn rtt_test_inbounds_route_each_port_to_its_node() {
-    let a = make_node("ss", "a".to_string(), "a.example.com".to_string(), 1, json!({"type": "shadowsocks"}));
-    let b = make_node("ss", "b".to_string(), "b.example.com".to_string(), 2, json!({"type": "shadowsocks"}));
-    let mut cfg = build_singbox_test_config(&[&a, &b], 19000, None);
-    add_rtt_test_inbounds(&mut cfg, &[21001, 21002]);
-    assert_eq!(cfg["inbounds"][1]["type"], "mixed");
-    assert_eq!(cfg["inbounds"][1]["listen"], "127.0.0.1");
-    assert_eq!(cfg["inbounds"][1]["listen_port"], 21002);
-    assert_eq!(cfg["route"]["rules"][1]["inbound"][0], "in_1");
-    assert_eq!(cfg["route"]["rules"][1]["outbound"], "out_1");
-    assert_eq!(cfg["route"]["final"], "direct");
-    assert_eq!(cfg["outbounds"][1]["tag"], "out_1");
+  fn probes_use_the_same_transport_selection_as_live_routes() {
+    let vless = parse_uri_line(
+      "vless://11111111-2222-3333-4444-555555555555@a.example.com:443?type=xhttp&security=tls"
+    ).unwrap();
+    let mut special = vless.outbound.clone();
+    special["transport"]["extra"] = json!({"noSSEHeader": true});
+    for name in ["node0", "n1", "relay"] {
+      let Some(mihomo_runtime::Outbound::Mihomo(proxy)) =
+        mihomo_runtime::select(&vless.outbound, name, None) else { panic!("expected native XHTTP") };
+      assert_eq!(proxy["name"], name);
+      assert_eq!(proxy["network"], "xhttp");
+      assert!(matches!(mihomo_runtime::select(&special, name, None), Some(mihomo_runtime::Outbound::Xray)));
+    }
+  }
+
+  #[tokio::test]
+  async fn unsupported_nodes_report_once_and_do_not_probe_or_fall_back() {
+    let mut nodes = parse_subscription_content(r#"{"outbounds":[
+      {"type":"socks","tag":"legacy","server":"localhost","server_port":1080,"version":"4a"}
+    ]}"#).unwrap();
+    let mut legacy = nodes[0].clone();
+    legacy.id = "previous-version".into();
+    legacy.unsupported = None;
+    nodes.push(legacy);
+    let reports = std::sync::Mutex::new(Vec::new());
+    let rows = test_subscription_nodes_temp(&nodes, false, &|id, res| {
+      assert!(res.as_ref().unwrap_err().starts_with("不支持"));
+      reports.lock().unwrap().push(id.to_string());
+    }).await.unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(*reports.lock().unwrap(), [nodes[0].id.clone(), nodes[1].id.clone()]);
+    assert!(rows.iter().all(|(_, _, res)| res.is_err()));
   }
 
   const TEST_RTT_TARGETS: &[(&str, &str)] = &[
@@ -5196,34 +4313,18 @@ default            192.168.1.1        UGScg                 en0
   }
 
   #[test]
-  fn build_singbox_test_config_injects_bypass_interface_dns_and_clash_api() {
+  fn mihomo_test_config_injects_bypass_interface_and_dns() {
     let nodes = parse_subscription_content("ss://YWVzLTEyOC1nY206cGFzcw@hk.example.com:8388#HK").unwrap();
-    let refs: Vec<&SubscriptionNode> = nodes.iter().collect();
-    let cfg = build_singbox_test_config(&refs, 19879, Some("en7"));
-    assert_eq!(cfg["route"]["default_interface"], json!("en7"));
-    assert_eq!(cfg["dns"]["final"], json!("direct_dns"));
-    assert_eq!(cfg["outbounds"][0]["bind_interface"], json!("en7"));
-    assert_eq!(cfg["outbounds"][2]["tag"], json!("direct_bypass"));
-    assert_eq!(
-      cfg["experimental"]["clash_api"]["external_controller"],
-      json!("127.0.0.1:19879")
-    );
-    if let Ok(bin) = desktop_runtime::resolve_singbox_binary() {
-      let tmp = std::env::temp_dir().join(format!("singbox-bypass-{}.json", uuid::Uuid::new_v4()));
-      std::fs::write(&tmp, serde_json::to_vec_pretty(&cfg).unwrap()).unwrap();
-      let status = std::process::Command::new(&bin)
-        .arg("check")
-        .arg("-c")
-        .arg(&tmp)
-        .status()
-        .unwrap();
-      let _ = std::fs::remove_file(&tmp);
-      assert!(status.success(), "sing-box check failed for test bypass config");
-    }
+    let proxy = mihomo_runtime::proxy(&nodes[0].outbound, "n1", Some("en7")).unwrap();
+    let cfg = mihomo_delay::config_for(vec![proxy]);
+    assert_eq!(cfg["proxies"][0]["interface-name"], "en7");
+    assert_eq!(cfg["dns"]["proxy-server-nameserver-policy"]["hk.example.com"],
+      json!(["223.5.5.5#en7", "119.29.29.29#en7"]));
+    assert!(cfg.get("external-controller").is_none());
   }
 
   #[test]
-  fn build_singbox_config_supports_two_hop_detour_chain() {
+  fn mihomo_config_supports_two_hop_detour_chain() {
     let nodes = parse_subscription_content(
       "vless://11111111-2222-3333-4444-555555555555@relay.example.com:443?security=tls&sni=relay.example.com#Relay",
     )
@@ -5253,32 +4354,14 @@ default            192.168.1.1        UGScg                 en0
       account_uuid: "11111111-1111-4111-8111-111111111111".to_string(),
       landing_url: "socks5://user1:pass1@1.2.3.4:1080".to_string(),
     };
-    let cfg = build_singbox_config_full(
-      &[],
-      Some(&relay_spec),
-      Some(28100),
-      &[(28101, &chain)],
-      Some("en0"),
-    );
-    assert_eq!(cfg["outbounds"][0]["tag"], json!("out_relay"));
-    assert_eq!(cfg["outbounds"][0]["bind_interface"], json!("en0"));
-    assert_eq!(cfg["outbounds"][1]["tag"], json!("out_chain_0"));
-    assert_eq!(cfg["outbounds"][1]["detour"], json!("out_relay"));
-    assert!(cfg["outbounds"][1].get("bind_interface").is_none());
-    assert_eq!(cfg["inbounds"].as_array().unwrap().len(), 2);
-
-    if let Ok(bin) = desktop_runtime::resolve_singbox_binary() {
-      let tmp = std::env::temp_dir().join(format!("singbox-chain-{}.json", uuid::Uuid::new_v4()));
-      std::fs::write(&tmp, serde_json::to_vec_pretty(&cfg).unwrap()).unwrap();
-      let status = std::process::Command::new(&bin)
-        .arg("check")
-        .arg("-c")
-        .arg(&tmp)
-        .status()
-        .unwrap();
-      let _ = std::fs::remove_file(&tmp);
-      assert!(status.success(), "sing-box check failed for 2-hop chain config");
-    }
+    let relay = mihomo_runtime::proxy(&relay_spec.outbound, "relay", Some("en0")).unwrap();
+    let proxies = mihomo_runtime::relay_group(relay, &[chain]).unwrap();
+    assert_eq!(proxies[0]["name"], "relay");
+    assert_eq!(proxies[0]["interface-name"], "en0");
+    assert_eq!(proxies[1]["name"], "chain0");
+    assert_eq!(proxies[1]["dialer-proxy"], "relay");
+    assert_eq!(proxies[1]["type"], "socks5");
+    assert!(proxies[1].get("interface-name").is_none());
   }
 
   #[test]

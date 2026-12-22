@@ -28,8 +28,8 @@
 - **AES-256-GCM 加密 Cookie 保险库**：在系统休眠唤醒、定时巡检及退出软件时自动加密备份与续期会话，并在 **「设置 → 性能与保活」** 顶部提供 **「立即全量保活」** 入口。
 
 ### 3. 代理池路由与 Clash 一键节点绑定
-- **桌面端节点与测速** 支持导入订阅和本机 Clash 配置。Mac 与 Windows 内置 [Mihomo](src-tauri/notices/mihomo.txt)，兼容的订阅节点、前置中转和链式代理优先使用该内核，不支持的参数继续由 sing-box 或 Xray 处理。无需另装 Clash。
-- 内核选择取决于具体的传输和认证参数。例如，VMess 和 Trojan 的 XHTTP 线路保留 Xray。兼容性判断在启动前完成，测速失败不会触发自动换节点或改为直连。
+- **桌面端节点与测速** 支持导入订阅和本机 Clash 配置。Mac 与 Windows 只打包 [Mihomo](src-tauri/notices/mihomo.txt) 和 Xray，无需另装 Clash。
+- **Mihomo 为主，Xray 为辅**。订阅测速、账号连接和前置中转共用选核规则。Mihomo 优先处理兼容线路，包括可转换的 VLESS + XHTTP。仅在遇到需要兼容的 XHTTP 配置时启动 Xray，例如 VMess、Trojan 或部分 VLESS。两者都无法处理的节点会显示「不支持」，不参与自动选择。固定节点不可用时会报错，不会改走直连。
 - 代理池逐条显示测速结果和完成进度，优先显示 Mihomo 统一延迟。测速目标为 Google 或 Cloudflare 的 HTTPS 204 页面，账号线路验证单独访问对应服务。对比其他客户端时，请核对测试地址、统一延迟开关和是否绕过 TUN。
 - 如果 Clash 开启 TUN 后，域名节点在本软件中超时，请检查是否启用「绕过 TUN」及物理网卡是否可用。Mihomo 只有在实际绑定物理网卡时才用 `223.5.5.5` 和 `119.29.29.29` 解析相应节点域名，以免物理线路连接到 TUN 返回的虚拟地址。测速和账号连接共用 `singbox_sidecar/mihomo_delay.rs` 中的配置。普通代理池与绕过 TUN 的代理池由 `mihomo_runtime.rs` 分开运行。
 
@@ -75,7 +75,6 @@
 ```bash
 npm ci
 node scripts/fetch-mihomo.mjs
-node scripts/fetch-sing-box.mjs
 node scripts/fetch-xray.mjs
 npm run tauri -- dev
 npm run tauri -- build --config src-tauri/tauri.desktop.conf.json
@@ -108,10 +107,10 @@ cargo test --manifest-path src-tauri/Cargo.toml --locked --offline --lib --relea
 
 Momo 的入口由 `providers.rs` 维护。登录页和聊天页共用地址，三端身份探针依据登录表单与对话输入框判断状态。桌面群聊由 `session_manager/momo_chat.js` 核对页面、收件人和回显。网页改版时用 `scripts/test-account-probes.mjs` 和 `scripts/test-momo-chat.mjs` 回归，再在测试账号中验证。
 
-桌面代理排查顺序为 `singbox_sidecar/mihomo_config.rs` 的协议转换、`mihomo_runtime.rs` 的节点和中转端口、`mihomo_delay.rs` 的 URL 测速与状态校验，最后检查 `src/views/routePicker.ts` 的显示缓存。准备好三个内核后，可运行以下命令检查本地模拟线路、统一延迟和兼容配置。该命令跳过真实代理口测速。
+桌面代理排查顺序为 `singbox_sidecar/mihomo_config.rs` 的协议转换、`mihomo_runtime.rs` 的节点和中转端口、`mihomo_delay.rs` 的 URL 测速与状态校验，最后检查 `src/views/routePicker.ts` 的显示缓存。`singbox_sidecar` 是沿用的模块名，旧版 JSON 订阅仍可导入。准备好 Mihomo 和 Xray 后，可运行以下命令检查本地模拟线路、统一延迟和兼容配置。该命令跳过真实代理口测速。
 
 ```sh
-cargo test --manifest-path src-tauri/Cargo.toml --offline --locked --lib packaged_core_ -- --ignored --skip packaged_core_checks_selected_loopback_proxy
+cargo test --manifest-path src-tauri/Cargo.toml --offline --locked --lib packaged_core_ -- --ignored --test-threads=1 --skip packaged_core_checks_selected_loopback_proxy
 ```
 
 切换节点后若仍提示旧节点失效，检查 `src/utils/routeChecks.ts` 和 `proxy_bridge.rs` 的 `route_revision`。单账号保存后只复测该账号。代理池面板与账号详情都通过 `src/main.ts` 的 `testSavedAccountRoute` 手动测速。验证时让后台检测与手动测速交错返回，确认侧栏和详情采用手动结果。更换节点、原地编辑代理池或切换前置线路后，旧测速结果应失效。

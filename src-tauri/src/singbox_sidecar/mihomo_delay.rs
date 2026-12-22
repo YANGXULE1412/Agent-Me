@@ -102,7 +102,6 @@ impl Batch {
     }
     dir.create(&path).map_err(|_| "无法创建测速临时目录")?;
     let dir = WorkDir(path);
-    let cfg_path = dir.0.join("config.yaml");
     let mut cmd = Command::new(bin);
     cmd
       .current_dir(&dir.0)
@@ -146,7 +145,7 @@ impl Batch {
     };
     let client = client.build().map_err(|_| "无法初始化 Mihomo 控制客户端")?;
     let child = cmd.spawn().map_err(|_| "Mihomo 启动失败")?;
-    let mut process = TempSidecarGuard::new(child, cfg_path);
+    let mut process = TempSidecarGuard::new(child);
     let mut input = process
       .child_mut()
       .stdin

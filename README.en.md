@@ -15,7 +15,7 @@ Cross-platform (macOS / Windows / Android / iOS) multi-account AI isolation cock
   - Injects an always-visible `document.visibilityState` hook so background AI chats stay WebSocket-connected and keep working, then brings your target account to front in `<5ms` with automatic composer focus.
   - Backed by an AES-256-GCM **Encrypted Cookie Vault** for persistent keep-alive across sleep/wake and restarts.
 - **Momo sign-in on desktop** opens the official Momo site in your system browser when you choose Google. Browser sign-in does not transfer to the embedded page. Use a verification code sent to your linked email or phone to sign in there.
-- **Clash Discovery, Proxy Pools & Per-Account Nodes**: Auto-detect local Clash Verge / Mihomo / ClashX setups or import subscription URLs, test node latency, and bind independent proxy nodes and timezones per account. Desktop builds use [Mihomo](src-tauri/notices/mihomo.txt) for supported routes and unified delay checks, with sing-box and Xray for compatibility. Results appear as nodes finish. When bypassing an active TUN via a physical interface, Mihomo uses 223.5.5.5 and 119.29.29.29 for the affected node hostnames to avoid dialing virtual addresses.
+- **Clash Discovery, Proxy Pools & Per-Account Nodes**: Auto-detect local Clash Verge / Mihomo / ClashX setups or import subscription URLs, test node latency, and bind independent proxy nodes and timezones per account. Desktop builds use [Mihomo](src-tauri/notices/mihomo.txt) first for supported routes and latency checks, including compatible VLESS over XHTTP. Xray starts only for XHTTP configurations that require it. Unsupported nodes are excluded from automatic selection. A pinned node that cannot run returns an error without switching to a direct connection. Results appear as nodes finish. When bypassing an active TUN via a physical interface, Mihomo uses 223.5.5.5 and 119.29.29.29 for the affected node hostnames to avoid dialing virtual addresses.
 - **Multi-AI Group Chat, Notebook & IM Channels**: Parallel, Review, A2A Relay, and Commander orchestration modes; shared Global Markdown Notebook; WeChat iLink (QR) & QQ Bot bridges.
 - **Chrome Browser Companion**: One-click launch local Chrome with auto-paired extension (`browser-extension/`) and **One-Click Chrome Cookie Import** right inside AgentMe.
 - **Automation, Failover & In-App 7-Day Metrics**: Customizable low-quota alerts (`10%` default) with automatic standby failover, per-account **Scheduled Tasks** (daily or interval), and an in-app **7-Day Call & Latency Ranking** tab.
@@ -31,7 +31,7 @@ Grab builds from **[GitHub Releases](https://github.com/YANGXULE1412/Agent-Me/re
   ```bash
   xattr -rd com.apple.quarantine /Applications/AgentMe.app
   ```
-- **Windows**: Run the `-setup.exe` installer (bundles Mihomo, sing-box, Xray and isolated WebView2 profiles).
+- **Windows**: Run the `-setup.exe` installer (bundles Mihomo, Xray and isolated WebView2 profiles).
 - **Android / iOS**: ARM64 `.apk` and unsigned `.ipa` builds.
 - **Self-Hosted Sync**: Docker image `ghcr.io/yangxule1412/agent-me-sync-server:latest` ([`sync-server/`](sync-server)) or Cloudflare Workers ([`sync-server-cf/`](sync-server-cf)).
 
@@ -44,7 +44,6 @@ Requires Node.js 22+ and Rust 1.85+.
 ```bash
 npm ci
 node scripts/fetch-mihomo.mjs
-node scripts/fetch-sing-box.mjs
 node scripts/fetch-xray.mjs
 npm run tauri -- dev
 npm run tauri -- build --config src-tauri/tauri.desktop.conf.json

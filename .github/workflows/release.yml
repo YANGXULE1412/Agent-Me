@@ -65,12 +65,10 @@ jobs:
           shared-key: ${{ matrix.cache_key }}
           save-if: ${{ github.ref_type == 'branch' }}
       - run: npm ci
-      - name: Fetch sing-box sidecar binary
-        run: node scripts/fetch-sing-box.mjs --targets ${{ matrix.target }}
-      - name: Fetch Xray-core sidecar binary (for XHTTP nodes)
-        run: node scripts/fetch-xray.mjs --targets ${{ matrix.target }}
       - name: Fetch and verify Mihomo sidecar binary
         run: node scripts/fetch-mihomo.mjs --targets ${{ matrix.target }}
+      - name: Fetch Xray for XHTTP compatibility
+        run: node scripts/fetch-xray.mjs --targets ${{ matrix.target }}
       - run: npm run tauri -- build --target ${{ matrix.target }} --bundles app --config src-tauri/tauri.desktop.conf.json --ci
       - name: Tar single-arch macOS app bundle
         run: |
@@ -154,7 +152,7 @@ jobs:
             esac
           done
 
-          for required in multi-agent-account-manager sing-box xray mihomo; do
+          for required in multi-agent-account-manager mihomo xray; do
             if [ ! -x "$uni_app/Contents/MacOS/$required" ]; then
               echo "Missing required universal binary: $required" >&2
               exit 1
@@ -228,12 +226,10 @@ jobs:
           shared-key: windows-x64
           save-if: ${{ github.ref_type == 'branch' }}
       - run: npm ci
-      - name: Fetch sing-box sidecar binary
-        run: node scripts/fetch-sing-box.mjs --targets x86_64-pc-windows-msvc
-      - name: Fetch Xray-core sidecar binary (for XHTTP nodes)
-        run: node scripts/fetch-xray.mjs --targets x86_64-pc-windows-msvc
       - name: Fetch and verify Mihomo sidecar binary
         run: node scripts/fetch-mihomo.mjs --targets x86_64-pc-windows-msvc
+      - name: Fetch Xray for XHTTP compatibility
+        run: node scripts/fetch-xray.mjs --targets x86_64-pc-windows-msvc
       - run: npm run tauri -- build --target x86_64-pc-windows-msvc --bundles nsis --config src-tauri/tauri.desktop.conf.json --ci
       - uses: actions/upload-artifact@v7
         with:

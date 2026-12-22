@@ -135,12 +135,10 @@ jobs:
           workspaces: ./src-tauri -> target
           shared-key: ${{ matrix.cache_key }}
       - run: npm ci
-      - name: Fetch sing-box sidecar binary
-        run: node scripts/fetch-sing-box.mjs --targets ${{ matrix.target }}
-      - name: Fetch Xray-core sidecar binary (for XHTTP nodes)
-        run: node scripts/fetch-xray.mjs --targets ${{ matrix.target }}
       - name: Fetch and verify Mihomo sidecar binary
         run: node scripts/fetch-mihomo.mjs --targets ${{ matrix.target }}
+      - name: Fetch Xray for XHTTP compatibility
+        run: node scripts/fetch-xray.mjs --targets ${{ matrix.target }}
       - run: npm run tauri -- build --target ${{ matrix.target }} --no-bundle --config src-tauri/tauri.desktop.conf.json --ci
 
   warm_windows:
@@ -172,12 +170,10 @@ jobs:
           workspaces: ./src-tauri -> target
           shared-key: windows-x64
       - run: npm ci
-      - name: Fetch sing-box sidecar binary
-        run: node scripts/fetch-sing-box.mjs --targets x86_64-pc-windows-msvc
-      - name: Fetch Xray-core sidecar binary (for XHTTP nodes)
-        run: node scripts/fetch-xray.mjs --targets x86_64-pc-windows-msvc
       - name: Fetch and verify Mihomo sidecar binary
         run: node scripts/fetch-mihomo.mjs --targets x86_64-pc-windows-msvc
+      - name: Fetch Xray for XHTTP compatibility
+        run: node scripts/fetch-xray.mjs --targets x86_64-pc-windows-msvc
       - run: npm run tauri -- build --target x86_64-pc-windows-msvc --no-bundle --config src-tauri/tauri.desktop.conf.json --ci
 
   warm_android:

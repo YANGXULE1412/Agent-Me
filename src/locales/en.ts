@@ -1073,7 +1073,7 @@ export const english = {
   "前置池内节点（可选）": "Relay node in pool (optional)",
   "自动选择池内首个可用节点": "Auto-pick first enabled node in pool",
   "经全局前置线路中转（二级链式代理：前置线路 → 落地 IP）": "Route via global relay proxy (2-hop chain: Relay -> Landing IP)",
-  "当前已启用前置线路；开启后本机无需运行 Clash / 小火箭即可完成「前置线路 → 落地 IP」双层链式访问。": "Global relay is active. Traffic chains Relay -> Landing IP inside sing-box without needing Clash/Shadowrocket.",
+  "当前已启用前置线路；开启后本机无需运行 Clash / 小火箭即可完成「前置线路 → 落地 IP」双层链式访问。": "Global relay is active. Traffic chains Relay -> Landing IP using the built-in proxy engines without needing Clash/Shadowrocket.",
   "尚未在「代理池」中启用全局前置线路；请先在右上角「代理池」设置并开启前置中转。": "Global relay is not enabled yet. Configure and enable it in the Proxy Pool modal first.",
   "全局前置线路已保存": "Global relay proxy saved",
   "角色": "Role",
@@ -1518,4 +1518,5 @@ export const english = {
   "容灾生效": "Failover",
   "容灾切换": "Failover Active",
   "已启用 {0}/{1} 个订阅节点（单池最多同时运行 40 个节点，固定节点优先启动）": "Enabled {0}/{1} subscription nodes (max 40 active per pool; pinned nodes start first)",
+  "已勾选 {0} 个节点，内核支持 {1} 个（单池最多同时运行 40 个节点，固定节点优先启动）": "{0} selected, {1} supported (up to 40 active per pool, pinned nodes start first)",
 } as const;

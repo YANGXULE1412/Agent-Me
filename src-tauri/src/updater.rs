@@ -886,7 +886,7 @@ async fn install_macos_update(
   })
 }
 
-/// 安装包要替换 sing-box / xray 的可执行文件，所以先停掉后台代理再启动安装程序。
+/// 安装包要替换 Mihomo / Xray 的可执行文件，所以先停掉后台代理再启动安装程序。
 /// 安装程序没能启动时软件会继续运行，必须按当前配置把代理拉回来，否则所有走代理的账号都会断线。
 #[cfg(any(windows, test))]
 async fn launch_installer_with_sidecars_stopped<Fut>(

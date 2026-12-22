@@ -336,7 +336,7 @@ impl SessionManager {
           && local.unsupported.as_deref().is_some_and(|reason| {
             matches!(reason, "暂不支持 XHTTP 传输" | "暂不支持 SPLITHTTP 传输")
           })
-          && crate::singbox_sidecar::is_xray_node(&node)
+          && crate::singbox_sidecar::has_xhttp_transport(&node.outbound)
           && node.unsupported.is_none()
         {
           node.enabled = local.enabled;
@@ -577,6 +577,8 @@ impl SessionManager {
           pool
             .subscription_nodes
             .retain(|n| !n.id.trim().is_empty());
+          #[cfg(desktop)]
+          crate::singbox_sidecar::refresh_node_support(&mut pool.subscription_nodes);
 
           let has_active_sub = pool.subscription_nodes.iter().any(|n| n.enabled);
           if pool.proxies.is_empty() && !has_active_sub {

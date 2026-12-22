@@ -389,7 +389,7 @@ function resolvePoolNodeDisplayName(pool: ProxyPool, nodeId: string | null | und
   if (clean.startsWith("manual:")) {
     return sanitizeProxyDisplay(clean.slice("manual:".length));
   }
-  const found = (pool.subscriptionNodes ?? []).find((n) => n.enabled && n.id === clean);
+  const found = (pool.subscriptionNodes ?? []).find((n) => n.enabled && !n.unsupported && n.id === clean);
   return found ? found.name : null;
 }
 
@@ -426,7 +426,7 @@ function resolveAccountPoolSummary(
   );
   const candidates: string[] = [
     ...(pool.proxies ?? []).map((p) => sanitizeProxyDisplay(p)),
-    ...(pool.subscriptionNodes ?? []).filter((n) => n.enabled).map((n) => n.name),
+    ...(pool.subscriptionNodes ?? []).filter((n) => n.enabled && !n.unsupported).map((n) => n.name),
   ];
   const liveNodeName =
     activeRoute?.displayLabel.startsWith(`${pool.name} · `)
@@ -2781,7 +2781,7 @@ function resolveAnchorInvalidPinned(stateOpen: RoutePickerOpenState): boolean {
     const pool = pid ? (snapshot.proxyPools ?? []).find((p) => p.id === pid) : undefined;
     if (!pid || !pool || !nid) return false;
     if (nid.startsWith("manual:")) return !pool.proxies.includes(nid.slice("manual:".length));
-    return !(pool.subscriptionNodes ?? []).some((n) => n.enabled && n.id === nid);
+    return !(pool.subscriptionNodes ?? []).some((n) => n.enabled && !n.unsupported && n.id === nid);
   }
   if (stateOpen.kind === "pools-account" && stateOpen.providerId && stateOpen.uuid) {
     const acc = snapshot.accounts.find(
@@ -2792,7 +2792,7 @@ function resolveAnchorInvalidPinned(stateOpen: RoutePickerOpenState): boolean {
     const pool = pid ? (snapshot.proxyPools ?? []).find((p) => p.id === pid) : undefined;
     if (!pid || !pool || !nid) return false;
     if (nid.startsWith("manual:")) return !pool.proxies.includes(nid.slice("manual:".length));
-    return !(pool.subscriptionNodes ?? []).some((n) => n.enabled && n.id === nid);
+    return !(pool.subscriptionNodes ?? []).some((n) => n.enabled && !n.unsupported && n.id === nid);
   }
   return false;
 }
@@ -9402,7 +9402,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       if (!poolId || poolsTestingPoolId || poolTestProgress.has(poolId)) return;
       const pool = (state.proxyPools ?? []).find((p) => p.id === poolId);
       if (!pool) return;
-      const subNodes = isMobilePlatform(state.platform) ? [] : (pool.subscriptionNodes ?? []).filter((n) => n.enabled);
+      const subNodes = isMobilePlatform(state.platform) ? [] : (pool.subscriptionNodes ?? []).filter((n) => n.enabled && !n.unsupported);
       if (!subNodes.length && !pool.proxies.length) return;
       const targetProv = resolveProxyPoolTestProviderId([], provider.id, subNodes.length > 0, state.providers);
       poolsTestingPoolId = poolId;
@@ -12712,10 +12712,10 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     document.querySelector("#pool-sub-keep-ok-btn")?.addEventListener("click", () => {
       if (modal.kind !== "proxy-pool") return;
       const map = modal.subTestMap ?? {};
-      if (!Object.values(map).some((r) => isFreshNodeLatency(r))) return;
+      if (!modal.subNodes.some((n) => !n.unsupported && isFreshNodeLatency(map[n.id]))) return;
       modal.subNodes = modal.subNodes.map((n) => ({
         ...n,
-        enabled: isFreshNodeLatency(map[n.id]) && isUsableNodeLatency(map[n.id]),
+        enabled: !n.unsupported && isFreshNodeLatency(map[n.id]) && isUsableNodeLatency(map[n.id]),
       }));
       render();
     });
@@ -12723,6 +12723,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       if (modal.kind !== "proxy-pool") return;
       const map = modal.subTestMap ?? {};
       const rank = (n: SubscriptionNode) => {
+        if (n.unsupported) return Number.MAX_VALUE;
         const r = map[n.id];
         if (!isFreshNodeLatency(r)) return Number.MAX_SAFE_INTEGER;
         if (!isUsableNodeLatency(r)) return Number.MAX_SAFE_INTEGER - 1;
@@ -12834,8 +12835,9 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       if (cur.kind !== "proxy-pool" || cur.testing || cur.subFetching) return;
       const targetTab: "sub" | "manual" = isMobilePlatform(state.platform) ? "manual" : cur.sourceTab;
       if (targetTab === "sub") {
-        if (!cur.subNodes.some((n) => n.enabled)) {
-          cur.subError = t("请先勾选至少 1 个订阅节点");
+        if (!cur.subNodes.some((n) => n.enabled && !n.unsupported)) {
+          const rejected = cur.subNodes.find((n) => n.enabled && n.unsupported);
+          cur.subError = rejected?.unsupported ? tBackend(rejected.unsupported) : t("请先勾选至少 1 个订阅节点");
           render();
           return;
         }
@@ -12868,7 +12870,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           const res = await probePoolNodes({
             providerId: targetProviderId,
             rawProxies: [],
-            subscriptionNodes: cur.subNodes,
+            subscriptionNodes: cur.subNodes.filter((n) => n.enabled && !n.unsupported),
             bypassTun: cur.bypassTunDraft,
           }, (key, entry) => {
             if (modal !== cur || !cur.subTestMap) return;

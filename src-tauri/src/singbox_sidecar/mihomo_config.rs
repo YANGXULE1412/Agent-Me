@@ -1,9 +1,9 @@
 //! Convert the stored sing-box-shaped outbound, never a user's complete Clash config.
-//! An option that cannot be represented by Mihomo v1.19.35 keeps the original route.
+//! Return None for unrepresentable options. The runtime decides if Xray can handle them.
 use base64::{engine::general_purpose, Engine as _};
 use serde_json::{json, Value};
 
-fn only(obj: &Value, keys: &[&str]) -> Option<()> {
+pub(super) fn only(obj: &Value, keys: &[&str]) -> Option<()> {
   obj
     .as_object()?
     .keys()
@@ -558,7 +558,7 @@ mod tests {
   #[test]
   fn manual_and_https_routes_keep_credentials_and_certificate_name() {
     let raw =
-      build_manual_proxy_outbound("socks5h://demo:fixture%40pass@[::1]:1080", "test", None, None).unwrap();
+      build_manual_proxy_outbound("socks5h://demo:fixture%40pass@[::1]:1080", "test").unwrap();
     let socks = convert(&raw, "relay").unwrap();
     assert_eq!(
       socks,
@@ -573,7 +573,7 @@ mod tests {
     assert_eq!(proxy["sni"], "proxy.example.com");
     assert_eq!(proxy["skip-cert-verify"], false);
     assert_eq!(proxy["username"], "demo");
-    let basic = build_manual_proxy_outbound("http://demo@localhost:3128", "test", None, None).unwrap();
+    let basic = build_manual_proxy_outbound("http://demo@localhost:3128", "test").unwrap();
     assert!(convert(&basic, "partial-auth").is_none());
   }
 
@@ -716,7 +716,7 @@ mod tests {
   }
 
   #[test]
-  fn unknown_and_malformed_settings_keep_the_original_core() {
+  fn unknown_and_malformed_settings_reject_mihomo_conversion() {
     let raw = subscription(&format!("vless://{ID}@n.example.com:443?security=tls"));
     for (key, value) in [
       ("detour", json!("upstream")),

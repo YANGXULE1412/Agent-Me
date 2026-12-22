@@ -63,7 +63,7 @@ export function renderAddRenameModalHtml(
     !rawPinnedNodeId ||
     (rawPinnedNodeId.startsWith("manual:")
       ? selectedPool.proxies.includes(rawPinnedNodeId.slice("manual:".length))
-      : (selectedPool.subscriptionNodes ?? []).some((n) => n.enabled && n.id === rawPinnedNodeId));
+      : (selectedPool.subscriptionNodes ?? []).some((n) => n.enabled && !n.unsupported && n.id === rawPinnedNodeId));
   const hasInvalidPinnedNode = Boolean(selectedPool && rawPinnedNodeId && !pinnedNodeValid);
   const isCustomProxy = Boolean(
     accountModal.customProxyMode || (!selectedPool && modal.proxyDraft.trim().length > 0)

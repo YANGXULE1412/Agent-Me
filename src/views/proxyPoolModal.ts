@@ -72,10 +72,17 @@ export function renderProxyPoolModalHtml(
   const matchesSubFilter = (name: string) =>
     filterTerms.length === 0 || filterTerms.some((term) => name.toLowerCase().includes(term));
   const visibleSubNodes = ppModal.subNodes.filter((n) => matchesSubFilter(n.name));
-  const enabledSubCount = ppModal.subNodes.filter((n) => n.enabled).length;
-  const hasSubLatencies = Object.values(ppModal.subTestMap ?? {}).some((r) => isFreshNodeLatency(r));
+  const checkedSubs = ppModal.subNodes.filter((n) => n.enabled);
+  const enabledSubCount = checkedSubs.filter((n) => !n.unsupported).length;
+  const subCountHint = checkedSubs.length === enabledSubCount
+    ? tHtml("已启用 {0}/{1} 个订阅节点（单池最多同时运行 40 个节点，固定节点优先启动）", enabledSubCount, ppModal.subNodes.length)
+    : tHtml("已勾选 {0} 个节点，内核支持 {1} 个（单池最多同时运行 40 个节点，固定节点优先启动）", checkedSubs.length, enabledSubCount);
+  const hasSubLatencies = ppModal.subNodes.some((n) => !n.unsupported && isFreshNodeLatency(ppModal.subTestMap?.[n.id]));
   const manualResults = testing ? [] : ppModal.testResults?.filter((r) => isFreshNodeLatency(r)) ?? [];
   const renderSubLatency = (n: SubscriptionNode) => {
+    if (n.unsupported) {
+      return `<span class="pool-sub-latency err" title="${escapeHtml(tBackend(n.unsupported))}">${tHtml("不支持")}</span>`;
+    }
     const result = ppModal.subTestMap?.[n.id];
     if (isFreshNodeLatency(result)) return renderSubProbeBadge(result);
     return testing && n.enabled ? `<span class="pool-sub-latency pending">${tHtml("测速中")}</span>` : "";
@@ -90,11 +97,13 @@ export function renderProxyPoolModalHtml(
           .filter((n) => n.enabled)
           .map((n) => ({
             id: n.id,
-            label: `[${n.protocol.toUpperCase()}] ${n.name}`,
+            label: `[${n.protocol.toUpperCase()}] ${n.name}${n.unsupported ? " · " + t("不支持") : ""}`,
+            disabled: Boolean(n.unsupported),
           })),
         ...relayPool.proxies.map((p) => ({
           id: `manual:${p}`,
           label: t("[手动] {0}", sanitizeProxyDisplay(p)),
+          disabled: false,
         })),
       ]
     : [];
@@ -138,7 +147,7 @@ export function renderProxyPoolModalHtml(
                               ${relayPoolNodeOpts
                                 .map(
                                   (opt) =>
-                                    `<option value="${escapeHtml(opt.id)}" ${ppModal.relayNodeIdDraft === opt.id ? "selected" : ""}>${escapeHtml(opt.label)}</option>`
+                                    `<option value="${escapeHtml(opt.id)}" ${ppModal.relayNodeIdDraft === opt.id ? "selected" : ""} ${opt.disabled ? "disabled" : ""}>${escapeHtml(opt.label)}</option>`
                                 )
                                 .join("")}
                             </select>
@@ -165,7 +174,7 @@ export function renderProxyPoolModalHtml(
           <div class="pool-tabs-row">
             ${pools
               .map((p) => {
-                const cnt = p.proxies.length + (p.subscriptionNodes ?? []).filter((n) => n.enabled).length;
+                const cnt = p.proxies.length + (p.subscriptionNodes ?? []).filter((n) => n.enabled && !n.unsupported).length;
                 return `<button class="pool-tab-btn ${ppModal.poolId === p.id ? "active" : ""}" data-select-pool="${escapeHtml(p.id)}" type="button" ${saving ? "disabled" : ""}>${escapeHtml(p.name)} <span>(${cnt})</span></button>`;
               })
               .join("")}
@@ -211,7 +220,7 @@ export function renderProxyPoolModalHtml(
                               <button id="pool-sub-clear-btn" class="mini-link-btn" type="button" ${busyPool ? "disabled" : ""}>${tHtml("清空")}</button>
                               ${hasSubLatencies ? `<button id="pool-sub-keep-ok-btn" class="mini-link-btn" type="button" ${busyPool ? "disabled" : ""}>${tHtml("仅留可用")}</button><button id="pool-sub-sort-btn" class="mini-link-btn" type="button" ${busyPool ? "disabled" : ""}>${tHtml("按延迟")}</button>` : ""}
                             </div>
-                            <div class="modal-hint">${tHtml("已启用 {0}/{1} 个订阅节点（单池最多同时运行 40 个节点，固定节点优先启动）", enabledSubCount, ppModal.subNodes.length)}</div>
+                            <div class="modal-hint">${subCountHint}</div>
                             <div class="pool-sub-list">
                               ${
                                 visibleSubNodes.length === 0

@@ -366,7 +366,7 @@ export interface SubscriptionNode {
   port: number;
   outbound: unknown;
   enabled: boolean;
-  /** 当前双内核（sing-box / Xray-core）用不了这个节点时的原因。 */
+  /** 当前双内核（Mihomo / Xray）用不了这个节点时的原因。 */
   unsupported?: string | null;
 }
 

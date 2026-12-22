@@ -1,7 +1,6 @@
-//! Stage the Mihomo routes before publishing new local ports. Unsupported
-//! routes are left for the existing sing-box/Xray transport selection.
-use super::desktop_runtime::allocate_free_ports;
-use super::mihomo_config::convert;
+//! Stage Mihomo and any required XHTTP routes together before publishing ports.
+use super::desktop_runtime::{allocate_free_ports, XrayBatch};
+use super::mihomo_config::{convert, only};
 use super::mihomo_delay::{self, Batch};
 use super::{build_manual_proxy_outbound, ChainedAccountSpec, PoolLocalNode, RelayOutboundSpec};
 use super::{SubscriptionNode, Url, Value};
@@ -23,6 +22,7 @@ struct Running {
   hash: [u8; 32],
   routes: Routes,
   cores: Vec<Batch>,
+  xray: Option<XrayBatch>,
 }
 
 static LIVE: Mutex<Option<Running>> = Mutex::new(None);
@@ -48,19 +48,93 @@ pub(super) fn proxy(outbound: &Value, name: &str, iface: Option<&str>) -> Option
   Some(value)
 }
 
-fn relay_group(
-  relay: &RelayOutboundSpec,
-  chains: &[ChainedAccountSpec],
-  iface: Option<&str>,
-) -> Option<Vec<Value>> {
-  let mut proxies = vec![proxy(
-    &relay.outbound,
-    "relay",
-    iface.filter(|_| relay.bypass_tun),
-  )?];
+pub(super) const UNSUPPORTED: &str = "Mihomo 和 Xray 暂不支持此节点的协议或参数";
+
+pub(super) enum Outbound {
+  Mihomo(Value),
+  Xray,
+}
+
+// Selection depends on the configuration, never on a timeout or a failed request.
+pub(super) fn select(raw: &Value, name: &str, iface: Option<&str>) -> Option<Outbound> {
+  if let Some(out) = proxy(raw, name, iface) {
+    return Some(Outbound::Mihomo(out));
+  }
+  if !super::has_xhttp_transport(raw) {
+    return None;
+  }
+  check_xray_options(raw)?;
+  super::build_xray_outbound(raw, name, iface).ok()?;
+  Some(Outbound::Xray)
+}
+
+// Legacy JSON can contain settings the Xray builder doesn't copy. In particular,
+// don't drop a required detour, interface binding or TLS policy when switching cores.
+fn check_xray_options(raw: &Value) -> Option<()> {
+  let fields: &[&str] = match raw["type"].as_str()? {
+    "vless" => &["uuid", "flow", "encryption"],
+    "vmess" if raw.get("alter_id").is_none_or(|v| v.as_u64() == Some(0)) => &["uuid", "security", "alter_id"],
+    "trojan" => &["password"],
+    _ => return None,
+  };
+  for key in raw.as_object()?.keys() {
+    if !matches!(
+      key.as_str(),
+      "type" | "tag" | "server" | "server_port" | "tls" | "transport"
+    ) && !fields.contains(&key.as_str())
+    {
+      return None;
+    }
+  }
+  let tr = &raw["transport"];
+  only(tr, &["type", "path", "host", "mode", "extra"])?;
+  if tr.get("extra").is_some_and(|v| !v.is_object())
+    || tr.get("mode").is_some_and(|v| {
+      !matches!(
+        v.as_str(),
+        Some("auto" | "packet-up" | "stream-up" | "stream-one")
+      )
+    })
+    || ["path", "host"]
+      .iter()
+      .any(|key| tr.get(*key).is_some_and(|v| !v.is_string()))
+  {
+    return None;
+  }
+  if let Some(tls) = raw.get("tls") {
+    if !tls["enabled"].as_bool()? {
+      return only(tls, &["enabled"]);
+    }
+    only(
+      tls,
+      &["enabled", "server_name", "insecure", "alpn", "utls", "reality"],
+    )?;
+    if let Some(utls) = tls.get("utls") {
+      only(utls, &["enabled", "fingerprint"])?;
+    }
+    if let Some(reality) = tls.get("reality") {
+      only(reality, &["enabled", "public_key", "short_id", "spider_x"])?;
+      if !reality["enabled"].as_bool()? || reality["public_key"].as_str()?.is_empty() {
+        return None;
+      }
+    }
+  }
+  Some(())
+}
+
+fn local_url(port: u16) -> Result<Url, String> {
+  Url::parse(&format!("http://127.0.0.1:{port}")).map_err(|_| "生成本地代理入口失败".into())
+}
+
+pub(super) fn landing_proxy(url: &str, name: &str) -> Result<Value, String> {
+  let out = build_manual_proxy_outbound(url, "landing")?;
+  convert(&out, name).ok_or_else(|| "不支持该链式代理的落地参数".to_string())
+}
+
+pub(super) fn relay_group(relay: Value, chains: &[ChainedAccountSpec]) -> Option<Vec<Value>> {
+  let mut proxies = vec![relay];
   for (idx, spec) in chains.iter().enumerate() {
-    let out = build_manual_proxy_outbound(&spec.landing_url, "landing", None, None).ok()?;
-    let mut landing = convert(&out, &format!("chain{idx}"))?;
+    let mut landing = landing_proxy(&spec.landing_url, &format!("chain{idx}")).ok()?;
     landing["dialer-proxy"] = json!("relay");
     proxies.push(landing);
   }
@@ -110,36 +184,32 @@ impl Plan {
     iface: Option<&str>,
     reuse: bool,
   ) -> Result<Self, String> {
-    let mut proxies = Vec::new();
-    let mut selected = Vec::new();
-    let mut hash = Sha256::new();
-    for (pool, node, bypass) in items {
-      let name = format!("node{}", selected.len());
-      if let Some(out) = proxy(&node.outbound, &name, iface.filter(|_| *bypass)) {
-        hash.update(json!([pool, node.id, node.name]).to_string());
-        proxies.push(out);
-        selected.push((pool, node));
-      }
-    }
-    // A chain is atomic: never silently dial a landing proxy without its relay.
-    let converted_relay = relay.and_then(|r| relay_group(r, chains, iface));
-    let has_relay = converted_relay.is_some();
-    if let Some(group) = converted_relay {
-      for chain in chains {
-        hash.update(json!([chain.account_uuid]).to_string());
-      }
-      proxies.extend(group);
-    }
-    if proxies.is_empty() {
+    if items.is_empty() && relay.is_none() && chains.is_empty() {
       return Ok(Self::default());
     }
-    let count = proxies.len();
-    hash.update(serde_json::to_vec(&proxies).map_err(|_| "生成节点配置失败")?);
+    if !chains.is_empty() && relay.is_none() {
+      return Err("缺少前置中转，无法建立链式代理".into());
+    }
+    // Hash the requested routes before allocating any ephemeral Xray ports.
+    let mut hash = Sha256::new();
+    hash.update(json!([iface]).to_string());
+    for (pool, node, bypass) in items {
+      hash.update(json!([pool, node.id, node.name, bypass, node.outbound]).to_string());
+    }
+    if let Some(r) = relay {
+      hash.update(json!(["relay", r.outbound, r.bypass_tun]).to_string());
+      for c in chains {
+        hash.update(json!([c.account_uuid, c.landing_url]).to_string());
+      }
+    }
     let hash: [u8; 32] = hash.finalize().into();
     if reuse {
-      let mut slot = LIVE.lock().map_err(|_| "读取 Mihomo 运行状态失败")?;
+      let mut slot = LIVE.lock().map_err(|_| "读取代理运行状态失败")?;
       if let Some(live) = slot.as_mut() {
-        if live.hash == hash && live.cores.iter_mut().all(Batch::running) {
+        if live.hash == hash
+          && live.cores.iter_mut().all(Batch::running)
+          && live.xray.as_mut().is_none_or(XrayBatch::running)
+        {
           return Ok(Self {
             routes: live.routes.clone(),
             next: None,
@@ -149,13 +219,67 @@ impl Plan {
       }
     }
 
+    let mut proxies = Vec::new();
+    let mut selected = Vec::new();
+    let mut xray_items = Vec::new();
+    for (pool, node, bypass) in items {
+      let name = format!("node{}", selected.len());
+      match select(&node.outbound, &name, iface.filter(|_| *bypass)) {
+        Some(Outbound::Mihomo(out)) => {
+          proxies.push(out);
+          selected.push((pool, node));
+        }
+        Some(Outbound::Xray) => xray_items.push((pool, *node, *bypass)),
+        None => continue,
+      }
+    }
+    let mut native_relay = None;
+    let mut xray_relay = None;
+    if let Some(r) = relay {
+      match select(&r.outbound, "relay", iface.filter(|_| r.bypass_tun)) {
+        Some(Outbound::Mihomo(out)) => native_relay = Some(out),
+        Some(Outbound::Xray) => xray_relay = Some(r),
+        None => return Err(format!("前置中转不可用，{UNSUPPORTED}")),
+      }
+    }
     let mut routes = Routes::default();
-    let ports = allocate_free_ports(count)?;
-    let mut listeners = Vec::with_capacity(count);
+    let xray = if !xray_items.is_empty() || xray_relay.is_some() {
+      let entries: Vec<_> = xray_items
+        .iter()
+        .map(|(_, node, bypass)| (*node, *bypass))
+        .collect();
+      let batch = XrayBatch::start(&entries, xray_relay, iface).await?;
+      for ((pool, node, _), port) in xray_items.into_iter().zip(&batch.ports) {
+        routes.nodes.insert(
+          (pool.clone(), node.id.clone()),
+          PoolLocalNode {
+            node_id: node.id.clone(),
+            name: node.name.clone(),
+            url: local_url(*port)?,
+          },
+        );
+      }
+      if let Some(port) = batch.relay_port {
+        routes.relay = Some(local_url(port)?);
+        if !chains.is_empty() {
+          // Xray owns the physical interface. Mihomo must reach it only on loopback.
+          native_relay = Some(json!({"name":"relay", "type":"http", "server":"127.0.0.1", "port":port}));
+        }
+      }
+      Some(batch)
+    } else {
+      None
+    };
+    let has_relay = native_relay.is_some();
+    if let Some(out) = native_relay {
+      proxies.extend(relay_group(out, chains).ok_or("不支持该链式代理的落地参数")?);
+    }
+    let ports = allocate_free_ports(proxies.len())?;
+    let mut listeners = Vec::with_capacity(ports.len());
     let mut bind = |name: &str| -> Result<Url, String> {
       let port = ports[listeners.len()];
       listeners.push((port, listener(port, name)));
-      Url::parse(&format!("http://127.0.0.1:{port}")).map_err(|_| "生成 Mihomo 入口失败".into())
+      local_url(port)
     };
     for (idx, (pool, node)) in selected.into_iter().enumerate() {
       let local = PoolLocalNode {
@@ -166,7 +290,8 @@ impl Plan {
       routes.nodes.insert((pool.clone(), node.id.clone()), local);
     }
     if has_relay {
-      routes.relay = Some(bind("relay")?);
+      let local_relay = bind("relay")?;
+      routes.relay.get_or_insert(local_relay);
       for (idx, chain) in chains.iter().enumerate() {
         routes
           .chains
@@ -181,6 +306,7 @@ impl Plan {
       hash,
       cores,
       routes: routes.clone(),
+      xray,
     });
     Ok(Self {
       routes,
@@ -277,12 +403,11 @@ mod tests {
     let n1 = make_node("http", "one".into(), "127.0.0.1".into(), 1, alpha);
     let n2 = make_node("http", "two".into(), "127.0.0.1".into(), 2, beta);
     let incompatible = make_node(
-      "trojan",
+      "socks",
       "legacy".into(),
       "127.0.0.1".into(),
       3,
-      json!({"type":"trojan", "server":"127.0.0.1", "server_port":3,
-        "password":"test-only","transport":{"type":"xhttp"}}),
+      json!({"type":"socks","server":"127.0.0.1","server_port":3,"version":"4a"}),
     );
     let relay = RelayOutboundSpec {
       outbound: relay,
@@ -303,6 +428,7 @@ mod tests {
       .await
       .unwrap();
     assert_eq!(plan.routes.nodes.len(), 2);
+    assert!(plan.next.as_ref().unwrap().xray.is_none());
     let first = plan.routes.nodes[&("demo".into(), n1.id.clone())].url.clone();
     let second = plan.routes.nodes[&("demo".into(), n2.id.clone())].url.clone();
     assert_ne!(first, second);
@@ -334,13 +460,79 @@ mod tests {
     );
   }
 
-  #[test]
-  #[ignore = "requires packaged Xray and sing-box; validates synthetic configs without connecting"]
-  fn packaged_core_checks_compatibility_configs() {
-    use super::super::desktop_runtime::{resolve_singbox_binary, resolve_xray_binary};
-    use super::super::{
-      build_singbox_config, build_xray_config_full, convert_clash_proxy_to_node, is_xray_node,
+  #[tokio::test]
+  #[ignore = "requires packaged Xray and Mihomo; uses only loopback sockets"]
+  async fn packaged_core_mihomo_chains_through_xray_without_direct_fallback() {
+    let (landing, received) = mock_proxy(
+      vec![
+        "CONNECT 127.0.0.1:1 ",
+        "CONNECT fixture.invalid:80 ",
+        "GET /test ",
+      ],
+      "through-xray",
+    )
+    .await;
+    let port = allocate_free_ports(1).unwrap()[0];
+    let id = "11111111-2222-3333-4444-555555555555";
+    // Only the loopback XHTTP fixture can reach the mock landing proxy.
+    let server = json!({
+      "log":{"loglevel":"error"},
+      "inbounds":[{"listen":"127.0.0.1", "port":port, "protocol":"vless",
+        "settings":{"clients":[{"id":id}], "decryption":"none"},
+        "streamSettings":{"network":"xhttp", "xhttpSettings":{"path":"/test"}}}],
+      "outbounds":[{"protocol":"http","settings":{
+        "servers":[{"address":"127.0.0.1","port":landing["server_port"]}]
+      }}]
+    });
+    let _server = XrayBatch::launch(server, &[port]).await.unwrap();
+    let relay = RelayOutboundSpec {
+      outbound: json!({"type":"vless", "server":"127.0.0.1", "server_port":port, "uuid":id,
+        "transport":{"type":"xhttp", "path":"/test", "mode":"packet-up"}}),
+      bypass_tun: false,
+      label: "local".into(),
     };
+    let chain = ChainedAccountSpec {
+      account_uuid: "test".into(),
+      landing_url: "http://127.0.0.1:1".into(),
+    };
+    let node = make_node(
+      "vless",
+      "test".into(),
+      "127.0.0.1".into(),
+      port,
+      relay.outbound.clone(),
+    );
+    let plan = Plan::prepare(
+      &[("demo".into(), &node, false)],
+      Some(&relay),
+      &[chain],
+      None,
+      false,
+    )
+    .await
+    .unwrap();
+    let running = plan.next.as_ref().unwrap();
+    assert_eq!(running.cores.len(), 1);
+    let xray = running.xray.as_ref().unwrap();
+    assert_eq!(plan.routes.relay.as_ref().unwrap().port(), xray.relay_port);
+    assert_eq!(
+      plan.routes.nodes[&("demo".into(), node.id)].url.port(),
+      Some(xray.ports[0])
+    );
+    check(&plan.routes.chains["test"], "through-xray").await;
+    received.await.unwrap();
+    let relay_port = xray.relay_port.unwrap();
+    drop(plan);
+    assert!(tokio::net::TcpStream::connect(("127.0.0.1", relay_port))
+      .await
+      .is_err());
+  }
+
+  #[tokio::test]
+  #[ignore = "requires packaged Xray and Mihomo; validates synthetic configs without connecting"]
+  async fn packaged_core_checks_compatibility_configs() {
+    use super::super::desktop_runtime::resolve_xray_binary;
+    use super::super::{build_xray_config_full, convert_clash_proxy_to_node};
     use std::io::Write;
     use std::process::{Command, Stdio};
 
@@ -368,7 +560,7 @@ mod tests {
         "network":"xhttp", "xhttp-opts":{"path":"/test"}
       }))
       .unwrap();
-      assert!(convert(&node.outbound, kind).is_none() && is_xray_node(&node));
+      assert!(matches!(select(&node.outbound, kind, None), Some(Outbound::Xray)));
       node
     });
     let xr = build_xray_config_full(
@@ -382,14 +574,37 @@ mod tests {
       &["run", "-test", "-format", "json", "-c", "stdin:"],
       xr,
     );
-    let http = build_manual_proxy_outbound("http://demo@127.0.0.1:19053", "test", None, None).unwrap();
+    let http = build_manual_proxy_outbound("http://demo@127.0.0.1:19053", "test").unwrap();
     let node = make_node("http", "test".into(), "127.0.0.1".into(), 19053, http);
-    assert!(convert(&node.outbound, "test").is_none() && !is_xray_node(&node));
-    validate(
-      resolve_singbox_binary().unwrap(),
-      &["check", "-c", "stdin"],
-      build_singbox_config(&[(19054, &node, false)], None),
-    );
+    assert!(select(&node.outbound, "test", None).is_none());
+    let supported = build_manual_proxy_outbound("http://127.0.0.1:19053", "test").unwrap();
+    let proxy = convert(&supported, "test").unwrap();
+    let mut batch = Batch::launch(mihomo_delay::config_for(vec![proxy]), &[])
+      .await
+      .unwrap();
+    assert!(batch.running());
+  }
+
+  #[test]
+  fn xhttp_fallback_requires_representable_options() {
+    let raw = json!({
+      "type":"vless", "uuid":"11111111-2222-3333-4444-555555555555",
+      "server":"localhost", "server_port":1234, "tls":{"enabled":true},
+      "transport":{"type":"xhttp", "extra":{"noSSEHeader":true}}
+    });
+    assert!(matches!(select(&raw, "n1", None), Some(Outbound::Xray)));
+    for (key, value) in [
+      ("detour", json!("other")),
+      ("bind_interface", json!("test")),
+      ("tls", json!(true)),
+      ("tls", json!({"enabled":true, "unsupported_option":true})),
+      ("transport", json!({"type":"xhttp", "mode":"invalid"})),
+      ("transport", json!({"type":"xhttp", "extra":"invalid"})),
+    ] {
+      let mut bad = raw.clone();
+      bad[key] = value;
+      assert!(select(&bad, "n1", None).is_none(), "unexpected mapping of {key}");
+    }
   }
 
   #[test]
@@ -425,7 +640,7 @@ mod tests {
       account_uuid: "test".into(),
       landing_url: "unknown://127.0.0.1:1".into(),
     };
-    assert!(relay_group(&relay, &[bad], None).is_none());
+    assert!(relay_group(proxy(&relay.outbound, "relay", None).unwrap(), &[bad]).is_none());
     let p = proxy(&relay.outbound, "test", Some("en0")).unwrap();
     assert_eq!(p["interface-name"], "en0");
   }

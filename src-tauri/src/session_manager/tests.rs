@@ -3463,6 +3463,58 @@
     );
   }
 
+  #[cfg(desktop)]
+  #[test]
+  fn unsupported_pinned_node_cannot_use_an_old_listener_or_another_route() {
+    let mut store = AccountsStoreFile::default();
+    let mut pool: ProxyPool = serde_json::from_value(serde_json::json!({
+      "id": "dual-core-test", "name": "DualCore",
+      "proxies": ["http://127.0.0.1:19010"],
+      "subscriptionNodes": [{
+        "id": "old", "name": "Legacy", "server": "127.0.0.1", "port": 19011, "protocol": "socks",
+        "outbound": {"type": "socks", "server": "127.0.0.1", "server_port": 19011, "version": "4a"}
+      }]
+    })).unwrap();
+    crate::singbox_sidecar::refresh_node_support(&mut pool.subscription_nodes);
+    let mut account = make_test_account(ProviderId::muse(), "dual-test", "Pinned");
+    account.proxy_pool_id = Some(pool.id.clone());
+    account.proxy_pool_node_id = Some("old".into());
+    let stale = HashMap::from([(
+      pool.id.clone(), vec![("old".into(), "Legacy".into(), "http://127.0.0.1:19012".into())],
+    )]);
+    store.proxy_pools.push(pool);
+    assert!(SessionManager::validate_candidate_account_proxy_binding(&store, &account)
+      .unwrap_err().contains("不支持"));
+    assert!(SessionManager::resolve_account_effective_proxy_strict(&store, &account)
+      .unwrap_err().contains("不支持"));
+    let mut auto = account.clone();
+    auto.uuid = "dual-auto".into();
+    auto.proxy_pool_node_id = None;
+    let (plans, urls) = SessionManager::plan_account_proxy_health_probes(
+      &[account, auto], &store.proxy_pools, &stale, false, &HashMap::new(), &HashMap::new(),
+    );
+    assert!(matches!(&plans[0].target, super::PlannedProxyTarget::Unready { message, .. }
+      if message.contains("不支持")));
+    assert_eq!(urls, ["http://127.0.0.1:19010"]);
+  }
+
+  #[cfg(desktop)]
+  #[test]
+  fn unsupported_landing_is_rejected_before_staging_other_accounts() {
+    let mut store = AccountsStoreFile::default();
+    store.settings.relay_proxy.enabled = true;
+    store.settings.relay_proxy.manual_url = Some("http://127.0.0.1:19000".into());
+    let mut acc = make_test_account(ProviderId::muse(), "landing", "Chain");
+    acc.proxy_via_relay = true;
+    acc.proxy_url = Some("http://127.0.0.1:19001".into());
+    SessionManager::validate_candidate_account_proxy_binding(&store, &acc).unwrap();
+    acc.proxy_url = Some("http://demo@127.0.0.1:19001".into());
+    assert!(SessionManager::validate_candidate_account_proxy_binding(&store, &acc)
+      .unwrap_err().contains("不支持"));
+    assert!(SessionManager::resolve_account_effective_proxy_strict(&store, &acc)
+      .unwrap_err().contains("不支持"));
+  }
+
   #[test]
   fn strict_proxy_resolution_refuses_broken_or_unready_proxy() {
     let mut store = AccountsStoreFile::default();
@@ -3479,7 +3531,7 @@
     relay_acc.proxy_url = Some("http://127.0.0.1:7890".to_string());
     relay_acc.proxy_via_relay = true;
     store.settings.relay_proxy.enabled = true;
-    // When chained sing-box proxy is not running yet, strict resolver MUST Err instead of falling back.
+    // When the proxy chain is not running yet, strict resolver MUST Err instead of falling back.
     assert!(SessionManager::resolve_account_effective_proxy_strict(&store, &relay_acc).is_err());
 
     let mut bad_url_acc = make_test_account(ProviderId::muse(), "u-bad", "Bad");

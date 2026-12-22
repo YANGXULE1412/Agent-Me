@@ -374,7 +374,7 @@ export function buildRoutePickerPopoverHtml(opts: {
       .filter((item) => matches(item.label, pool.name));
 
     const autoVal = `pool:${pool.id}|`;
-    const autoDisabled = mobile && pool.proxies.length === 0;
+    const autoDisabled = pool.proxies.length === 0 && (mobile || !enabledSubNodes.some((n) => !n.unsupported));
     const autoLabel = mobile && !autoDisabled ? t("自动 · {0}（仅手动节点）", pool.name) : t("自动 · {0}", pool.name);
     const showAuto = matches(autoLabel, pool.name);
 
@@ -391,7 +391,7 @@ export function buildRoutePickerPopoverHtml(opts: {
         <button type="button" class="route-picker-opt ${sel ? "selected" : ""}" data-route-pick-value="${escapeHtml(autoVal)}" ${autoDisabled ? "disabled" : ""}>
           <span class="route-picker-opt-check">${sel ? "✓" : ""}</span>
           <span class="route-picker-opt-label">${escapeHtml(autoLabel)}</span>
-          ${autoDisabled ? `<span class="route-lat fail">${tHtml("仅桌面端")}</span>` : bestLat ? formatLatencyBadgeHtml(bestLat, isTesting && !progress, "") : isTesting ? formatLatencyBadgeHtml(undefined, true) : ""}
+          ${autoDisabled ? `<span class="route-lat fail">${mobile ? tHtml("仅桌面端") : tHtml("不可用")}</span>` : bestLat ? formatLatencyBadgeHtml(bestLat, isTesting && !progress, "") : isTesting ? formatLatencyBadgeHtml(undefined, true) : ""}
         </button>
       `);
     }

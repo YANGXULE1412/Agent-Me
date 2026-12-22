@@ -355,7 +355,7 @@ export function renderPoolsPanel(params: PoolsPanelParams): string {
               ${filteredPools
                 .map((pool) => {
                   const bound = boundCountByPool.get(pool.id) ?? [];
-                  const subCount = (pool.subscriptionNodes ?? []).filter((n) => n.enabled).length;
+                  const subCount = (pool.subscriptionNodes ?? []).filter((n) => n.enabled && !n.unsupported).length;
                   const totalNodes = pool.proxies.length + subCount;
                   const isSpeedTesting = testingPoolId === pool.id;
                   const isRefreshingSub = refreshingSubPoolId === pool.id;
@@ -365,7 +365,7 @@ export function renderPoolsPanel(params: PoolsPanelParams): string {
                         <span class="wx-pool-name">${escapeHtml(pool.name)}</span>
                         <span class="wx-brand-tag">${totalNodes}</span>
                         <div class="wx-pool-card-ops">
-                          <button class="wx-pool-icon-btn ${isSpeedTesting ? "spinning" : ""}" data-pool-speedtest="${escapeHtml(pool.id)}" title="${tHtml("一键测速并按延迟排序")}" type="button" ${isSpeedTesting || (mobile && !pool.proxies.length) ? "disabled" : ""}>${ICON_GAUGE}</button>
+                          <button class="wx-pool-icon-btn ${isSpeedTesting ? "spinning" : ""}" data-pool-speedtest="${escapeHtml(pool.id)}" title="${tHtml("一键测速并按延迟排序")}" type="button" ${isSpeedTesting || !totalNodes || (mobile && !pool.proxies.length) ? "disabled" : ""}>${ICON_GAUGE}</button>
                           ${
                             !mobile && pool.subscriptionUrl
                               ? `<button class="wx-pool-icon-btn ${isRefreshingSub ? "spinning" : ""}" data-pool-refresh-sub="${escapeHtml(pool.id)}" title="${tHtml("一键刷新订阅节点")}" type="button" ${isRefreshingSub ? "disabled" : ""}>${ICON_REFRESH}</button>`
