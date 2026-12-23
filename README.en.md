@@ -1,6 +1,10 @@
-# Agent Me
+<p align="center">
+  <img src="website/assets/agentme-app.png" width="96" height="96" alt="Agent Me app icon">
+</p>
 
-[简体中文](README.md) | **English**
+<h1 align="center">Agent Me</h1>
+
+<p align="center"><a href="README.md">简体中文</a> | <strong>English</strong></p>
 
 Cross-platform (macOS / Windows / Android / iOS) multi-account AI isolation cockpit, always-live session workbench, and multi-agent collaboration suite built with Tauri 2. Installed app name: **AgentMe** ([YANGXULE1412/Agent-Me](https://github.com/YANGXULE1412/Agent-Me)).
 

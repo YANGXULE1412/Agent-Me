@@ -1,6 +1,10 @@
-# Agent Me
+<p align="center">
+  <img src="website/assets/agentme-app.png" width="96" height="96" alt="Agent Me 应用图标">
+</p>
 
-**简体中文** | [English](README.en.md)
+<h1 align="center">Agent Me</h1>
+
+<p align="center"><strong>简体中文</strong> | <a href="README.en.md">English</a></p>
 
 基于 Tauri 2 构建的跨平台（macOS / Windows / Android / iOS）多 AI 账号隔离工作台、实时无感保活与多智能体协同平台。安装后应用名称为 **AgentMe**（仓库：**[YANGXULE1412/Agent-Me](https://github.com/YANGXULE1412/Agent-Me)**）。
 
