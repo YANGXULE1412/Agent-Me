@@ -4,7 +4,17 @@
 
 基于 Tauri 2 构建的跨平台（macOS / Windows / Android / iOS）多 AI 账号隔离工作台、实时无感保活与多智能体协同平台。安装后应用名称为 **AgentMe**（仓库：**[YANGXULE1412/Agent-Me](https://github.com/YANGXULE1412/Agent-Me)**）。
 
----
+## 界面预览
+
+[![macOS 上的 Muse 工作台，左侧显示账号和剩余额度，中间为对话，右侧为定时任务](docs/screenshots/agentme-macos-workspace.png)](docs/screenshots/agentme-macos-workspace.png)
+
+<p align="center">
+  <a href="docs/screenshots/desktop-group-chat.png"><img src="docs/screenshots/desktop-group-chat.png" width="61%" alt="桌面端多模型群聊，四位成员共同评审技术方案"></a>
+  <a href="docs/screenshots/android-muse-accounts.png"><img src="docs/screenshots/android-muse-accounts.png" width="18%" alt="Android 端 Muse 账号列表和额度"></a>
+  <a href="docs/screenshots/android-muse-chat.png"><img src="docs/screenshots/android-muse-chat.png" width="18%" alt="Android 端 Muse 对话界面"></a>
+</p>
+
+<p align="center"><sub>macOS 工作台 · 多模型群聊 · Android 账号与对话</sub></p>
 
 ## 核心特性
 
