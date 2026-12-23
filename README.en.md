@@ -8,14 +8,6 @@ Cross-platform (macOS / Windows / Android / iOS) multi-account AI isolation cock
 
 [![Muse on macOS with account quotas on the left, chat in the center, and scheduled tasks on the right](docs/screenshots/agentme-macos-workspace.png)](docs/screenshots/agentme-macos-workspace.png)
 
-<p align="center">
-  <a href="docs/screenshots/desktop-group-chat.png"><img src="docs/screenshots/desktop-group-chat.png" width="61%" alt="Four AI agents reviewing a technical proposal in a desktop group chat"></a>
-  <a href="docs/screenshots/android-muse-accounts.png"><img src="docs/screenshots/android-muse-accounts.png" width="18%" alt="Muse accounts and remaining quotas on Android"></a>
-  <a href="docs/screenshots/android-muse-chat.png"><img src="docs/screenshots/android-muse-chat.png" width="18%" alt="Muse chat on Android"></a>
-</p>
-
-<p align="center"><sub>macOS workspace · Multi-agent group chat · Android accounts and chat</sub></p>
-
 ## Key Features
 
 - **Modern Cockpit UI & Left-Rail Collector** supports light and dark themes, collapsible sidebar and list columns, and SVG rings showing remaining quota. The **Platform Collector** lets you choose which AI platforms stay pinned on the left rail.
