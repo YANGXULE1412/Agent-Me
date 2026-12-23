@@ -62,3 +62,10 @@ npm run tauri -- build --config src-tauri/tauri.desktop.conf.json
 - Agent Me builds on [ldjx7/multi-agent-account-manager](https://github.com/ldjx7/multi-agent-account-manager).
 - The native protocol integration draws on [qybaihe/botark](https://github.com/qybaihe/botark), and proxy pool routing draws on [Resinat/Resin](https://github.com/Resinat/Resin).
 - Licensed under [Apache-2.0](LICENSE).
+
+## Agent Me Feedback Group
+
+<p align="center">Scan the code with QQ to join the group, report bugs, or suggest features.</p>
+<p align="center">
+  <a href="docs/agentme-qq-feedback.jpg"><img src="docs/agentme-qq-feedback.jpg" width="320" alt="QR code to join the Agent Me feedback group on QQ"></a>
+</p>

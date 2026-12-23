@@ -152,3 +152,10 @@ Windows 检查更新时若白块只覆盖账号网页区域，检查 `webview_li
 - 基于 [ldjx7/multi-agent-account-manager](https://github.com/ldjx7/multi-agent-account-manager) 演进重构。
 - 原生协议直连思路参考 [qybaihe/botark](https://github.com/qybaihe/botark)，代理池粘性会话分流参考 [Resinat/Resin](https://github.com/Resinat/Resin)。
 - 本项目基于 [Apache-2.0](LICENSE) 协议开源。
+
+## Agent Me 建议群
+
+<p align="center">欢迎用 QQ 扫码入群，分享使用体验、反馈问题或提出功能建议。</p>
+<p align="center">
+  <a href="docs/agentme-qq-feedback.jpg"><img src="docs/agentme-qq-feedback.jpg" width="320" alt="Agent Me 建议群的 QQ 入群二维码"></a>
+</p>
