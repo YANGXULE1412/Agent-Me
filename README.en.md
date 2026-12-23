@@ -8,7 +8,7 @@ Cross-platform (macOS / Windows / Android / iOS) multi-account AI isolation cock
 
 ## Key Features
 
-- **Modern Cockpit UI & Left-Rail Collector**: Light/Dark themes inspired by `cockpit-tools`, collapsible sidebar & list columns, SVG circular remaining-quota orbs, and a compact **Platform Collector** popover letting you check/uncheck which AI platforms stay pinned on the left rail.
+- **Modern Cockpit UI & Left-Rail Collector** supports light and dark themes, collapsible sidebar and list columns, and SVG rings showing remaining quota. The **Platform Collector** lets you choose which AI platforms stay pinned on the left rail.
 - **Native Account Isolation & Multi-Provider Support**: Dedicated `WKWebsiteDataStore` / WebView2 `UserDataFolder` / Android `MULTI_PROFILE` isolation for **Muse**, **Hark**, **Hey Momo**, **Cue**, **Xiaodou**, **ChatGPT Dot**, plus OpenAI-compatible APIs, local CLI agents, and custom websites.
 - **Zero-Wait Live Deck Keep-Alive**:
   - Background warm WebViews stay rendered at real viewport dimensions behind the active layer (`Live Deck`) instead of calling `.hide()` or tearing down GPU frames.
@@ -53,5 +53,6 @@ npm run tauri -- build --config src-tauri/tauri.desktop.conf.json
 
 ## Acknowledgements & License
 
-- UI inspirations from [jlcodes99/cockpit-tools](https://github.com/jlcodes99/cockpit-tools); protocol & proxy pool references from [qybaihe/botark](https://github.com/qybaihe/botark) and [Resinat/Resin](https://github.com/Resinat/Resin).
+- Agent Me builds on [ldjx7/multi-agent-account-manager](https://github.com/ldjx7/multi-agent-account-manager).
+- The native protocol integration draws on [qybaihe/botark](https://github.com/qybaihe/botark), and proxy pool routing draws on [Resinat/Resin](https://github.com/Resinat/Resin).
 - Licensed under [Apache-2.0](LICENSE).

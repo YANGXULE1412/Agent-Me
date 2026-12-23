@@ -9,7 +9,7 @@
 ## 核心特性
 
 ### 1. 现代桌面工作台与左侧平台收纳
-- **轻量简洁双主题 UI**：参考 cockpit-tools 视觉规范重塑亮色/暗色主题；支持顶部独立折叠 **「导航」/「列表」** 边栏及拖拽宽度自适应。
+- **轻量简洁双主题 UI** 支持亮色和暗色主题。可在顶部独立折叠 **「导航」** 和 **「列表」** 边栏，也可拖拽调整宽度。
 - **左侧平台收纳器**：支持在左侧导航栏点击 **「平台」** 弹出勾选面板，自由决定哪些 AI 平台（Muse、Hark、Hey Momo、Cue、小豆、ChatGPT Dot 及自定义站点）固定在左侧栏，未固定的平台也可在面板中点击直达。
 - **球形剩余额度进度条**：账号卡片、顶部标题栏与右侧详情抽屉均采用 SVG 环形进度条直观展示剩余额度与重置倒计时；悬浮弹出完整额度、额外额度与 Credits 详情卡。
 - **支持全平台接入**：
@@ -143,7 +143,6 @@ Windows 检查更新时若白块只覆盖账号网页区域，检查 `webview_li
 
 ## 参考与致谢
 
-- 基于 [YANGXULE1412/multi-agent-account-manager](https://github.com/YANGXULE1412/Agent-Me)（原上游项目架构与协议实现）演进重构。
-- 界面与配色参考 [jlcodes99/cockpit-tools](https://github.com/jlcodes99/cockpit-tools)。
+- 基于 [ldjx7/multi-agent-account-manager](https://github.com/ldjx7/multi-agent-account-manager) 演进重构。
 - 原生协议直连思路参考 [qybaihe/botark](https://github.com/qybaihe/botark)，代理池粘性会话分流参考 [Resinat/Resin](https://github.com/Resinat/Resin)。
 - 本项目基于 [Apache-2.0](LICENSE) 协议开源。
