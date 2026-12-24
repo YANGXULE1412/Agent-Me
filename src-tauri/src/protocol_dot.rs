@@ -249,6 +249,18 @@ async fn backend_api_json(
   path: &str,
   body: Option<Value>,
 ) -> ProtocolOutcome<Value> {
+  backend_api_json_with_retry(client, proxy_url, session, method, path, body, true).await
+}
+
+async fn backend_api_json_with_retry(
+  client: &reqwest::Client,
+  proxy_url: Option<&Url>,
+  session: &DotSessionInfo,
+  method: reqwest::Method,
+  path: &str,
+  body: Option<Value>,
+  allow_retry: bool,
+) -> ProtocolOutcome<Value> {
   let url = format!("{DOT_BACKEND_API_BASE}{path}");
   let send_with = |cli: &reqwest::Client| {
     let mut req = cli
@@ -267,7 +279,7 @@ async fn backend_api_json(
         || first_err.is_request()
         || first_err.is_timeout()
         || first_err.is_body();
-      if is_transport {
+      if allow_retry && is_transport {
         crate::protocol_client::evict_protocol_http_client(proxy_url);
         if let Ok(fresh_cli) =
           crate::protocol_client::build_fresh_protocol_http_client(proxy_url, 30)
@@ -881,6 +893,7 @@ pub fn extract_room_dot_reply(
   }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn send_and_receive_via_messaging_room(
   client: &reqwest::Client,
   proxy_url: Option<&Url>,
@@ -889,6 +902,7 @@ async fn send_and_receive_via_messaging_room(
   room_id: &str,
   prompt: &str,
   progress_tx: Option<&tokio::sync::mpsc::UnboundedSender<String>>,
+  confirmed: bool,
 ) -> ProtocolOutcome<ProtocolReply> {
   let canonical_url = format!("https://chatgpt.com/dots/{dot_id}");
   let room_info = match fetch_room_info(client, proxy_url, session, room_id).await {
@@ -899,7 +913,7 @@ async fn send_and_receive_via_messaging_room(
   };
 
   let req_id = Uuid::new_v4().to_string();
-  let send_val = match backend_api_json(
+  let send_val = match backend_api_json_with_retry(
     client,
     proxy_url,
     session,
@@ -911,6 +925,7 @@ async fn send_and_receive_via_messaging_room(
       "idempotency_token": req_id,
       "timezone_offset_min": -480,
     })),
+    !confirmed,
   )
   .await
   {
@@ -921,6 +936,9 @@ async fn send_and_receive_via_messaging_room(
   };
 
   let sent_msg_id = non_empty_str(send_val.get("id"));
+  if confirmed && sent_msg_id.is_none() {
+    return ProtocolOutcome::FallbackWebView("Dot 未返回消息编号，请核对原会话".to_string());
+  }
   let started = Instant::now();
   let total_limit = Duration::from_secs(180);
   let mut last_pushed = String::new();
@@ -964,7 +982,7 @@ async fn send_and_receive_via_messaging_room(
       ProtocolOutcome::NeedsApproval { .. } => unreachable!(),
     };
 
-    if items.is_empty() && sent_msg_id.is_some() {
+    if !confirmed && items.is_empty() && sent_msg_id.is_some() {
       if let ProtocolOutcome::Ok(v) = backend_api_json(
         client,
         proxy_url,
@@ -2656,6 +2674,7 @@ async fn send_and_stream_with_session(
           &room_id,
           prompt,
           progress_tx.as_ref(),
+          false,
         )
         .await;
         match room_reply {
@@ -2710,6 +2729,36 @@ async fn send_and_stream_with_session(
       .await;
     }
   }
+}
+
+/// An uncertain room POST cannot be replayed over another transport. A confirmed
+/// task also cannot create a new Dot, resume a paused one or read older answers.
+pub(crate) async fn send_confirmed_once(
+  profile_dir: &Path,
+  proxy_url: Option<&Url>,
+  cookie_header: &str,
+  prompt: &str,
+) -> ProtocolOutcome<ProtocolReply> {
+  let session = match resolve_session_info(profile_dir, proxy_url, cookie_header).await {
+    ProtocolOutcome::Ok(s) => s,
+    ProtocolOutcome::NeedsAuth(m) => return ProtocolOutcome::NeedsAuth(m),
+    ProtocolOutcome::FallbackWebView(m) => return ProtocolOutcome::FallbackWebView(m),
+    ProtocolOutcome::NeedsApproval { .. } => unreachable!(),
+  };
+  let client = match build_protocol_http_client(proxy_url, 240) {
+    Ok(c) => c,
+    Err(e) => return ProtocolOutcome::FallbackWebView(e),
+  };
+  let ProtocolOutcome::Ok(profiles) = fetch_dot_profiles(&client, proxy_url, &session).await else {
+    return ProtocolOutcome::FallbackWebView("无法确认 Dot 助手状态".into());
+  };
+  let Some(dot) = select_dot_profile(&profiles, None).filter(|p| !p.is_paused) else {
+    return ProtocolOutcome::FallbackWebView("未找到可用的 Dot 助手".into());
+  };
+  let Some(room) = dot.messaging_room_id else {
+    return ProtocolOutcome::FallbackWebView("请先在 Dot 建立会话".into());
+  };
+  send_and_receive_via_messaging_room(&client, proxy_url, &session, &dot.id, &room, prompt, None, true).await
 }
 
 pub async fn send_and_stream_reply_with_profile(

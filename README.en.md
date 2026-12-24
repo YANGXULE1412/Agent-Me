@@ -22,7 +22,13 @@ Cross-platform (macOS / Windows / Android / iOS) multi-account AI isolation cock
   - Backed by an AES-256-GCM **Encrypted Cookie Vault** for persistent keep-alive across sleep/wake and restarts.
 - **Momo sign-in on desktop** opens the official Momo site in your system browser when you choose Google. Browser sign-in does not transfer to the embedded page. Use a verification code sent to your linked email or phone to sign in there.
 - **Clash Discovery, Proxy Pools & Per-Account Nodes**: Auto-detect local Clash Verge / Mihomo / ClashX setups or import subscription URLs, test node latency, and bind independent proxy nodes and timezones per account. Desktop builds use [Mihomo](src-tauri/notices/mihomo.txt) first for supported routes and latency checks, including compatible VLESS over XHTTP. Xray starts only for XHTTP configurations that require it. Unsupported nodes are excluded from automatic selection. A pinned node that cannot run returns an error without switching to a direct connection. Results appear as nodes finish. When bypassing an active TUN via a physical interface, Mihomo uses 223.5.5.5 and 119.29.29.29 for the affected node hostnames to avoid dialing virtual addresses.
-- **Multi-AI Group Chat, Notebook & IM Channels**: Parallel, Review, A2A Relay, and Commander orchestration modes; shared Global Markdown Notebook; WeChat iLink (QR) & QQ Bot bridges.
+- VLESS imports preserve the subscription’s `reality-opts.support-x25519mlkem768` setting. When absent, it defaults to enabled only for TCP with REALITY and Vision. Refresh older imports to recover an explicit off setting.
+- **Automatic routing** checks the account’s target service, recent success rate and average latency. Healthy connections remain in place. Fixed routes and rotating pools keep their existing behavior.
+- **Temporary teams** let the current assistant delegate a task to confirmed participants. Inspect the result in the original native topic or the account’s web task panel. Keep the team as a group only when needed.
+- **Documents and media** support local DOCX, XLSX and text PDF previews. Check the recipient list and each delivery format before sending. Original documents include hidden content. Mobile devices can save cached images and videos to Photos or a user-selected destination on older Android versions.
+- **Muse Network** opens the official page or invitation under the selected account. Joining and permissions stay on the official site.
+- **Group chat** supports Parallel, Review, A2A Relay and Commander modes. The shared Markdown notebook and WeChat iLink and QQ Bot bridges remain available.
+- **Local tools in desktop development builds** start disabled. Authorize a trusted MCP client for one Hark or Xiaodou account for 15 minutes. Hark may use existing conversation context. Desktop control has a separate switch and currently supports running apps and temporary drafts. Stop it from the tray or press `Cmd/Ctrl + Alt + Shift + F12`.
 - **Chrome Browser Companion**: One-click launch local Chrome with auto-paired extension (`browser-extension/`) and **One-Click Chrome Cookie Import** right inside AgentMe.
 - **Automation, Failover & In-App 7-Day Metrics**: Customizable low-quota alerts (`10%` default) with automatic standby failover, per-account **Scheduled Tasks** (daily or interval), and an in-app **7-Day Call & Latency Ranking** tab.
 - **Multi-Source In-App Updater**: Checks `GitHub Releases`, `GitHub Raw` (`updates/latest.json`), `jsDelivr CDN`, and `GitHub Latest API` with HTTPS host validation and SHA-256 verification.
@@ -54,6 +60,8 @@ node scripts/fetch-xray.mjs
 npm run tauri -- dev
 npm run tauri -- build --config src-tauri/tauri.desktop.conf.json
 ```
+
+See the [local regression checks](README.md#本地性能回归) for the synthetic routing, collaboration, permission and WebKit tests. Run `node scripts/benchmark-storage.mjs` with Node 22.13+ to compare whole-file JSON, paged JSON and SQLite with synthetic accounts and messages. The app retains its JSON store.
 
 ---
 

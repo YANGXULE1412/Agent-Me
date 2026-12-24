@@ -60,6 +60,8 @@ internal object RecentAccountPages : ComponentCallbacks2 {
     }
 
     private fun isReusable(view: WebView, spec: AndroidAccountSessionSpec): Boolean {
+        // A requested invite must navigate even when this account already has a warm chat.
+        if (spec.providerId == "muse" && spec.entryUrl != "https://muse.ai/") return false
         val uri = view.url?.let(Uri::parse) ?: return false
         val entryHost = Uri.parse(spec.entryUrl).host ?: return false
         return AccountSessionCoordinator.hostMatchesAllowed(uri, listOf(entryHost)) &&

@@ -19,7 +19,7 @@ export function isSafeExternalHttpUrl(raw: string): boolean {
   return /^https?:\/\//i.test(raw.trim());
 }
 
-export function base64ToUint8Array(dataBase64: string): Uint8Array {
+export function base64ToUint8Array(dataBase64: string): Uint8Array<ArrayBuffer> {
   const binStr = atob(dataBase64);
   const bytes = new Uint8Array(binStr.length);
   for (let i = 0; i < binStr.length; i += 1) {
@@ -275,12 +275,14 @@ export function mediaFileExtBadge(item: { name?: string | null; url: string; mim
 }
 
 export function isMediaPreviewableDoc(item: {
+  localPath?: string | null;
   textPreview?: string | null;
   mimeType?: string | null;
   name?: string | null;
   url: string;
 }): boolean {
   if (item.textPreview) return true;
+  if (/\.(docx|xlsx)$/i.test(item.name ?? "")) return Boolean(item.localPath);
   const mime = (item.mimeType || "").toLowerCase();
   if (
     mime.startsWith("text/") ||
@@ -292,10 +294,8 @@ export function isMediaPreviewableDoc(item: {
   ) {
     return true;
   }
-  const probe = `${item.name || ""} ${item.url.split(/[?#]/)[0] || ""}`.toLowerCase();
-  return /\.(txt|md|markdown|pdf|csv|tsv|json|xml|ya?ml|log|html?|py|rs|tsx?|jsx?|css|sql|sh|toml|ini|conf)$/.test(
-    probe
-  );
+  const readable = /\.(txt|md|markdown|pdf|csv|tsv|json|xml|ya?ml|log|html?|py|rs|tsx?|jsx?|css|sql|sh|toml|ini|conf)$/i;
+  return readable.test(item.name?.trim() ?? "") || readable.test(item.url.split(/[?#]/)[0]);
 }
 
 export function renderMessageMediaHtml(
@@ -307,7 +307,8 @@ export function renderMessageMediaHtml(
     localPath?: string | null;
     textPreview?: string | null;
     sizeBytes?: number | null;
-  }>
+  }>,
+  mobile = false
 ): string {
   if (!mediaItems || mediaItems.length === 0) return "";
   const cards = mediaItems
@@ -346,7 +347,7 @@ export function renderMessageMediaHtml(
             >${imgTag}</button>
             ${
               m.localPath
-                ? `<div class="group-media-doc-ops"><button class="mini-link-btn" data-media-save-cache="${safeCache}" data-media-save-name="${safeName}" type="button">${tHtml("保存")}</button></div>`
+                ? `<div class="group-media-doc-ops"><button class="mini-link-btn" data-media-save-cache="${safeCache}" data-media-save-name="${safeName}" data-media-kind="image" type="button">${tHtml(mobile ? "保存到相册" : "保存")}</button></div>`
                 : ""
             }
           </div>
@@ -359,9 +360,10 @@ export function renderMessageMediaHtml(
           : `src="${safeUrl}"`;
         return `
           <div class="group-media-video-wrap">
-            <video class="group-media-video" ${srcAttr} controls preload="metadata"></video>
+            <video class="group-media-video" ${srcAttr} controls playsinline preload="metadata"></video>
             <div class="group-media-doc-ops">
-              ${m.localPath ? `<button class="mini-btn" data-media-save-cache="${safeCache}" data-media-save-name="${safeName}" type="button">${tHtml("保存到下载")}</button>` : ""}
+              ${m.localPath && mobile ? `<button class="mini-btn" type="button" data-media-preview-btn="1" data-media-kind="video" data-media-cache="${safeCache}" data-media-mime="${safeMime}" data-media-name="${safeName}">${tHtml("预览")}</button>` : ""}
+              ${m.localPath ? `<button class="mini-btn" data-media-save-cache="${safeCache}" data-media-save-name="${safeName}" data-media-kind="video" type="button">${tHtml(mobile ? "保存到相册" : "保存到下载")}</button>` : ""}
               ${!m.localPath && isSafeExternalHttpUrl(m.url) ? `<a class="mini-btn" href="${safeUrl}" target="_blank" rel="noopener noreferrer">${tHtml("打开链接")}</a>` : ""}
             </div>
           </div>
@@ -375,7 +377,7 @@ export function renderMessageMediaHtml(
         return `
           <div class="group-media-audio-wrap">
             <audio class="group-media-audio" ${srcAttr} controls preload="metadata"></audio>
-            ${m.localPath ? `<button class="mini-btn" data-media-save-cache="${safeCache}" data-media-save-name="${safeName}" type="button">${tHtml("保存")}</button>` : ""}
+            ${m.localPath && !mobile ? `<button class="mini-btn" data-media-save-cache="${safeCache}" data-media-save-name="${safeName}" type="button">${tHtml("保存")}</button>` : ""}
           </div>
         `;
       }
@@ -403,7 +405,7 @@ export function renderMessageMediaHtml(
                 : ""
             }
             ${
-              m.localPath
+              m.localPath && !mobile
                 ? `<button class="mini-btn" type="button" data-media-save-cache="${safeCache}" data-media-save-name="${safeName}">${tHtml("保存")}</button>`
                 : ""
             }

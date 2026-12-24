@@ -31,6 +31,34 @@
     }
   }
 
+  #[tokio::test]
+  async fn muse_network_rechecks_selected_identity_and_refuses_broken_bindings() {
+    let mgr = SessionManager::new(std::env::temp_dir().join(format!("agentme-network-{}", Uuid::new_v4())));
+    let mut state = mgr.inner.lock().await;
+    let account = |id: &str| {
+      let mut a = make_test_account(ProviderId::muse(), id, "same name");
+      a.auth_state = AuthState::Authenticated;
+      a
+    };
+    let a = AccountKey { provider_id: ProviderId::muse(), uuid: Uuid::new_v4().to_string() };
+    let b = AccountKey { provider_id: ProviderId::muse(), uuid: Uuid::new_v4().to_string() };
+    state.store.accounts = vec![account(&a.uuid), account(&b.uuid)];
+    state.store.last_committed = Some(a.clone());
+    state.store.accounts[1].proxy_pool_id = Some("missing".to_owned());
+    let selected = muse_network::selected_account(&state, &b).unwrap();
+    assert_eq!(selected.uuid, b.uuid);
+    assert!(SessionManager::resolve_account_effective_proxy_strict(&state.store, selected).is_err());
+    state.store.accounts[1].cookie_expires_at_ms = Some(1);
+    assert!(muse_network::selected_account(&state, &b).is_err());
+    state.store.accounts[1].cookie_expires_at_ms = None;
+    state.store.pending_cleanup.push(b.clone());
+    assert!(muse_network::selected_account(&state, &b).is_err());
+    state.store.pending_cleanup.clear();
+    state.store.accounts[1].auth_state = AuthState::LoggedOut;
+    assert!(muse_network::selected_account(&state, &b).is_err());
+    assert_eq!(state.store.last_committed, Some(a));
+  }
+
   fn seed_account_history(locked: &mut InnerState, accounts: usize, messages: usize) {
     locked.store.accounts = (0..accounts).map(|i| {
       let mut acc = make_test_account(ProviderId::muse(), &format!("account-{i}"), "test");
@@ -437,6 +465,7 @@
       group_chats: Default::default(),
       external_agents: Vec::new(),
       cue_direct_chats: Default::default(),
+      local_team_tasks: Default::default(),
       proxy_pools: Vec::new(),
       custom_providers: Vec::new(),
       prompt_templates: Vec::new(),
@@ -535,6 +564,7 @@
       group_chats: Default::default(),
       external_agents: Vec::new(),
       cue_direct_chats: Default::default(),
+      local_team_tasks: Default::default(),
       proxy_pools: Vec::new(),
       custom_providers: Vec::new(),
       prompt_templates: Vec::new(),
@@ -813,6 +843,7 @@
       group_chats: vec![group].into(),
       external_agents: Vec::new(),
       cue_direct_chats: Default::default(),
+      local_team_tasks: Default::default(),
       proxy_pools: Vec::new(),
       custom_providers: Vec::new(),
       prompt_templates: Vec::new(),
@@ -1735,6 +1766,7 @@
       }].into(),
       external_agents: Vec::new(),
       cue_direct_chats: Default::default(),
+      local_team_tasks: Default::default(),
       proxy_pools: Vec::new(),
       custom_providers: Vec::new(),
       prompt_templates: Vec::new(),
@@ -1763,6 +1795,7 @@
         input_ready_flag: Arc::new(AtomicBool::new(true)),
         staged_painted: true,
         navigation_reached: true,
+        initial_proxy_load: Default::default(),
         load_gen: Arc::new(AtomicU64::new(1)),
         last_url: None,
         captured_identity_hint: None,
@@ -1903,6 +1936,7 @@
       group_chats: Default::default(),
       external_agents: Vec::new(),
       cue_direct_chats: Default::default(),
+      local_team_tasks: Default::default(),
       proxy_pools: Vec::new(),
       custom_providers: Vec::new(),
       prompt_templates: Vec::new(),
@@ -1931,6 +1965,7 @@
         input_ready_flag: Arc::new(AtomicBool::new(true)),
         staged_painted: true,
         navigation_reached: true,
+        initial_proxy_load: Default::default(),
         load_gen: Arc::new(AtomicU64::new(1)),
         last_url: None,
         captured_identity_hint: None,
@@ -2130,6 +2165,7 @@
       group_chats: Default::default(),
       external_agents: Vec::new(),
       cue_direct_chats: Default::default(),
+      local_team_tasks: Default::default(),
       proxy_pools: Vec::new(),
       custom_providers: Vec::new(),
       prompt_templates: Vec::new(),
@@ -2158,6 +2194,7 @@
         input_ready_flag: Arc::new(AtomicBool::new(true)),
         staged_painted: true,
         navigation_reached: true,
+        initial_proxy_load: Default::default(),
         load_gen: Arc::new(AtomicU64::new(1)),
         last_url: None,
         captured_identity_hint: None,
@@ -2647,6 +2684,7 @@
       group_chats: Default::default(),
       external_agents: Vec::new(),
       cue_direct_chats: Default::default(),
+      local_team_tasks: Default::default(),
       proxy_pools: Vec::new(),
       custom_providers: Vec::new(),
       prompt_templates: Vec::new(),
@@ -3144,6 +3182,7 @@
         group_chats: Default::default(),
         external_agents: Vec::new(),
         cue_direct_chats: Default::default(),
+        local_team_tasks: Default::default(),
         custom_providers: Vec::new(),
         prompt_templates: Vec::new(),
         notes: Vec::new(),
@@ -3218,6 +3257,17 @@
     assert!(!ready.ready_before_finish(&start, None));
     assert!(!ready.ready_before_finish(&start, Some(&other)));
     assert!(ready.ready_before_finish(&start, Some(&start)));
+  }
+
+  #[test]
+  fn album_rejects_paths_and_non_media_even_if_renamed() {
+    for name in ["../x.jpg", "/x.png", "a\\b.mp4", ".hidden", ""] {
+      assert!(SessionManager::validate_media_cache_filename(name).is_err());
+    }
+    assert_eq!(SessionManager::album_media_type(b"%PDF-1.5"), None);
+    assert_eq!(SessionManager::album_media_type(b"\0\0\0\x18ftypM4A "), None);
+    assert_eq!(SessionManager::album_media_type(b"\xff\xd8\xff"), Some(("image/jpeg", "jpg")));
+    assert_eq!(SessionManager::album_media_type(b"\0\0\0\x18ftypisom"), Some(("video/mp4", "mp4")));
   }
 
   #[test]
@@ -3364,6 +3414,7 @@
         group_chats: Default::default(),
         external_agents: Vec::new(),
         cue_direct_chats: Default::default(),
+        local_team_tasks: Default::default(),
         custom_providers: Vec::new(),
         prompt_templates: Vec::new(),
         notes: Vec::new(),
@@ -3778,6 +3829,7 @@
       group_chats: Default::default(),
       external_agents: Vec::new(),
       cue_direct_chats: Default::default(),
+      local_team_tasks: Default::default(),
       custom_providers: Vec::new(),
       prompt_templates: Vec::new(),
       notes: Vec::new(),
@@ -3831,6 +3883,7 @@
       group_chats: Default::default(),
       external_agents: Vec::new(),
       cue_direct_chats: Default::default(),
+      local_team_tasks: Default::default(),
       custom_providers: Vec::new(),
       prompt_templates: Vec::new(),
       notes: Vec::new(),

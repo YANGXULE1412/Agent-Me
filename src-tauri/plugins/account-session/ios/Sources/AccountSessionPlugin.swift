@@ -1,5 +1,6 @@
 import AuthenticationServices
 import Foundation
+import Photos
 import Tauri
 import UIKit
 import WebKit
@@ -112,6 +113,12 @@ private struct ExportedCookieItem: Encodable {
 
 private struct ExportProfileCookiesResult: Encodable {
   let cookies: [ExportedCookieItem]
+}
+
+private struct SaveMediaArgs: Decodable {
+  let path: String
+  let mime: String
+  let filename: String
 }
 
 private struct OpenExternalUrlArgs: Decodable {
@@ -845,6 +852,40 @@ public class AccountSessionPlugin: Plugin {
         "导出 Cookie 失败: \(error.localizedDescription)",
         "Failed to export cookies: \(error.localizedDescription)"
       ))
+    }
+  }
+
+  @objc public func saveMediaToAlbum(_ invoke: Invoke) {
+    guard let args = try? invoke.parseArgs(SaveMediaArgs.self),
+          Bundle.main.object(forInfoDictionaryKey: "NSPhotoLibraryAddUsageDescription") != nil else {
+      invoke.reject(AccountSessionLanguage.text("当前版本没有相册写入权限", "Saving to Photos is not configured"))
+      return
+    }
+    let file = URL(fileURLWithPath: args.path).resolvingSymlinksInPath()
+    guard file.deletingLastPathComponent().lastPathComponent == "media_cache",
+          FileManager.default.isReadableFile(atPath: file.path) else {
+      invoke.reject(AccountSessionLanguage.text("找不到缓存文件", "Cached file is unavailable"))
+      return
+    }
+    DispatchQueue.main.async {
+      PHPhotoLibrary.requestAuthorization(for: .addOnly) { status in
+        guard status == .authorized else {
+          invoke.reject(AccountSessionLanguage.text("请在系统设置中允许添加到相册", "Allow adding photos in Settings"))
+          return
+        }
+        PHPhotoLibrary.shared().performChanges({
+          let options = PHAssetResourceCreationOptions()
+          options.originalFilename = args.filename
+          let type: PHAssetResourceType = args.mime.hasPrefix("video/") ? .video : .photo
+          PHAssetCreationRequest.forAsset().addResource(with: type, fileURL: file, options: options)
+        }) { ok, _ in
+          if ok {
+            invoke.resolve(["album": true])
+          } else {
+            invoke.reject(AccountSessionLanguage.text("保存失败，请检查文件格式和可用空间", "Could not save. Check the file and free space."))
+          }
+        }
+      }
     }
   }
 

@@ -31,13 +31,19 @@ export function canRestoreRoute(state: ManagerSnapshot, previous: RouteChoice): 
 }
 
 export function sameAccountRoute(a: AccountRecord, b: AccountRecord): boolean {
-  return a.proxyPoolId === b.proxyPoolId && a.proxyPoolNodeId === b.proxyPoolNodeId &&
+  return a.uuid === b.uuid && a.providerId === b.providerId && a.createdAtMs === b.createdAtMs &&
+    a.proxyPoolId === b.proxyPoolId && a.proxyPoolNodeId === b.proxyPoolNodeId &&
     a.proxyUrl === b.proxyUrl && a.proxyViaRelay === b.proxyViaRelay &&
     a.proxySessionNonce === b.proxySessionNonce;
 }
 
 export function proxyHealthKey(providerId: string, uuid: string): string {
   return `${providerId}:${uuid}`;
+}
+
+export function poolRevision(pool: ProxyPool): string {
+  return [pool.updatedAtMs ?? 0, pool.subscriptionUpdatedAtMs ?? 0,
+    pool.bypassTun ?? true, Boolean(pool.dynamicRotating)].join("/");
 }
 
 function sameRelay(a?: RelayProxyConfig, b?: RelayProxyConfig): boolean {
@@ -50,7 +56,7 @@ function sameRelay(a?: RelayProxyConfig, b?: RelayProxyConfig): boolean {
 export class AccountRouteChecks {
   private readonly checks = new Map<string, {
     account: AccountRecord;
-    poolUpdated?: number | null;
+    poolUpdated?: string;
     route?: AccountActiveRoute;
     manual: boolean;
   }>();
@@ -58,7 +64,7 @@ export class AccountRouteChecks {
   private pools?: ManagerSnapshot["proxyPools"];
   private routes?: ManagerSnapshot["activeRoutes"];
   private relay?: RelayProxyConfig;
-  private updates = new Map<string, number | null | undefined>();
+  private updates = new Map<string, string>();
   private nodes = new Map<string, AccountActiveRoute>();
 
   private poolUpdate(account: AccountRecord) {
@@ -71,7 +77,7 @@ export class AccountRouteChecks {
     this.relay = state.settings?.relayProxy;
     if (this.pools !== state.proxyPools) {
       this.pools = state.proxyPools;
-      this.updates = new Map(state.proxyPools?.map((pool) => [pool.id, pool.updatedAtMs || pool.subscriptionUpdatedAtMs]));
+      this.updates = new Map(state.proxyPools?.map((pool) => [pool.id, poolRevision(pool)]));
     }
     if (this.routes !== state.activeRoutes) {
       this.routes = state.activeRoutes;

@@ -4226,15 +4226,10 @@
   background: rgba(59, 130, 246, 0.14);
 }
 
-/* Viewport culling / paint skipping for off-screen rows & messages */
+/* Viewport culling for fixed-height chat list rows. */
 .wx-chat-row {
   content-visibility: auto;
   contain-intrinsic-size: auto 58px;
-}
-
-.wx-desktop .group-msg {
-  content-visibility: auto;
-  contain-intrinsic-size: auto 84px;
 }
 
 /* ================================================================

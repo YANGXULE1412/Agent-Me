@@ -111,7 +111,7 @@ impl SessionManager {
       } else {
         locked.store.proxy_pools.clone()
       };
-      let (group_chats, cue_direct_chats) = if accounts.len() < total_count {
+      let (group_chats, mut cue_direct_chats) = if accounts.len() < total_count {
         let kept_keys = accounts
           .iter()
           .map(|a| (a.provider_id.clone(), a.uuid.to_ascii_lowercase()))
@@ -153,6 +153,7 @@ impl SessionManager {
       } else {
         (locked.store.group_chats.to_vec(), locked.store.cue_direct_chats.to_vec())
       };
+      super::teamwork::exclude_local_topics(&mut cue_direct_chats, &locked.store.local_team_tasks);
       (
         accounts,
         group_chats,

@@ -1,0 +1,56 @@
+#local-controls, #local-controls .local-review {
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+  grid-template-columns: minmax(0, 1fr);
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+#local-controls .local-actions {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+
+#local-controls .modal-hint:not(.error-hint) {
+  color: var(--text-sub);
+  font-size: 12px;
+  line-height: 1.5;
+  margin-block: 4px;
+}
+
+#local-controls .modal-input {
+  min-width: 0;
+  flex: 1 1 135px;
+  padding: 6px 8px;
+  font-size: 12px;
+}
+
+#local-controls .local-review {
+  border: 1px solid var(--border);
+  background: var(--card-bg, var(--list-bg));
+  padding: 10px;
+  border-radius: 8px;
+}
+
+#local-controls pre {
+  max-height: 150px;
+  overflow: auto;
+  white-space: pre-wrap;
+  margin: 0;
+  user-select: text;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 8px;
+  unicode-bidi: plaintext;
+  font: 12px/1.5 ui-monospace, monospace;
+}
+
+#local-controls .local-stop {
+  background-color: #b42331;
+  border-color: #b42331;
+  color: #fff;
+}

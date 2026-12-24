@@ -9,6 +9,8 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{watch, RwLock};
 
+pub(crate) mod automatic;
+
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const POOL_FAILOVER_CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
 const MAX_HEADER_BYTES: usize = 32 * 1024;
@@ -98,6 +100,8 @@ pub fn hash_pool_node_index(account_uuid: &str, len: usize) -> usize {
 #[derive(Debug, Clone)]
 pub struct PoolRouteState {
   route_revision: u64,
+  selection: Option<automatic::Selection>,
+  listener_url: Option<url::Url>,
   update_seq: u64,
   pub pool_id: String,
   pub proxies: Vec<url::Url>,
@@ -125,6 +129,8 @@ impl PoolRouteState {
     };
     Self {
       route_revision: 0,
+      selection: None,
+      listener_url: None,
       update_seq: 0,
       pool_id: pool_id.to_string(),
       fail_counts: vec![0; proxies.len()],
@@ -167,6 +173,7 @@ impl PoolRouteState {
     // A previous connection may finish after a node change or a pool reorder.
     // Its index belongs to the old configuration only.
     self.route_revision = self.route_revision.wrapping_add(1);
+    self.selection = None;
     self.pool_id = pool_id.to_string();
     self.dynamic_rotating = dynamic_rotating;
     let prev_pinned_url = self.proxies.get(self.pinned_index).map(|u| u.as_str().to_string());
@@ -263,6 +270,11 @@ impl PoolRouteState {
     if self.manual_pinned && self.pinned_index < len {
       return vec![self.pinned_index];
     }
+    if let Some(selection) = &self.selection {
+      return std::iter::once(self.pinned_index)
+        .chain(selection.order.iter().copied().filter(|&idx| idx != self.pinned_index))
+        .filter(|&idx| self.cooldown_until[idx].is_none()).collect();
+    }
     let start = if self.dynamic_rotating && !self.manual_pinned && len > 1 {
       let cur = self.rr_cursor % len;
       self.rr_cursor = self.rr_cursor.wrapping_add(1);
@@ -284,6 +296,10 @@ impl PoolRouteState {
     if revision == self.route_revision && idx < self.proxies.len() {
       self.fail_counts[idx] = 0;
       self.cooldown_until[idx] = None;
+      // Retrying this request on a backup need not move a healthy session.
+      if self.selection.is_some() && idx != self.pinned_index {
+        return;
+      }
       self.last_active_url = Some(self.proxies[idx].clone());
       if !self.dynamic_rotating && !self.manual_pinned {
         self.pinned_index = idx;
@@ -293,6 +309,9 @@ impl PoolRouteState {
 
   fn enter_cooldown(&mut self, idx: usize) {
     self.cooldown_until[idx] = Some(Instant::now() + POOL_COOLDOWN);
+    if let Some(s) = &mut self.selection {
+      s.transport_failed(idx);
+    }
     if self
       .last_active_url
       .as_ref()
@@ -302,11 +321,15 @@ impl PoolRouteState {
     }
     if !self.manual_pinned && self.pinned_index == idx {
       let len = self.proxies.len();
-      if let Some(next_idx) = (1..len)
-        .map(|offset| (idx + offset) % len)
-        .find(|&cand| self.cooldown_until[cand].is_none())
-      {
+      let next = if let Some(s) = &self.selection {
+        s.order.iter().copied().find(|&i| self.cooldown_until[i].is_none())
+      } else {
+        (1..len).map(|offset| (idx + offset) % len)
+          .find(|&cand| self.cooldown_until[cand].is_none())
+      };
+      if let Some(next_idx) = next {
         self.pinned_index = next_idx;
+        self.auto_switched();
       }
     }
   }
@@ -340,18 +363,23 @@ type ChainedListenerEntry = (url::Url, Arc<RwLock<ChainedUpstreamState>>);
 static CHAINED_ACCOUNT_MAP: OnceLock<Mutex<HashMap<String, ChainedListenerEntry>>> = OnceLock::new();
 
 pub fn get_account_active_pool_proxy(account_uuid: &str) -> Option<url::Url> {
+  active_pool_route(account_uuid).map(|(url, _)| url)
+}
+
+pub(crate) fn active_pool_route(account_uuid: &str) -> Option<(url::Url, bool)> {
   let map = POOL_ACCOUNT_MAP.get()?;
   let state_arc = {
     let guard = map.lock().ok()?;
     guard.get(account_uuid).map(|(_, st, _)| Arc::clone(st))?
   };
   let guard = state_arc.try_read().ok()?;
+  let failover = guard.selection.as_ref().is_some_and(|s| s.failover);
   if let Some(ref active) = guard.last_active_url {
     if guard.proxies.iter().any(|u| u.as_str() == active.as_str()) {
-      return Some(active.clone());
+      return Some((active.clone(), failover));
     }
   }
-  guard.proxies.get(guard.pinned_index).cloned()
+  guard.proxies.get(guard.pinned_index).cloned().map(|url| (url, failover))
 }
 
 pub fn resolve_chained_account_http_proxy(
@@ -502,6 +530,17 @@ pub fn resolve_pool_http_proxy(
   preferred_index: Option<usize>,
   dynamic_rotating: bool,
 ) -> Result<url::Url, String> {
+  resolve_account_pool_http_proxy(account_uuid, pool_id, proxies, preferred_index, dynamic_rotating, None)
+}
+
+pub(crate) fn resolve_account_pool_http_proxy(
+  account_uuid: &str,
+  pool_id: &str,
+  proxies: Vec<url::Url>,
+  preferred_index: Option<usize>,
+  dynamic_rotating: bool,
+  plan: Option<automatic::Plan>,
+) -> Result<url::Url, String> {
   if proxies.is_empty() {
     return Err("代理池内没有可用节点，已阻止直连".to_string());
   }
@@ -524,6 +563,7 @@ pub fn resolve_pool_http_proxy(
             Some(preferred_index),
             dynamic_rotating,
           );
+          w.set_selection(plan);
         }
       }
       Err(_) => {
@@ -541,6 +581,7 @@ pub fn resolve_pool_http_proxy(
               Some(preferred_index),
               dynamic_rotating,
             );
+            w.set_selection(plan);
           }
         });
       }
@@ -560,13 +601,16 @@ pub fn resolve_pool_http_proxy(
     .map_err(|e| format!("生成代理池地址失败: {e}"))?;
 
   let dyn_flag = Arc::new(AtomicBool::new(dynamic_rotating));
-  let state_arc = Arc::new(RwLock::new(PoolRouteState::new(
+  let mut route = PoolRouteState::new(
     account_uuid,
     pool_id,
     proxies,
     preferred_index,
     dynamic_rotating,
-  )));
+  );
+  route.listener_url = Some(local_url.clone());
+  route.set_selection(plan);
+  let state_arc = Arc::new(RwLock::new(route));
   let listener = register_bridge_listener(std_listener)?;
   let state_for_task = Arc::clone(&state_arc);
   tauri::async_runtime::spawn(async move {
@@ -592,6 +636,7 @@ pub fn update_account_pool_route_if_present(
   proxies: Vec<url::Url>,
   preferred_index: Option<usize>,
   dynamic_rotating: bool,
+  plan: Option<automatic::Plan>,
 ) {
   let Some(map) = POOL_ACCOUNT_MAP.get() else {
     return;
@@ -620,6 +665,7 @@ pub fn update_account_pool_route_if_present(
           Some(preferred_index),
           dynamic_rotating,
         );
+        w.set_selection(plan);
       }
     }
     Err(_) => {
@@ -637,6 +683,7 @@ pub fn update_account_pool_route_if_present(
             Some(preferred_index),
             dynamic_rotating,
           );
+          w.set_selection(plan);
         }
       });
     }
@@ -697,8 +744,8 @@ pub async fn connect_proxied_tcp(
   Ok(stream)
 }
 
-pub type AccountPoolRouteUpdate = (String, String, Vec<url::Url>, Option<usize>, bool);
-type AccountPoolRouteRef<'a> = (&'a str, &'a [url::Url], Option<usize>, bool);
+pub type AccountPoolRouteUpdate = (String, String, Vec<url::Url>, Option<usize>, bool, Option<automatic::Plan>);
+type AccountPoolRouteRef<'a> = (&'a str, &'a [url::Url], Option<usize>, bool, &'a Option<automatic::Plan>);
 
 pub async fn sync_all_pool_and_account_routes_awaited(
   pool_updates: &[(String, Vec<url::Url>, bool)],
@@ -725,10 +772,10 @@ pub async fn sync_all_pool_and_account_routes_awaited(
 
   let acc_map: HashMap<&str, AccountPoolRouteRef<'_>> = account_updates
     .iter()
-    .map(|(uuid, pid, urls, pref, dyn_rot)| {
+    .map(|(uuid, pid, urls, pref, dyn_rot, plan)| {
       (
         uuid.as_str(),
-        (pid.as_str(), urls.as_slice(), *pref, *dyn_rot),
+        (pid.as_str(), urls.as_slice(), *pref, *dyn_rot, plan),
       )
     })
     .collect();
@@ -739,19 +786,20 @@ pub async fn sync_all_pool_and_account_routes_awaited(
 
   let seq = ROUTE_UPDATE_SEQ.fetch_add(1, Ordering::SeqCst);
   for (uuid, state_arc, dyn_flag) in entries {
-    if let Some((pid, urls, pref, dyn_rot)) = acc_map.get(uuid.as_str()) {
+    if let Some((pid, urls, pref, dyn_rot, plan)) = acc_map.get(uuid.as_str()) {
       let mut w = state_arc.write().await;
       if seq > w.update_seq {
         w.update_seq = seq;
         dyn_flag.store(*dyn_rot, Ordering::Relaxed);
         w.update_proxies(Some(&uuid), pid, urls.to_vec(), Some(*pref), *dyn_rot);
+        w.set_selection((*plan).clone());
       }
     } else {
       let mut w = state_arc.write().await;
       if seq > w.update_seq {
         w.update_seq = seq;
         let cur_pid = w.pool_id.clone();
-        if w.manual_pinned {
+        if w.manual_pinned || w.selection.is_some() {
           dyn_flag.store(false, Ordering::Relaxed);
           w.update_proxies(Some(&uuid), &cur_pid, Vec::new(), Some(Some(0)), false);
         } else if let Some((urls, dyn_rot)) = pool_map.get(cur_pid.as_str()) {
@@ -876,13 +924,30 @@ pub(crate) fn open_ephemeral_http_bridge(upstream: &url::Url) -> Result<Ephemera
 /// 用完即弃的调用方（协议请求、建连、客户端缓存）用这个：每次都会重新查一遍地址，
 /// 所以它们拿到的本地端口在缓存满时可以被回收。
 pub fn resolve_local_http_proxy(upstream: &url::Url) -> Result<url::Url, String> {
+  if !needs_local_bridge(upstream) {
+    return Ok(upstream.clone());
+  }
   resolve_cached_local_http_proxy(upstream, false)
 }
 
 /// 网页（WKWebView / WebView2）创建时把本地端口写进自己的代理配置，直到关闭都不会再来查，
 /// 这类端口一旦被回收，网页的所有请求都会连不上，所以永不回收。
 pub fn resolve_pinned_local_http_proxy(upstream: &url::Url) -> Result<url::Url, String> {
+  if !needs_local_bridge(upstream) {
+    return Ok(upstream.clone());
+  }
   resolve_cached_local_http_proxy(upstream, true)
+}
+
+#[cfg(any(mobile, test))]
+pub(crate) fn resolve_mobile_http_proxy(upstream: &url::Url) -> Result<url::Url, String> {
+  // Both native adapters accept loopback HTTP only, even without credentials.
+  match upstream.scheme() {
+    "http" if matches!(upstream.host_str(), Some("127.0.0.1" | "localhost")) =>
+      resolve_pinned_local_http_proxy(upstream),
+    "http" | "socks5" | "socks5h" => resolve_cached_local_http_proxy(upstream, true),
+    _ => Err("不支持的手机代理协议，已阻止直连".into()),
+  }
 }
 
 /// 缓存满时挑一个可以关掉的本地端口：没被网页占用、当前没有连接、最久没用。
@@ -895,10 +960,6 @@ fn pick_evictable_bridge(map: &HashMap<String, CachedBridge>) -> Option<String> 
 }
 
 fn resolve_cached_local_http_proxy(upstream: &url::Url, pin: bool) -> Result<url::Url, String> {
-  if !needs_local_bridge(upstream) {
-    return Ok(upstream.clone());
-  }
-
   let key = upstream.as_str().to_string();
   let map = BRIDGE_MAP.get_or_init(|| Mutex::new(HashMap::new()));
   let mut guard = map.lock().map_err(|_| "代理桥接缓存锁异常".to_string())?;
@@ -1413,12 +1474,15 @@ async fn handle_pool_client(mut client: TcpStream, state: Arc<RwLock<PoolRouteSt
   let version = parts.next().unwrap_or("HTTP/1.1");
   let extra_bytes = &buf[head_end..];
 
-  let (revision, candidates) = {
+  automatic::prepare(&state).await;
+  let (mut revision, candidates, deadline) = {
     let mut guard = state.write().await;
+    guard.selection_started();
     let candidates = guard.candidate_indices().into_iter()
       .map(|idx| (idx, guard.proxies[idx].clone()))
       .collect::<Vec<_>>();
-    (guard.route_revision, candidates)
+    let deadline = guard.selection.as_ref().map(|_| Instant::now() + CONNECT_TIMEOUT);
+    (guard.route_revision, candidates, deadline)
   };
 
   if candidates.is_empty() {
@@ -1438,6 +1502,12 @@ async fn handle_pool_client(mut client: TcpStream, state: Arc<RwLock<PoolRouteSt
   let mut buffered_client_chunk: Option<Vec<u8>> = None;
 
   for (idx, upstream) in candidates {
+    // Bound retries across a large automatic pool. Exhausting this budget
+    // follows the same fail-closed path as exhausting all candidates.
+    let connect_timeout = deadline.map_or(connect_timeout, |end| {
+      end.saturating_duration_since(Instant::now()).min(connect_timeout)
+    });
+    if connect_timeout.is_zero() { break; }
     match connect_upstream_for_request_with_timeout(
       &upstream,
       head_str,
@@ -1489,7 +1559,11 @@ async fn handle_pool_client(mut client: TcpStream, state: Arc<RwLock<PoolRouteSt
             if let Some(ref first_chunk) = buffered_client_chunk {
               // A fragmented handshake needs more upstream bytes before it can answer.
               // Once more data arrives, commit this tunnel rather than replaying a prefix.
-              let probe_ok = tokio::time::timeout(connect_timeout, async {
+              let first_byte_timeout = deadline.map_or(connect_timeout, |end| {
+                end.saturating_duration_since(Instant::now()).min(connect_timeout)
+              });
+              if first_byte_timeout.is_zero() { break; }
+              let probe_ok = tokio::time::timeout(first_byte_timeout, async {
                 remote.write_all(first_chunk).await?;
                 let mut upstream = [0u8; 1];
                 let mut downstream = [0u8; 1];
@@ -1504,7 +1578,9 @@ async fn handle_pool_client(mut client: TcpStream, state: Arc<RwLock<PoolRouteSt
                 Ok(Ok(true)) => return finish_tunnel(client, remote, false, Vec::new(), &[]).await.map(|_| ()),
                 _ => {
                   let mut guard = state.write().await;
+                  if guard.route_revision != revision { break; }
                   guard.mark_immediate_cooldown(revision, idx);
+                  revision = guard.route_revision;
                   continue;
                 }
               }
@@ -1541,7 +1617,9 @@ async fn handle_pool_client(mut client: TcpStream, state: Arc<RwLock<PoolRouteSt
       }
       Err(_) => {
         let mut guard = state.write().await;
+        if guard.route_revision != revision { break; }
         guard.mark_failure(revision, idx);
+        revision = guard.route_revision;
       }
     }
   }

@@ -36,6 +36,7 @@ fi
 python3 - "$ROOT_DIR/src-tauri/gen/apple/project.yml" "$HAS_IOS_RUNTIME" "$ROOT_DIR/src-tauri/tauri.conf.json" <<'PY'
 import json
 import pathlib
+import plistlib
 import re
 import sys
 
@@ -106,6 +107,19 @@ if "        NSMicrophoneUsageDescription:" not in text:
         "        NSCameraUsageDescription: 用于扫描局域网同步二维码，快速导入账号与登录态\n        NSMicrophoneUsageDescription: 用于在 AI 助手页面中进行实时语音对话\n",
         1,
     )
+# XcodeGen regenerates Info.plist and this build skips Tauri's Xcode phase.
+photo_key = "NSPhotoLibraryAddUsageDescription"
+if f"        {photo_key}:" not in text:
+    usage = plistlib.loads(conf_path.with_name("Info.ios.plist").read_bytes()).get(photo_key)
+    if not isinstance(usage, str) or not usage.strip():
+        raise SystemExit("缺少添加到相册的用途说明")
+    text, count = re.subn(
+        r"(?m)^        LSRequiresIPhoneOS: true[ \t]*$",
+        lambda match: f"        {photo_key}: {json.dumps(usage, ensure_ascii=False)}\n{match.group()}",
+        text, count=1,
+    )
+    if not count:
+        raise SystemExit("无法在 iOS 工程中定位相册用途说明的插入位置")
 if "        NSAppTransportSecurity:" not in text:
     text = text.replace(
         "        LSRequiresIPhoneOS: true\n",
@@ -188,6 +202,16 @@ if [ -z "$APP_PATH" ] || [ ! -d "$APP_PATH" ]; then
   echo "未找到构建产物 .app" >&2
   exit 1
 fi
+
+python3 - "$APP_PATH/Info.plist" <<'PY'
+import plistlib
+import sys
+
+with open(sys.argv[1], "rb") as source:
+    usage = plistlib.load(source).get("NSPhotoLibraryAddUsageDescription")
+if not isinstance(usage, str) or not usage.strip():
+    raise SystemExit("构建产物缺少添加到相册的用途说明")
+PY
 
 if [ "$HAS_IOS_RUNTIME" = "0" ]; then
   ICON_SRC_DIR="$ROOT_DIR/src-tauri/gen/apple/Assets.xcassets/AppIcon.appiconset"

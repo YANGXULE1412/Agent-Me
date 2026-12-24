@@ -5210,6 +5210,28 @@ pub async fn send_and_stream_reply_with_auto_approve(
   progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
   auto_approve: Option<&MuseInlineAutoApprove<'_>>,
 ) -> ProtocolOutcome<ProtocolReply> {
+  send_and_stream_impl(proxy_url, cookie_header, prompt, attachments, progress_tx, auto_approve, true).await
+}
+
+/// A lost acknowledgement for a confirmed dispatch must never replay an upload or chat.
+pub(crate) async fn send_confirmed_once(
+  proxy_url: Option<&url::Url>,
+  cookie_header: &str,
+  prompt: &str,
+  attachments: &[DirectUploadAttachment],
+) -> ProtocolOutcome<ProtocolReply> {
+  send_and_stream_impl(proxy_url, cookie_header, prompt, attachments, None, None, false).await
+}
+
+async fn send_and_stream_impl(
+  proxy_url: Option<&url::Url>,
+  cookie_header: &str,
+  prompt: &str,
+  attachments: &[DirectUploadAttachment],
+  progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+  auto_approve: Option<&MuseInlineAutoApprove<'_>>,
+  allow_pool_retry: bool,
+) -> ProtocolOutcome<ProtocolReply> {
   if cookie_header.trim().is_empty() {
     return ProtocolOutcome::NeedsAuth("缺少 Muse 登录 Cookie".to_string());
   }
@@ -5221,7 +5243,7 @@ pub async fn send_and_stream_reply_with_auto_approve(
   let pool_key = muse_creds_cache_key(cookie_header, proxy_url);
   let _in_flight_send_guard = InFlightMuseSendGuard::enter(&pool_key);
 
-  for pool_try in 0..2usize {
+  for pool_try in (if allow_pool_retry { 0 } else { 1 })..2usize {
     let mut from_pool = false;
     let mut conn = if pool_try == 0 {
       let pooled_opt = {

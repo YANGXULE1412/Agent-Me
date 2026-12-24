@@ -353,6 +353,19 @@ pub async fn export_profile_cookies(
 }
 
 #[cfg(mobile)]
+pub async fn save_media_to_album(
+  app: &AppHandle, path: &str, mime: &str, filename: &str,
+) -> Result<bool, String> {
+  #[derive(Deserialize)]
+  struct SaveResult { album: bool }
+  let bridge = app.state::<MobileSessionBridge<tauri::Wry>>();
+  bridge.0.run_mobile_plugin_async::<SaveResult>(
+    "saveMediaToAlbum",
+    serde_json::json!({ "path": path, "mime": mime, "filename": filename }),
+  ).await.map(|result| result.album).map_err(|err| err.to_string())
+}
+
+#[cfg(mobile)]
 pub async fn open_external_url(app: &AppHandle, url: &str) -> Result<(), String> {
   let bridge = app.state::<MobileSessionBridge<tauri::Wry>>();
   bridge

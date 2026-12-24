@@ -1812,9 +1812,10 @@ impl SessionManager {
         });
 
       let target_topic_id = format!("cue-agent-{}", target_agent.agent_uid);
+      let tasks = locked.store.local_team_tasks.clone();
       let chat = &mut locked.store.cue_direct_chats[chat_pos];
       if chat.active_topic_id.as_deref() != Some(target_topic_id.as_str()) {
-        Self::archive_current_direct_topic(chat);
+        Self::archive_current_direct_topic(chat, &tasks);
         if let Some(pos) = chat.archived_topics.iter().position(|t| t.id == target_topic_id) {
           let restored = chat.archived_topics.remove(pos);
           chat.active_topic_id = Some(restored.id);

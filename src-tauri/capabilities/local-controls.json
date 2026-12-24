@@ -1,0 +1,8 @@
+{
+  "identifier": "local-controls",
+  "description": "Only the local management webview can manage desktop control and MCP clients.",
+  "platforms": ["macOS", "windows"],
+  "local": true,
+  "webviews": ["manager"],
+  "permissions": ["allow-local-control"]
+}

@@ -1148,6 +1148,17 @@ pub async fn send_and_stream_reply(
   clear_context: bool,
   progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
 ) -> ProtocolOutcome<ProtocolReply> {
+  send_and_stream_scoped(proxy_url, cookie_header, prompt, clear_context, progress_tx, false).await
+}
+
+pub(crate) async fn send_and_stream_scoped(
+  proxy_url: Option<&url::Url>,
+  cookie_header: &str,
+  prompt: &str,
+  clear_context: bool,
+  progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+  isolated: bool,
+) -> ProtocolOutcome<ProtocolReply> {
   if extract_xiaodou_session(cookie_header).is_none() {
     return ProtocolOutcome::NeedsAuth("缺少小豆（豆包）登录 Cookie".to_string());
   }
@@ -1156,12 +1167,22 @@ pub async fn send_and_stream_reply(
     Err(e) => return ProtocolOutcome::FallbackWebView(e),
   };
 
-  let conv = match pull_recent_conv(&client, cookie_header, 10).await {
-    ProtocolOutcome::Ok(c) => c,
-    ProtocolOutcome::NeedsAuth(msg) => return ProtocolOutcome::NeedsAuth(msg),
-    ProtocolOutcome::FallbackWebView(err) => return ProtocolOutcome::FallbackWebView(err),
-    ProtocolOutcome::NeedsApproval { .. } => {
-      return ProtocolOutcome::FallbackWebView("意外的审批状态".to_string());
+  let conv = if isolated {
+    // No recent conversation or history fallback is safe to expose to an MCP client.
+    RecentConvSnapshot {
+      conversation_id: String::new(),
+      section_id: String::new(),
+      bot_id: fetch_launch_bot_id(&client, cookie_header).await,
+      messages: Vec::new(),
+    }
+  } else {
+    match pull_recent_conv(&client, cookie_header, 10).await {
+      ProtocolOutcome::Ok(c) => c,
+      ProtocolOutcome::NeedsAuth(msg) => return ProtocolOutcome::NeedsAuth(msg),
+      ProtocolOutcome::FallbackWebView(err) => return ProtocolOutcome::FallbackWebView(err),
+      ProtocolOutcome::NeedsApproval { .. } => {
+        return ProtocolOutcome::FallbackWebView("意外的审批状态".to_string());
+      }
     }
   };
 
@@ -1176,7 +1197,7 @@ pub async fn send_and_stream_reply(
   let mut client_meta = serde_json::Map::new();
   client_meta.insert(
     "local_conversation_id".to_string(),
-    json!(XIAODOU_LOCAL_CONV_ID),
+    if isolated { json!(Uuid::new_v4().to_string()) } else { json!(XIAODOU_LOCAL_CONV_ID) },
   );
   client_meta.insert("bot_id".to_string(), json!(conv.bot_id));
   if !conv.conversation_id.is_empty() {
@@ -1337,7 +1358,7 @@ pub async fn send_and_stream_reply(
 
   let mut final_text = acc.combined_text();
   let mut collected_media = acc.media;
-  if final_text.is_empty() {
+  if final_text.is_empty() && !isolated {
     for _ in 0..3 {
       tokio::time::sleep(Duration::from_secs(1)).await;
       if let ProtocolOutcome::Ok(snap) = pull_recent_conv(&client, cookie_header, 6).await {

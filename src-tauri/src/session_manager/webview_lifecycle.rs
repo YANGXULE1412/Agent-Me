@@ -1,5 +1,100 @@
 use super::*;
 
+#[cfg(desktop)]
+#[derive(Default)]
+pub(super) struct InitialProxyLoad {
+  deadline: Option<std::time::Instant>,
+  foreground: bool,
+  rendering_grace: bool,
+  navigation_renewed: bool,
+}
+
+#[cfg(desktop)]
+impl InitialProxyLoad {
+  fn arm(&mut self, now: std::time::Instant) {
+    self.deadline = Some(now + std::time::Duration::from_secs(30));
+  }
+
+  fn promote(&mut self, now: std::time::Instant) {
+    if !self.foreground && self.deadline.is_some() {
+      self.arm(now);
+    }
+    self.foreground = true;
+  }
+
+  // A login redirect may begin late. A redirect loop must still have a finite deadline.
+  fn redirected(&mut self, now: std::time::Instant) {
+    if self.deadline.is_some() && !self.navigation_renewed {
+      self.navigation_renewed = true;
+      self.arm(now);
+    }
+  }
+
+  fn expired(&mut self, now: std::time::Instant, rendering: bool) -> bool {
+    if self.deadline.is_none_or(|end| end > now) {
+      return false;
+    }
+    // Allow one last native completion event, never renew on a persistent placeholder.
+    if rendering && !self.rendering_grace {
+      self.rendering_grace = true;
+      self.deadline = Some(now + std::time::Duration::from_secs(5));
+      return false;
+    }
+    true
+  }
+}
+
+#[cfg(all(test, desktop))]
+mod initial_proxy_load_tests {
+  use super::InitialProxyLoad;
+  use std::time::{Duration, Instant};
+
+  #[test]
+  fn first_promotion_restores_budget_once() {
+    let at = |second| Duration::from_secs(second);
+    let start = Instant::now();
+    let mut load = InitialProxyLoad::default();
+    load.arm(start);
+    load.promote(start + at(28));
+    assert_eq!(load.deadline, Some(start + at(58)));
+    assert!(!load.expired(start + at(30), false));
+    load.promote(start + at(55));
+    assert_eq!(load.deadline, Some(start + at(58)));
+    assert!(load.expired(start + at(58), false));
+  }
+
+  #[test]
+  fn foreground_navigation_and_rendering_grace_are_bounded() {
+    let start = Instant::now();
+    let mut load = InitialProxyLoad::default();
+    load.promote(start);
+    load.arm(start);
+    load.promote(start + Duration::from_secs(29));
+    assert!(!load.expired(start + Duration::from_secs(30), true));
+    assert!(load.expired(start + Duration::from_secs(35), true));
+  }
+
+  #[test]
+  fn repeated_redirects_cannot_extend_the_timeout_forever() {
+    let start = Instant::now();
+    let mut load = InitialProxyLoad::default();
+    load.arm(start);
+    load.redirected(start + Duration::from_secs(20));
+    load.redirected(start + Duration::from_secs(49));
+    assert!(load.expired(start + Duration::from_secs(50), false));
+  }
+
+  #[test]
+  fn foreground_during_final_probe_invalidates_old_timeout() {
+    let start = Instant::now();
+    let mut load = InitialProxyLoad::default();
+    load.arm(start);
+    load.promote(start + Duration::from_secs(30));
+    assert!(!load.expired(start + Duration::from_millis(30_600), false));
+    assert!(load.expired(start + Duration::from_secs(60), false));
+  }
+}
+
 #[cfg_attr(not(desktop), allow(dead_code))]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct WebviewReadiness {
@@ -977,6 +1072,7 @@ impl SessionManager {
               locked.pending_external_auth = None;
               if let Some(entry) = locked.warm_pool.get_mut(&key) {
                 entry.last_used_ms = now_ms();
+                entry.initial_proxy_load.promote(std::time::Instant::now());
               }
               locked.active_slot = Some(ActiveSessionSlot {
                 account_key: key.clone(),
@@ -1140,7 +1236,7 @@ impl SessionManager {
       };
 
       self
-        .open_mobile_session(app, account_record, next_seq, view_instance_id, is_cold_start)
+        .open_mobile_session(app, account_record, next_seq, view_instance_id, is_cold_start, None)
         .await
     }
   }
@@ -1829,6 +1925,9 @@ impl SessionManager {
             entry.paint_ready = false;
             entry.input_ready = false;
             entry.identity_probe = Arc::default();
+            if started_gen > 1 {
+              entry.initial_proxy_load.redirected(std::time::Instant::now());
+            }
             // Only a new, verified foreground view can be shown before all subresources
             // finish. Windows proxy views still require the native navigation result.
             if started_gen != 1 || !entry.profile_verified
@@ -2242,7 +2341,9 @@ impl SessionManager {
         let mgr = Arc::clone(self);
         let app = app.clone();
         let key = key.clone();
+        let generation = Arc::clone(load_gen);
         Some(Box::new(move || {
+          let expected_gen = generation.load(Ordering::SeqCst);
           let mgr = Arc::clone(&mgr);
           let app = app.clone();
           let key = key.clone();
@@ -2252,7 +2353,7 @@ impl SessionManager {
                 &app,
                 key,
                 view_instance_id,
-                None,
+                expected_gen,
                 "页面加载失败，请检查该账号的代理地址和连接",
               )
               .await;
@@ -2297,6 +2398,9 @@ impl SessionManager {
             entry.paint_ready = false;
             entry.input_ready = false;
             entry.identity_probe = Arc::default();
+            if started_gen > 1 {
+              entry.initial_proxy_load.redirected(std::time::Instant::now());
+            }
           });
         },
         move |expected_gen, result| {
@@ -2348,7 +2452,7 @@ impl SessionManager {
                 &app,
                 key,
                 view_instance_id,
-                Some(expected_gen),
+                expected_gen,
                 reason,
               )
               .await;
@@ -2372,6 +2476,9 @@ impl SessionManager {
       if let Some(entry) = locked.warm_pool.get_mut(key) {
         if entry.view_instance_id == view_instance_id {
           entry.profile_verified = true;
+          if uses_proxy {
+            entry.initial_proxy_load.arm(std::time::Instant::now());
+          }
         }
       }
     }
@@ -2382,18 +2489,85 @@ impl SessionManager {
       let app = app.clone();
       let key = key.clone();
       tauri::async_runtime::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
-        mgr.fail_initial_proxy_load(
-          &app,
-          key,
-          view_instance_id,
-          None,
-          "页面加载超时，请在账号详情中检测当前线路",
-        )
-        .await;
+        mgr.watch_initial_proxy_load(&app, key, view_instance_id).await;
       });
     }
     Ok(())
+  }
+
+  #[cfg(desktop)]
+  async fn watch_initial_proxy_load(
+    self: &Arc<Self>, app: &AppHandle, key: AccountKey, view_instance_id: u64,
+  ) {
+    loop {
+      let (deadline, label, generation) = {
+        let locked = self.inner.lock().await;
+        let Some(entry) = locked.warm_pool.get(&key) else { return };
+        if entry.view_instance_id != view_instance_id || entry.paint_ready || entry.navigation_reached {
+          return;
+        }
+        let Some(deadline) = entry.initial_proxy_load.deadline else { return };
+        (deadline, entry.webview_label.clone(), entry.load_gen.load(Ordering::SeqCst))
+      };
+      if let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) {
+        tokio::time::sleep(remaining).await;
+        continue;
+      }
+
+      // No state lock across WebView IPC. A switch or a new navigation can win this race.
+      let mut rendering = false;
+      if let Some(wv) = app.get_webview(&label) {
+        if let (Some(spec), Ok(url)) = (resolve_provider(&key.provider_id), wv.url()) {
+          if classify_top_level_url(&spec, &url, false) == NavigationDecision::AllowHttps {
+            let mut state = Self::eval_readiness_state(&wv).await;
+            if !state.paint_ready {
+              // The first positive DOM sample starts the two-frame / 400 ms paint check.
+              tokio::time::sleep(std::time::Duration::from_millis(420)).await;
+              {
+                let locked = self.inner.lock().await;
+                let Some(entry) = locked.warm_pool.get(&key) else { return };
+                if entry.view_instance_id != view_instance_id || entry.paint_ready || entry.navigation_reached {
+                  return;
+                }
+                if generation != entry.load_gen.load(Ordering::SeqCst)
+                  || entry.initial_proxy_load.deadline != Some(deadline)
+                {
+                  continue;
+                }
+              }
+              if wv.url().ok().as_ref() == Some(&url) {
+                state = Self::eval_readiness_state(&wv).await;
+              }
+            }
+            rendering = state.paint_ready && wv.url().ok().as_ref() == Some(&url);
+            // WebView2 still needs its native proxy/certificate navigation result.
+            #[cfg(not(windows))]
+            if rendering && state.input_ready {
+              self.wait_paint_and_finalize_desktop(
+                app, key.clone(), view_instance_id, url, generation, true,
+              ).await;
+            }
+          }
+        }
+      }
+      let mut locked = self.inner.lock().await;
+      let Some(entry) = locked.warm_pool.get_mut(&key) else { return };
+      if entry.view_instance_id != view_instance_id || entry.paint_ready || entry.navigation_reached {
+        return;
+      }
+      if generation != entry.load_gen.load(Ordering::SeqCst)
+        || !entry.initial_proxy_load.expired(std::time::Instant::now(), rendering)
+      {
+        continue;
+      }
+      if self.discard_desktop_view_locked(
+        app, &mut locked, &key, view_instance_id, "页面加载超时，请在账号详情中检测当前线路".into(),
+      ) {
+        locked.prewarm_failed.insert(key);
+        self.emit_snapshot(app, &Self::snapshot_from_locked(&locked));
+      }
+      return;
+    }
   }
 
   #[cfg(desktop)]
@@ -2402,7 +2576,7 @@ impl SessionManager {
     app: &AppHandle,
     key: AccountKey,
     view_instance_id: u64,
-    expected_gen: Option<u64>,
+    expected_gen: u64,
     notice: &str,
   ) {
     let mut locked = self.inner.lock().await;
@@ -2410,7 +2584,7 @@ impl SessionManager {
       .warm_pool
       .get(&key)
       .is_some_and(|entry| entry.paint_ready || entry.navigation_reached
-        || expected_gen.is_some_and(|gen| entry.load_gen.load(Ordering::SeqCst) != gen))
+        || entry.load_gen.load(Ordering::SeqCst) != expected_gen)
     {
       return;
     }
@@ -2483,6 +2657,7 @@ impl SessionManager {
           input_ready_flag: Arc::new(AtomicBool::new(false)),
           staged_painted: false,
           navigation_reached: false,
+          initial_proxy_load: InitialProxyLoad { foreground: true, ..Default::default() },
           load_gen: Arc::clone(&load_gen),
           last_url: None,
           captured_identity_hint: None,
@@ -2719,6 +2894,7 @@ impl SessionManager {
         {
           if !before_load_finished {
             e.navigation_reached = true;
+            e.initial_proxy_load.deadline = None;
           }
           Some((
             e.webview_label.clone(),
@@ -3310,6 +3486,7 @@ impl SessionManager {
           input_ready_flag: Arc::new(AtomicBool::new(false)),
           staged_painted: false,
           navigation_reached: false,
+          initial_proxy_load: Default::default(),
           load_gen: Arc::clone(&load_gen),
           last_url: None,
           captured_identity_hint: None,
@@ -3731,6 +3908,7 @@ impl SessionManager {
     expected_seq: u64,
     view_instance_id: u64,
     is_cold_start: bool,
+    official_url: Option<Url>,
   ) -> Result<ManagerSnapshot, String> {
     let caps = match crate::platform::mobile::check_capabilities(app, is_cold_start).await {
       Ok(c) => c,
@@ -3762,7 +3940,8 @@ impl SessionManager {
       uuid: account.uuid.clone(),
     };
 
-    let (spec, target_entry_url) = {
+    let opening_network = official_url.is_some();
+    let (spec, target_entry_url, account) = {
       let mut locked = self.inner.lock().await;
       if self.current_seq.load(Ordering::SeqCst) != expected_seq {
         return Ok(Self::snapshot_from_locked(&locked));
@@ -3773,9 +3952,17 @@ impl SessionManager {
       }
       let spec = resolve_provider(&account.provider_id)
         .ok_or_else(|| "未找到对应的服务配置".to_string())?;
-      let target_entry_url = locked
-        .pending_open_urls
-        .remove(&key)
+      let account = if opening_network {
+        let current = muse_network::selected_account(&locked, &key)?;
+        if current.created_at_ms != account.created_at_ms {
+          return Err("账号选择已更改".into());
+        }
+        current.clone()
+      } else {
+        account
+      };
+      let target_entry_url = official_url.map(String::from)
+        .or_else(|| locked.pending_open_urls.remove(&key))
         .unwrap_or_else(|| spec.info.entry_url.clone());
       locked.active_slot = Some(ActiveSessionSlot {
         account_key: key,
@@ -3783,12 +3970,13 @@ impl SessionManager {
         switch_seq: expected_seq,
         committed: false,
       });
-      (spec, target_entry_url)
+      locked.network_view_id = opening_network.then_some(view_instance_id);
+      (spec, target_entry_url, account)
     };
 
     let timezone_init_script = Self::build_mobile_session_init_script(
       account.timezone.as_deref(),
-      self.auto_approve.load(Ordering::SeqCst),
+      !opening_network && self.auto_approve.load(Ordering::SeqCst),
     );
     let resolved_mobile_proxy_upstream = {
       let locked = self.inner.lock().await;
@@ -4427,8 +4615,11 @@ impl SessionManager {
         return;
       }
 
-      locked.store.last_committed = Some(key.clone());
-      self.schedule_debounced_store_save();
+      // A temporary visit to an invitation must not replace the startup conversation.
+      if locked.network_view_id != Some(view_instance_id) {
+        locked.store.last_committed = Some(key.clone());
+        self.schedule_debounced_store_save();
+      }
       if let Some(slot) = &mut locked.active_slot {
         slot.committed = true;
       }

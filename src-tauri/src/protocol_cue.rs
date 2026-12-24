@@ -38,6 +38,14 @@ fn gen_cue_id22() -> String {
     .collect()
 }
 
+// Cue echoes the client message ID. Mark task turns there, without including
+// account, task, or topic information in the prompt or storing its contents.
+const LOCAL_TASK_PREFIX: &str = "maamTm";
+
+fn is_local_task_id(id: &str) -> bool {
+  id.len() == 22 && id.starts_with(LOCAL_TASK_PREFIX)
+}
+
 fn now_ms() -> u64 {
   SystemTime::now()
     .duration_since(UNIX_EPOCH)
@@ -899,6 +907,7 @@ fn extract_event_attachments(
 
 #[derive(Debug, Default)]
 pub(crate) struct CueStreamAccumulator {
+  local_task_turn: bool,
   streams: BTreeMap<String, String>,
   active_order: Vec<String>,
   seen_deltas: HashSet<String>,
@@ -980,6 +989,7 @@ impl CueStreamAccumulator {
         let sender = ev.get("sender").and_then(|v| v.as_str()).unwrap_or("");
         if sender == "user" {
           let ev_id = ev.get("id").and_then(|v| v.as_str()).unwrap_or("");
+          self.local_task_turn = is_local_task_id(ev_id);
           if self.expected_user_msg_id.as_deref() == Some(ev_id) && !ev_id.is_empty() {
             self.user_msg_acked = true;
             if let Some(ts) = ev_ts {
@@ -1428,7 +1438,19 @@ pub async fn send_and_stream_reply(
   bound_thread_url: Option<&str>,
   progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
 ) -> ProtocolOutcome<ProtocolReply> {
-  match send_and_stream_reply_with_meta(
+  send_and_stream_scoped(proxy_url, cookie_header, timezone, prompt, bound_thread_url, progress_tx, false).await
+}
+
+pub(crate) async fn send_and_stream_scoped(
+  proxy_url: Option<&url::Url>,
+  cookie_header: &str,
+  timezone: Option<&str>,
+  prompt: &str,
+  bound_thread_url: Option<&str>,
+  progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+  local_task: bool,
+) -> ProtocolOutcome<ProtocolReply> {
+  match send_with_meta(
     proxy_url,
     cookie_header,
     timezone,
@@ -1436,6 +1458,7 @@ pub async fn send_and_stream_reply(
     bound_thread_url,
     None,
     progress_tx,
+    local_task,
   )
   .await
   {
@@ -1462,6 +1485,21 @@ pub async fn send_and_stream_reply_with_meta(
   bound_thread_url: Option<&str>,
   last_remote_event_id: Option<&str>,
   progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+) -> ProtocolOutcome<CueSendResult> {
+  send_with_meta(proxy_url, cookie_header, timezone, prompt, bound_thread_url,
+    last_remote_event_id, progress_tx, false).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_with_meta(
+  proxy_url: Option<&url::Url>,
+  cookie_header: &str,
+  timezone: Option<&str>,
+  prompt: &str,
+  bound_thread_url: Option<&str>,
+  last_remote_event_id: Option<&str>,
+  progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+  local_task: bool,
 ) -> ProtocolOutcome<CueSendResult> {
   if cookie_header.trim().is_empty() {
     return ProtocolOutcome::NeedsAuth("缺少 Cue 登录 Cookie".to_string());
@@ -1505,7 +1543,10 @@ pub async fn send_and_stream_reply_with_meta(
     ProtocolOutcome::NeedsApproval { .. } => unreachable!(),
   };
 
-  let msg_id = gen_cue_id22();
+  let mut msg_id = gen_cue_id22();
+  if local_task {
+    msg_id.replace_range(..LOCAL_TASK_PREFIX.len(), LOCAL_TASK_PREFIX);
+  }
   let sent_at_ms = now_ms();
   let user_msg_pkt = serde_json::json!([
     "message",
@@ -1738,6 +1779,13 @@ pub fn parse_session_view_messages(root: &Value) -> (Vec<CueRemoteMessage>, Opti
       .cmp(&b.created_at_ms)
       .then_with(|| a.id.cmp(&b.id))
   });
+  let mut local_task = false;
+  list.retain(|message| {
+    if message.role == "user" {
+      local_task = is_local_task_id(&message.id);
+    }
+    !local_task
+  });
   (list, latest_event_id)
 }
 
@@ -1935,7 +1983,7 @@ pub async fn run_cue_session_listener(
                 acc.active_order.clear();
                 acc.settled = false;
               }
-              if !out_batch.is_empty() {
+              if !acc.local_task_turn && !out_batch.is_empty() {
                 if event_tx.send((thread_url.clone(), latest_id, out_batch)).is_err() {
                   let _ = ws.close(None).await;
                   return CueListenerOutcome::Stopped;
@@ -2112,6 +2160,25 @@ mod tests {
     assert_eq!(msgs[1].id, "m2");
     assert_eq!(msgs[2].id, "m3");
     assert_eq!(latest.as_deref(), Some("m3"));
+  }
+
+  #[test]
+  fn teamwork_turns_are_excluded_from_cue_direct_history_and_pushes() {
+    let events = serde_json::json!([
+      { "id": "maamTm0123456789ABCDEF", "type": "chat", "sender": "user", "timestamp": 100, "content": "协作材料" },
+      { "id": "response", "type": "chat", "sender": "assistant", "timestamp": 200, "content": "协作结果" },
+      { "id": "normal-user", "type": "chat", "sender": "user", "timestamp": 300, "content": "普通单聊" },
+      { "id": "normal-response", "type": "chat", "sender": "assistant", "timestamp": 400, "content": "普通结果" }
+    ]);
+    let mut acc = CueStreamAccumulator::default();
+    for (i, event) in events.as_array().unwrap().iter().enumerate() {
+      acc.push_single_event(event.as_object().unwrap(), None);
+      assert_eq!(acc.local_task_turn, i < 2);
+    }
+    let (messages, _) = parse_session_view_messages(&serde_json::json!({ "events": events }));
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[0].content, "普通单聊");
+    assert_eq!(messages[1].content, "普通结果");
   }
 
   #[test]

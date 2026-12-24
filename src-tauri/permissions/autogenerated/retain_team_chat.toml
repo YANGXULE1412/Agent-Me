@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-retain-team-chat"
+description = "Enables the retain_team_chat command without any pre-configured scope."
+commands.allow = ["retain_team_chat"]
+
+[[permission]]
+identifier = "deny-retain-team-chat"
+description = "Denies the retain_team_chat command without any pre-configured scope."
+commands.deny = ["retain_team_chat"]

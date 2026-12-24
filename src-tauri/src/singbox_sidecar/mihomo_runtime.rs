@@ -113,7 +113,11 @@ fn check_xray_options(raw: &Value) -> Option<()> {
       only(utls, &["enabled", "fingerprint"])?;
     }
     if let Some(reality) = tls.get("reality") {
-      only(reality, &["enabled", "public_key", "short_id", "spider_x"])?;
+      // Xray handles its own handshake. A Mihomo client option must not block XHTTP.
+      only(reality, &["enabled", "public_key", "short_id", "spider_x", "support_x25519mlkem768"])?;
+      if let Some(flag) = reality.get("support_x25519mlkem768") {
+        flag.as_bool()?;
+      }
       if !reality["enabled"].as_bool()? || reality["public_key"].as_str()?.is_empty() {
         return None;
       }

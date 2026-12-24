@@ -967,6 +967,39 @@ pub struct GroupChatRecord {
   pub thread_bindings: Vec<GroupThreadBinding>,
 }
 
+// A confirmed task stays on this device. Only an explicit save creates a GroupChatRecord.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
+pub enum TeamOrigin {
+  Direct { owner: AccountKey, topic_id: Option<String> },
+  Web { owner: AccountKey },
+  Group { group_id: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TeamMember {
+  pub key: AccountKey,
+  pub label: String,
+  pub instruction: String,
+  pub status: GroupReplyStatus,
+  pub reply: String,
+  pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalTeamTask {
+  pub id: String,
+  pub origin: TeamOrigin,
+  pub goal: String,
+  pub created_at_ms: u64,
+  pub file_names: Vec<String>,
+  pub commander: Option<AccountKey>,
+  pub members: Vec<TeamMember>,
+  pub saved_group_id: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NoteRecord {
@@ -1234,6 +1267,8 @@ pub struct AccountsStoreFile {
   pub external_agents: Vec<ExternalAgentRecord>,
   #[serde(default)]
   pub cue_direct_chats: ChatHistory<CueDirectChatRecord>,
+  #[serde(default, skip_serializing_if = "empty_team_tasks")]
+  pub local_team_tasks: ChatHistory<LocalTeamTask>,
   #[serde(default)]
   pub proxy_pools: Vec<ProxyPool>,
   #[serde(default)]
@@ -1248,6 +1283,10 @@ pub struct AccountsStoreFile {
   pub usage_metrics: Vec<AccountUsageSample>,
   #[serde(default)]
   pub settings: AppSettings,
+}
+
+fn empty_team_tasks(tasks: &ChatHistory<LocalTeamTask>) -> bool {
+  tasks.is_empty()
 }
 
 impl AccountsStoreFile {
@@ -1273,6 +1312,7 @@ impl Default for AccountsStoreFile {
       group_chats: ChatHistory::default(),
       external_agents: Vec::new(),
       cue_direct_chats: ChatHistory::default(),
+      local_team_tasks: ChatHistory::default(),
       proxy_pools: Vec::new(),
       custom_providers: Vec::new(),
       prompt_templates: default_prompt_templates(),
@@ -2820,6 +2860,19 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
     usage_metrics.drain(0..excess);
   }
 
+  let mut local_team_tasks = root.get("localTeamTasks").and_then(|v| v.as_array())
+    .into_iter().flatten().filter_map(|v| serde_json::from_value::<LocalTeamTask>(v.clone()).ok())
+    .collect::<Vec<_>>();
+  for task in &mut local_team_tasks {
+    for member in &mut task.members {
+      if matches!(member.status, GroupReplyStatus::Queued | GroupReplyStatus::Sending | GroupReplyStatus::Streaming) {
+        member.status = GroupReplyStatus::Error;
+        member.error = Some("应用已退出，发送结果未知，请核对原账号，未自动重发".into());
+        dirty = true;
+      }
+    }
+  }
+
   Ok((
     AccountsStoreFile {
       version: STORE_VERSION,
@@ -2830,6 +2883,7 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
       group_chats: group_chats.into(),
       external_agents,
       cue_direct_chats: cue_direct_chats.into(),
+      local_team_tasks: local_team_tasks.into(),
       proxy_pools,
       custom_providers,
       prompt_templates,
@@ -3138,6 +3192,28 @@ mod tests {
     format_cue_role_uuid, migrate_from_value, parse_cue_role_uuid, GroupWorkflowMode, STORE_VERSION,
   };
   use serde_json::json;
+
+  #[test]
+  fn interrupted_teamwork_is_recovered_without_queueing_a_retry() {
+    let uid = "00000000-0000-4000-8000-000000000123";
+    let key = json!({"providerId":"muse","uuid":uid});
+    let root = json!({
+      "version": STORE_VERSION,
+      "accounts": [{"providerId":"muse","uuid":uid,"alias":"测试","createdAtMs":1}],
+      "localTeamTasks": [{
+        "id":"00000000-0000-4000-8000-000000000456",
+        "origin":{"kind":"web","owner":key}, "goal":"测试任务", "createdAtMs":1, "fileNames":[],
+        "members":[{"key":key, "label":"测试", "instruction":"核实", "status":"sending", "reply":""}]
+      }]
+    });
+    let (store, dirty) = migrate_from_value(root).unwrap();
+    assert!(dirty);
+    assert_eq!(store.local_team_tasks.len(), 1);
+    let row = &store.local_team_tasks[0].members[0];
+    assert_eq!(row.status, super::GroupReplyStatus::Error);
+    assert!(row.error.as_deref().unwrap().contains("未自动重发"));
+    assert!(store.group_chats.is_empty() && store.cue_direct_chats.is_empty());
+  }
 
   #[test]
   fn migrate_proxy_url_accepts_camel_snake_and_malformed_types() {

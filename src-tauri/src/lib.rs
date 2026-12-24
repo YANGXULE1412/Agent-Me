@@ -63,6 +63,9 @@ pub(crate) fn mark_quit_requested() {
 
 #[cfg(desktop)]
 pub(crate) fn cleanup_tray_before_exit(app: &AppHandle) {
+  if let Some(mgr) = app.try_state::<Arc<SessionManager>>() {
+    mgr.stop_local_controls();
+  }
   if let Some(tray) = app.tray_by_id("main-tray") {
     let _ = tray.set_visible(false);
   }
@@ -479,6 +482,12 @@ fn build_tray_menu(
   }
   refs.push(&refresh_item);
   refs.push(&sound_item);
+  #[cfg(any(target_os = "macos", windows))]
+  let stop = MenuItem::with_id(app, "tray_stop_desktop",
+    if english { "Stop desktop control" } else { "紧急停止整机控制" }, true, None::<&str>)
+    .map_err(|e| e.to_string())?;
+  #[cfg(any(target_os = "macos", windows))]
+  refs.push(&stop);
   refs.push(&sep3);
   refs.push(&quit_item);
 
@@ -515,6 +524,7 @@ pub(crate) fn refresh_tray_menu(app: &AppHandle, snap: &ManagerSnapshot) {
 fn handle_menu_action(app_handle: &AppHandle, raw_id: &str) {
   match raw_id {
     "tray_toggle" => SessionManager::toggle_main_window(app_handle),
+    "tray_stop_desktop" => session_manager::local_controls::emergency_stop(app_handle),
     "tray_cmd_palette" | "menu_cmd_palette" => {
       show_and_focus_main_window(app_handle);
       let _ = app_handle.emit_to("manager", "open-command-palette", ());
@@ -553,6 +563,22 @@ fn handle_menu_action(app_handle: &AppHandle, raw_id: &str) {
         }
       }
     }
+  }
+}
+
+#[tauri::command]
+async fn local_control(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  request: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+  #[cfg(desktop)]
+  return mgr.local_control(&app, &webview, request).await;
+  #[cfg(not(desktop))]
+  {
+    let _ = (app, mgr, webview, request);
+    Err("仅支持 Windows 和 macOS".into())
   }
 }
 
@@ -1033,6 +1059,59 @@ async fn batch_set_lightweight_chat(
 }
 
 #[tauri::command]
+async fn recommend_team(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  origin: storage::TeamOrigin,
+  goal: String,
+  candidates: Vec<AccountKey>,
+) -> Result<Vec<session_manager::teamwork::Assignment>, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以请求组队建议".into());
+  }
+  mgr.recommend_team(&app, origin, goal, candidates).await
+}
+
+#[tauri::command]
+async fn dispatch_confirmed_work(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  request: session_manager::teamwork::ConfirmedWork,
+) -> Result<String, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以派发任务".into());
+  }
+  mgr.dispatch_confirmed_work(&app, request).await
+}
+
+#[tauri::command]
+async fn list_local_team_tasks(
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  origin: storage::TeamOrigin,
+) -> Result<Vec<storage::LocalTeamTask>, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以读取本机任务".into());
+  }
+  Ok(mgr.list_local_team_tasks(origin).await)
+}
+
+#[tauri::command]
+async fn retain_team_chat(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  id: String,
+) -> Result<String, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以保留群聊".into());
+  }
+  mgr.retain_team_chat(&app, id).await
+}
+
+#[tauri::command]
 async fn send_direct_message(
   app: AppHandle,
   mgr: State<'_, Arc<SessionManager>>,
@@ -1210,6 +1289,20 @@ async fn reveal_downloaded_file(
     return Err("仅账号管理页可以打开下载文件夹".to_string());
   }
   mgr.reveal_downloaded_file(download_id).await
+}
+
+#[tauri::command]
+async fn open_muse_network(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  uuid: String,
+  link: String,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以打开 Muse 共享空间".into());
+  }
+  mgr.open_muse_network(&app, &uuid, &link).await
 }
 
 #[tauri::command]
@@ -3160,6 +3253,27 @@ async fn load_cached_media(
 }
 
 #[tauri::command]
+async fn save_cached_media_to_album(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  cache_file: String,
+) -> Result<bool, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以保存到相册".into());
+  }
+  #[cfg(mobile)]
+  {
+    mgr.save_cached_media_to_album(&app, &cache_file).await
+  }
+  #[cfg(not(mobile))]
+  {
+    let _ = (app, mgr, cache_file);
+    Err("仅手机端支持保存到相册".into())
+  }
+}
+
+#[tauri::command]
 async fn save_cached_media_to_downloads(
   app: AppHandle,
   mgr: State<'_, Arc<SessionManager>>,
@@ -3478,6 +3592,10 @@ fn try_forward_cue_callback_from_cli() -> bool {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+  #[cfg(any(target_os = "macos", windows))]
+  if session_manager::local_controls::try_mcp_stdio() {
+    return;
+  }
   #[cfg(desktop)]
   if try_forward_cue_callback_from_cli() {
     return;
@@ -3816,6 +3934,10 @@ pub fn run() {
       prewarm_account,
       batch_set_lightweight_chat,
       send_direct_message,
+      recommend_team,
+      dispatch_confirmed_work,
+      list_local_team_tasks,
+      retain_team_chat,
       resolve_direct_approval,
       clear_direct_chat,
       cancel_direct_message,
@@ -3830,6 +3952,7 @@ pub fn run() {
       clear_account_data,
       reveal_downloaded_file,
       switch_account,
+      open_muse_network,
       set_modal_active,
       set_ui_zoom,
       set_desktop_drawer_open,
@@ -3868,6 +3991,7 @@ pub fn run() {
       resolve_group_approval,
       load_cached_media,
       save_cached_media_to_downloads,
+      save_cached_media_to_album,
       sync_group_message_reply,
       clear_group_messages,
       start_group_new_topic,
@@ -3903,6 +4027,7 @@ pub fn run() {
       self_hosted_sync_logout,
       self_hosted_sync_pull_events_now,
       get_browser_bridge_status,
+      local_control,
       update_browser_bridge_config,
       open_browser_extension_dir,
       launch_local_chrome_companion,

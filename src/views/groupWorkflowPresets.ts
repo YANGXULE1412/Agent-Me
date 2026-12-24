@@ -35,7 +35,7 @@ export const GROUP_WORKFLOW_PRESETS: GroupWorkflowPreset[] = [
     name: "产品需求评审",
     workflowMode: "commander",
     sharedContext:
-      "协作目标：由指挥官拆解需求为设计、工程与风险评估子任务，并汇总形成可执行 PRD 结论。",
+      "协作目标：由指挥拆解需求为设计、工程与风险评估子任务，并汇总形成可执行 PRD 结论。",
   },
 ];
 

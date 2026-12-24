@@ -2513,7 +2513,7 @@ impl SessionManager {
           page.url
         );
         let (snap, _) = self
-          .send_group_message_inner(app, target_gid, prompt, None, None, None, None)
+          .send_group_message_inner(app, target_gid, prompt, None, None, None, None, false)
           .await?;
         Ok(snap)
       }
@@ -3717,6 +3717,7 @@ impl SessionManager {
         None,
         Some(sender_label.to_string()),
         None,
+        false,
       )
       .await?;
 

@@ -5,3 +5,5 @@
 @import "./styles/builtin-browser.css";
 @import "./styles/dashboard-diff.css";
 @import "./styles/mobile-wx.css";
+@import "./styles/local-controls.css";
+@import "./styles/teamwork.css";

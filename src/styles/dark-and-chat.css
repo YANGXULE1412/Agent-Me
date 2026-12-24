@@ -1083,6 +1083,8 @@
 
 .group-msg {
   display: flex;
+  /* Messages are paged. Measure the actual heights before restoring scroll. */
+  flex-shrink: 0;
   gap: 10px;
   align-items: flex-start;
   max-width: 88%;

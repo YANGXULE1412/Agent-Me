@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-dispatch-confirmed-work"
+description = "Enables the dispatch_confirmed_work command without any pre-configured scope."
+commands.allow = ["dispatch_confirmed_work"]
+
+[[permission]]
+identifier = "deny-dispatch-confirmed-work"
+description = "Denies the dispatch_confirmed_work command without any pre-configured scope."
+commands.deny = ["dispatch_confirmed_work"]

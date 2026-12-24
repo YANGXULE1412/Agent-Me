@@ -36,11 +36,16 @@
 ### 3. 代理池路由与 Clash 一键节点绑定
 - **桌面端节点与测速** 支持导入订阅和本机 Clash 配置。Mac 与 Windows 只打包 [Mihomo](src-tauri/notices/mihomo.txt) 和 Xray，无需另装 Clash。
 - **Mihomo 为主，Xray 为辅**。订阅测速、账号连接和前置中转共用选核规则。Mihomo 优先处理兼容线路，包括可转换的 VLESS + XHTTP。仅在遇到需要兼容的 XHTTP 配置时启动 Xray，例如 VMess、Trojan 或部分 VLESS。两者都无法处理的节点会显示「不支持」，不参与自动选择。固定节点不可用时会报错，不会改走直连。
+- VLESS 节点会保留订阅里的 `reality-opts.support-x25519mlkem768`。缺少该设置时，仅对 TCP + REALITY + Vision 默认开启。若原订阅明确关闭了开关，旧版导入的节点需要刷新订阅才能恢复原值。
 - 代理池逐条显示测速结果和完成进度，优先显示 Mihomo 统一延迟。测速目标为 Google 或 Cloudflare 的 HTTPS 204 页面，账号线路验证单独访问对应服务。对比其他客户端时，请核对测试地址、统一延迟开关和是否绕过 TUN。
+- **智能优选**按账号对应的平台检查可达性，再比较近期成功率与平均延迟。首次访问最多等候 400 毫秒的选线结果，未得到结果时先使用池内候选线路。当前线路健康时保持连接，固定节点和动态轮换继续使用各自的规则。
 - 如果 Clash 开启 TUN 后，域名节点在本软件中超时，请检查是否启用「绕过 TUN」及物理网卡是否可用。Mihomo 只有在实际绑定物理网卡时才用 `223.5.5.5` 和 `119.29.29.29` 解析相应节点域名，以免物理线路连接到 TUN 返回的虚拟地址。测速和账号连接共用 `singbox_sidecar/mihomo_delay.rs` 中的配置。普通代理池与绕过 TUN 的代理池由 `mihomo_runtime.rs` 分开运行。
 
 ### 4. 多 AI 协同群聊、全局笔记本与外部消息通道
-- **4 种群聊编排模式**：**并行广播**、**串行交叉评审**、**接力协同 (A2A)**、**指挥官派活**，支持 `@` 点名、多模态文件互传与防循环保护。
+- 群聊支持**并行广播**、**串行交叉评审**、**接力协同 (A2A)** 和**指挥**，支持 `@` 点名、多模态文件互传与防循环保护。
+- **临时组队**从单聊发起，由当前 AI 担任指挥。核对分工和成员后统一发送，完成后收起过程。原生单聊在原话题显示结论，网页单聊按账号查看本机任务。选择「保留为群聊」才会建立群聊。指挥汇总时每名成员最多提供 2,800 字，完整回复可在「查看分工」中阅读。
+- **文档分析**可在本机预览 DOCX、XLSX 与带文字的 PDF。发送前逐人核对原件或正文，Muse、Hark 可接收原件。正文不包含图表或 OCR，超出上限时需要拆分。发送原件会包含文件内的隐藏内容。只向明确选择的成员派发，文档中的 `@` 不会增加收件人。结果未知时请先到原账号核对。
+- **Muse 共享空间**从账号详情或手机快捷菜单选择已登录的 Muse 账号，打开官网或粘贴官方邀请链接。加入与权限确认都在官网进行。手机端点开缓存图片或视频可保存至相册，iOS 仅请求添加权限，Android 9 及以下由用户选择保存位置。
 - **全局 Markdown 笔记本**：AI 生成内容可一键摘录、保存或追加写入全局笔记本，支持跨端加密同步。
 - **Chrome 浏览器伴侣扩展（`browser-extension/`）**：支持 **一键启动本机 Chrome 并自动配对加载**、**Chrome Cookie 一键导入 AgentMe**、侧边栏跨账号问答及带高危审批的网页自动化操作。
 - **在 Muse 对话中操作右栏**。桌面端内置 AgentMe 的浏览器工具。已配对的多个 Muse 可以从各自的对话轮流读取、点击和输入，也可以在同一个右栏中新开或切换已共享的标签页。[连接与使用](browser-connector/README.md)
@@ -59,6 +64,13 @@
   4. GitHub Releases Latest API 兜底
 
 ---
+
+### 本机工具（桌面端开发版）
+
+在「设置 → 高级与扩展」分别开启，重启后两项都关闭。
+
+- **本机 MCP** 提供 stdio 配置。可信客户端调用 `agentme_status` 后，在 2 分钟内核对编号，选择一个已登录的 Hark 或小豆账号，授权 15 分钟。Hark 可能使用主会话上下文，建议使用专用账号。小豆请求新会话。断开或撤销后需要重新授权，已发出的请求无法收回。客户端没有桌面权限。
+- **整机控制**目前支持应用内单聊和群聊发起的窗口切换、隐藏或最小化、恢复和临时草稿编辑。已有应用需能唯一识别。网页回复及覆盖、清空草稿逐步确认。任意输入、外发、删除文件、付款、改权限等未接入。通过托盘或 `Cmd/Ctrl + Alt + Shift + F12` 可急停并清空队列与临时草稿。
 
 ## 下载与安装
 
@@ -96,10 +108,43 @@ node scripts/test-account-switch.mjs
 node scripts/test-account-probes.mjs
 node scripts/test-page-translation.mjs
 node scripts/test-momo-chat.mjs
+node scripts/test-route-selection.mjs
+node scripts/test-muse-network.mjs
+node scripts/test-teamwork.mjs
+node scripts/test-chat-scroll.mjs
+node scripts/test-document-preview.mjs
+node scripts/test-local-controls.mjs
 npm run build
 cargo test --manifest-path src-tauri/Cargo.toml --locked --offline --lib --quiet
 cargo test --manifest-path src-tauri/Cargo.toml --locked --offline --lib --release --features tauri/custom-protocol benchmark_account -- --ignored --nocapture --test-threads=1
 ```
+
+`test-document-preview.mjs` 使用已安装的 Chrome 或 Chromium，可用 `CHROME_BIN` 指定路径。在 macOS 上运行 `xcrun swift scripts/test-webview-readiness.swift` 可离线检查 WebKit 的渲染探针。配合 Rust 测试 `initial_proxy_load_tests` 检查后台预热 28 秒后首次切入是否重新获得 30 秒，以及旧回调和反复切换是否干扰新页面。
+
+| 排查场景 | 主要入口 |
+| --- | --- |
+| 自动选线或旧测速结果 | `src-tauri/src/proxy_bridge/automatic.rs` 按账号和代理池版本区分样本。每次最多探测 3 个候选，平台探测共用 4 个并发名额。界面缓存见 `src/views/routePicker.ts` |
+| 官网访问和相册 | `session_manager/muse_network.rs` 校验账号和链接，`session_manager/group_chat.rs` 校验缓存文件，`plugins/account-session` 负责原生保存 |
+| 组队与附件 | `src/views/teamActions.ts` 和 `src/utils/documentPreview.ts` 准备确认内容，`session_manager/teamwork.rs` 负责派发和保留。临时任务不进同步包 |
+| MCP 授权和桌面急停 | `src/views/localControls.ts` 与 `session_manager/local_controls/` 分别处理交互、连接、队列和系统适配。用模拟客户端和模拟执行器回归 |
+
+#### 本地存储对比
+
+运行 `node scripts/benchmark-storage.mjs`（Node 22.13+）。以下为一台 Apple Silicon Mac 上的合成样本。32 个账号、20,000 条消息，每次翻页读取 50 条。每种方案用 20 个新进程测量，保留系统文件缓存。各项依次列出中位数和 P95。
+
+| 方案 | 账号读取 ms | 翻页 ms | 追加一条 ms | 追加字节数 | 峰值内存 MiB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 整份 JSON | 13.420 / 13.636 | 0.016 / 0.018 | 17.213 / 18.748 | 6,651,877 / 6,654,883 | 117.8 / 117.9 |
+| 分页 JSON | 0.062 / 0.083 | 0.092 / 0.106 | 4.583 / 5.144 | 3,341 / 6,347 | 42.1 / 42.1 |
+| SQLite | 0.476 / 0.531 | 0.093 / 0.116 | 0.292 / 0.367 | 4,152 / 24,752 | 43.2 / 43.3 |
+
+整份 JSON 翻页时数据已在内存。JSON 写入量按文件大小计算，SQLite 仅统计 WAL 增量，不含检查点。模拟原子替换或事务提交前中断，三种方案都能读回上一次完整结果。该测试仅测存储和 Node 进程内存，未计入原生窗口、渲染或网络。首屏可优先评估账号索引与历史分离，频繁追加消息可进一步评估 SQLite。本次保留现有 JSON 格式。
+
+另用无头 Chrome 加载实际前端，在新页面中通过模拟 IPC 提供同一批账号。从启动 Node 读取进程计时，到可见账号行被点击并触发切换请求为止。20 轮的中位数和 P95 分别为整份 JSON 86.62 / 89.51 ms、分页 JSON 72.46 / 75.24 ms、SQLite 73.05 / 77.35 ms。此项为独立的模拟后端实验，不包含浏览器启动、脚本编译、原生窗口创建或登录网络耗时，不能推算安装版的冷启动时间。
+
+#### 切号和缓存排查
+
+聊天滚动位置由 `src/main.ts` 的 `saveChatMessageScrollPositions` 和 `restoreChatMessageScrollPositions` 维护。消息按页渲染，使用实际高度。查看历史时按消息 ID 和可见偏移恢复位置，拖动滚动条时暂缓重建当前消息区。用 `node scripts/test-chat-scroll.mjs` 在已安装的 Chrome 或 Chromium 中检查发送、连续回复、拖动、加载历史和 Android 页面缩放。可通过 `CHROME_BIN` 指定浏览器路径。
 
 切号时，`storage.rs` 的 `ChatHistory` 在快照与保存任务间共享记录，写入时复制。存盘与同步仍使用原有 JSON 数组。若切号时消息回退，检查 `session_manager/mod.rs` 的 `for_account_switch` 与 `src/utils/accountSwitch.ts` 的 `restoreSwitchHistory`、`reconcileHistory`。群聊和私聊分别校验版本，省略的列表仅在版本一致时复用，否则重新读取完整状态。切号回复和补读结果都保留较新的消息列表，并按消息重放更新的流式内容。新版本的空数组表示清空。
 

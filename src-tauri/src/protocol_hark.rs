@@ -1249,6 +1249,13 @@ async fn upload_hark_attachments(
   Ok(out)
 }
 
+fn restrict_hark_responses(messages: &mut HashMap<String, HarkMsgState>, expected_response: Option<&str>) {
+  if let Some(id) = expected_response {
+    // MCP callers may only receive the reply to their exact responseMessageId.
+    messages.retain(|key, message| key == id && message.id == id);
+  }
+}
+
 async fn poll_hark_reply(
   client: &reqwest::Client,
   cookie_header: &str,
@@ -1259,6 +1266,7 @@ async fn poll_hark_reply(
   ignored_request_ids: &HashSet<String>,
   pre_texts: Option<HashMap<String, String>>,
   progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+  expected_response: Option<&str>,
 ) -> ProtocolOutcome<ProtocolReply> {
   let mut last_emitted = String::new();
   let mut saw_change = pre_texts.is_none();
@@ -1300,6 +1308,7 @@ async fn poll_hark_reply(
       }
     }
 
+    restrict_hark_responses(&mut messages, expected_response);
     let allow_unchanged = started_at.elapsed() >= Duration::from_secs(15);
     let guard = pre_texts
       .as_ref()
@@ -1323,7 +1332,9 @@ async fn poll_hark_reply(
         }
         HarkPollDecision::Error(msg) => return ProtocolOutcome::FallbackWebView(msg),
         HarkPollDecision::Complete(text, media_items) => {
-          let media = resolve_hark_media_items(client, cookie_header, &media_items).await;
+          let media = if expected_response.is_some() { Vec::new() } else {
+            resolve_hark_media_items(client, cookie_header, &media_items).await
+          };
           return ProtocolOutcome::Ok(ProtocolReply {
             text,
             media,
@@ -1354,6 +1365,21 @@ pub async fn send_and_poll_reply(
   attachments: &[DirectUploadAttachment],
   bound_thread_url: Option<&str>,
   progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+) -> ProtocolOutcome<ProtocolReply> {
+  send_and_poll_scoped(proxy_url, cookie_header, timezone, prompt, attachments,
+    bound_thread_url, progress_tx, false).await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn send_and_poll_scoped(
+  proxy_url: Option<&url::Url>,
+  cookie_header: &str,
+  timezone: Option<&str>,
+  prompt: &str,
+  attachments: &[DirectUploadAttachment],
+  bound_thread_url: Option<&str>,
+  progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+  exact_response: bool,
 ) -> ProtocolOutcome<ProtocolReply> {
   if cookie_header.trim().is_empty() {
     return ProtocolOutcome::NeedsAuth("缺少 Hark 登录 Cookie".to_string());
@@ -1509,6 +1535,7 @@ pub async fn send_and_poll_reply(
     &ignored_ids,
     None,
     progress_tx,
+    exact_response.then_some(response_message_id.as_str()),
   )
   .await
 }
@@ -1703,6 +1730,7 @@ pub async fn resolve_approval_and_resume(
     &ignored_ids,
     Some(pre_texts),
     progress_tx,
+    None,
   )
   .await
 }
@@ -2196,6 +2224,23 @@ pub async fn redeem_hark_desktop_code(
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn scoped_hark_response_rejects_other_concurrent_and_missing_messages() {
+    let mut messages = HashMap::new();
+    let frames = serde_json::json!({"type":"snapshot","messages":[
+      {"id":"mine","role":"assistant","content":"ok","jobStatus":"completed"},
+      {"id":"other","role":"assistant","content":"a longer unrelated answer","jobStatus":"completed"}
+    ]});
+    apply_hark_frame(&frames.to_string(), &mut messages);
+    restrict_hark_responses(&mut messages, None);
+    assert_eq!(messages.len(), 2);
+    restrict_hark_responses(&mut messages, Some("mine"));
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages["mine"].content, "ok");
+    restrict_hark_responses(&mut messages, Some("absent"));
+    assert!(messages.is_empty());
+  }
 
   #[test]
   fn apply_hark_snapshot_and_patch_extracts_text_and_artifacts() {

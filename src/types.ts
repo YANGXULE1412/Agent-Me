@@ -451,6 +451,7 @@ export interface AccountRecord {
   quotaPercent: number | null;
   quotaDetail: QuotaDetail | null;
   authState: AuthState;
+  authUpdatedAtMs?: number;
   cookieExpiresAtMs: number | null;
   cookieSessionOnly: boolean;
   lightweightChat?: boolean;
@@ -699,6 +700,7 @@ export interface ManagerSnapshot {
   globalShortcutActive: boolean;
   globalShortcutError: string | null;
   groupChats: GroupChatRecord[];
+  localTeamTasksVersion?: string;
   groupChatsVersion?: string;
   cueDirectChatsVersion?: string;
   activeGroupId: string | null;

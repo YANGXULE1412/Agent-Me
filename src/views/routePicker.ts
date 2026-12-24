@@ -2,6 +2,7 @@ import { escapeHtml, t, tHtml } from "../i18n";
 import type { ProxyPoolNodeTestResult, ProxyPoolSubLatency } from "../state/uiTypes";
 import type { ProxyPool, SubscriptionNode } from "../types";
 import { redactProxyCredentialsInText, sanitizeProxyDisplay } from "../utils/accountHelpers";
+import { poolRevision } from "../utils/routeChecks";
 
 // v4 discards pre-Mihomo measurements and expires stale health checks.
 const NODE_LATENCY_CACHE_KEY = "agentme.poolNodeLatency.v4";
@@ -88,6 +89,38 @@ export function getPoolNodeLatency(
 ): ProxyPoolSubLatency | undefined {
   const entry = nodeLatencyMap.get(`${poolId}:${optKey}`);
   return isFreshNodeLatency(entry) ? entry : undefined;
+}
+
+// An in-place edit may keep both the pool ID and subscription node IDs. Drop
+// partial rows as well as the final reply from a previous configuration.
+export function reconcilePoolMeasurements(
+  pools: ProxyPool[],
+  cache: Map<string, ProxyPoolSubLatency>,
+  running: Map<string, { revision: string; cancelled?: boolean }>
+): void {
+  const current = new Map(pools.map((pool) => [pool.id, pool]));
+  for (const [id, run] of running) {
+    const pool = current.get(id);
+    if (!pool || run.revision !== poolRevision(pool)) run.cancelled = true;
+  }
+  let changed = false;
+  for (const [key, entry] of cache) {
+    const poolId = key.slice(0, key.indexOf(":"));
+    const pool = current.get(poolId);
+    if (!pool || running.get(poolId)?.cancelled ||
+        entry.measuredAt < Math.max(pool.updatedAtMs ?? 0, pool.subscriptionUpdatedAtMs ?? 0)) {
+      cache.delete(key);
+      changed = true;
+    }
+  }
+  if (changed) saveNodeLatencyCache(cache);
+}
+
+export function automaticPoolLabel(pool: ProxyPool, mobile = false): string {
+  const mode = pool.dynamicRotating ? t("动态轮换") : t("智能优选");
+  return mobile && pool.proxies.length
+    ? t("{0} · {1}（仅手动节点）", mode, pool.name)
+    : `${mode} · ${pool.name}`;
 }
 
 export function poolNodesToTest(pool: ProxyPool, mobile: boolean, cache?: Map<string, ProxyPoolSubLatency>) {
@@ -214,10 +247,8 @@ export function describeCurrentRouteSelection(opts: {
     const pool = pools.find((p) => p.id === poolId);
     if (pool) {
       if (!nodeId) {
-        return {
-          label: t("自动 · {0}", pool.name),
-          latency: getPoolBestLatency(pool, nodeLatencyMap, opts.mobile),
-        };
+        // The minimum 204 latency is not the account's actual provider latency.
+        return { label: automaticPoolLabel(pool, opts.mobile) };
       }
       if (nodeId.startsWith("manual:")) {
         const proxyAddr = nodeId.slice("manual:".length);
@@ -236,6 +267,7 @@ export function describeCurrentRouteSelection(opts: {
         };
       }
     }
+    return { label: t("代理池或节点不可用") };
   }
   return { label: directLabel };
 }
@@ -375,14 +407,13 @@ export function buildRoutePickerPopoverHtml(opts: {
 
     const autoVal = `pool:${pool.id}|`;
     const autoDisabled = pool.proxies.length === 0 && (mobile || !enabledSubNodes.some((n) => !n.unsupported));
-    const autoLabel = mobile && !autoDisabled ? t("自动 · {0}（仅手动节点）", pool.name) : t("自动 · {0}", pool.name);
-    const showAuto = matches(autoLabel, pool.name);
+    const autoLabel = automaticPoolLabel(pool, mobile);
+    const showAuto = matches(autoLabel, `${pool.name} 自动 auto`);
 
     if (!showAuto && subItems.length === 0 && manualItems.length === 0) {
       continue;
     }
 
-    const bestLat = getPoolBestLatency(pool, nodeLatencyMap, mobile);
     sections.push(`<div class="route-picker-group-hdr"><span>${escapeHtml(pool.name)}</span>${isTesting ? `<span class="route-lat loading">${progressLabel(pool.id)}</span>` : ""}</div>`);
 
     if (showAuto) {
@@ -390,8 +421,8 @@ export function buildRoutePickerPopoverHtml(opts: {
       sections.push(`
         <button type="button" class="route-picker-opt ${sel ? "selected" : ""}" data-route-pick-value="${escapeHtml(autoVal)}" ${autoDisabled ? "disabled" : ""}>
           <span class="route-picker-opt-check">${sel ? "✓" : ""}</span>
-          <span class="route-picker-opt-label">${escapeHtml(autoLabel)}</span>
-          ${autoDisabled ? `<span class="route-lat fail">${mobile ? tHtml("仅桌面端") : tHtml("不可用")}</span>` : bestLat ? formatLatencyBadgeHtml(bestLat, isTesting && !progress, "") : isTesting ? formatLatencyBadgeHtml(undefined, true) : ""}
+          <span class="route-picker-opt-label" title="${pool.dynamicRotating ? tHtml("按连接轮换节点") : tHtml("优先选择能访问目标平台的稳定节点，当前线路持续异常时才切换。")}">${escapeHtml(autoLabel)}</span>
+          ${autoDisabled ? `<span class="route-lat fail">${mobile && enabledSubNodes.length ? tHtml("仅桌面端") : tHtml("不可用")}</span>` : ""}
         </button>
       `);
     }

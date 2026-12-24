@@ -342,6 +342,7 @@ export function renderSettingsModalHtml(
     `;
 
   const integrationsTabHtml = `
+      ${state.platform === "macos" || state.platform === "windows" ? '<div id="local-controls"></div>' : ""}
       ${
         supportsProxy
           ? `

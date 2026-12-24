@@ -280,6 +280,7 @@ export type ModalMode =
     }
   | { kind: "update" }
   | { kind: "cue-auth"; providerId?: ProviderId; uuid: string }
+  | { kind: "team"; draft: import("../utils/teamwork").TeamDraft }
   | {
       kind: "custom-provider";
       nameDraft: string;
@@ -342,12 +343,14 @@ export type ModalMode =
       sizeBytes?: number | null;
       loading?: boolean;
       loadedText?: string | null;
+      previewWarnings?: string[];
       loadedBlobUrl?: string | null;
       pdfPages?: string[] | null;
       pdfPageCount?: number | null;
       error?: string | null;
     }
   | { kind: "bb-proxy"; saving: boolean; error?: string }
+  | { kind: "muse-network"; uuid: string; link: string; saving: boolean; error?: string }
   | { kind: "bb-share-group"; saving: boolean; error?: string }
   | {
       kind: "bb-monitor";
@@ -376,6 +379,9 @@ export type DirectDraftAttachment = {
   textContent?: string;
   dataBase64?: string;
   previewDataUrl?: string;
+  document?: File;
+  documentWarnings?: string[];
+  documentError?: string;
 };
 
 export type ProviderLogoSpec = { src: string; fullBleed: boolean; monoDark?: boolean };

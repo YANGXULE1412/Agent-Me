@@ -151,7 +151,7 @@ fn apply_tls(proxy: &mut Value, kind: &str, server: &str, tls: &Value) -> Option
   }
   if let Some(reality) = tls.get("reality") {
     // adapter/outbound/reality.go has no spider-x. Never discard an Xray-specific setting.
-    only(reality, &["enabled", "public_key", "short_id"])?;
+    only(reality, &["enabled", "public_key", "short_id", "support_x25519mlkem768"])?;
     if kind != "vless" || !reality["enabled"].as_bool()? || tls.get("server_name").is_none() {
       return None;
     }
@@ -165,6 +165,9 @@ fn apply_tls(proxy: &mut Value, kind: &str, server: &str, tls: &Value) -> Option
       return None;
     }
     proxy["reality-opts"] = json!({ "public-key": pk, "short-id": sid });
+    if let Some(flag) = reality.get("support_x25519mlkem768") {
+      proxy["reality-opts"]["support-x25519mlkem768"] = json!(flag.as_bool()?);
+    }
     if proxy.get("client-fingerprint").is_none() {
       proxy["client-fingerprint"] = json!("chrome");
     }
@@ -464,6 +467,10 @@ pub(super) fn convert(outbound: &Value, name: &str) -> Option<Value> {
         "" => {}
         "xtls-rprx-vision" if secure && proxy.get("network").is_none() => {
           proxy["flow"] = json!("xtls-rprx-vision");
+          // Older imports lost the switch. Only default it for TCP + REALITY + Vision.
+          if let Some(reality) = proxy.get_mut("reality-opts") {
+            reality.as_object_mut()?.entry("support-x25519mlkem768").or_insert(json!(true));
+          }
         }
         _ => return None,
       }
@@ -622,6 +629,10 @@ mod tests {
     let vision = convert(&raw, "n3").unwrap();
     assert_eq!(vision["flow"], "xtls-rprx-vision");
     assert_eq!(vision["client-fingerprint"], "chrome");
+    assert_eq!(vision["reality-opts"]["support-x25519mlkem768"], true);
+    let mut tls_only = raw.clone();
+    tls_only["tls"].as_object_mut().unwrap().remove("reality");
+    assert!(convert(&tls_only, "n4").unwrap().get("reality-opts").is_none());
     raw["tls"]["reality"]["short_id"] = json!("abc");
     assert!(convert(&raw, "n3").is_none());
   }

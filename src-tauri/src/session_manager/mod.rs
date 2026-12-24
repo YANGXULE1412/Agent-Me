@@ -114,13 +114,17 @@ static BUILTIN_BROWSER_PROXY_MODE_CACHE: std::sync::OnceLock<std::sync::RwLock<S
 mod auth_flows;
 mod direct_chat;
 mod group_chat;
+pub(crate) mod teamwork;
 mod integrations;
+#[cfg(desktop)]
+pub(crate) mod local_controls;
 #[cfg(desktop)]
 mod muse_browser_share;
 #[cfg(desktop)]
 mod page_translation;
 mod keep_alive;
 mod notes_ops;
+mod muse_network;
 mod scheduler;
 mod sync_ops;
 mod webview_lifecycle;
@@ -158,6 +162,8 @@ pub struct ManagerSnapshot {
   pub global_shortcut_active: bool,
   pub global_shortcut_error: Option<String>,
   pub group_chats_version: String,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub local_team_tasks_version: Option<String>,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub group_chats: Option<ChatHistory<GroupChatRecord>>,
   pub active_group_id: Option<String>,
@@ -413,6 +419,7 @@ struct WarmDesktopEntry {
   input_ready_flag: Arc<AtomicBool>,
   staged_painted: bool,
   navigation_reached: bool,
+  initial_proxy_load: webview_lifecycle::InitialProxyLoad,
   load_gen: Arc<AtomicU64>,
   last_url: Option<Url>,
   captured_identity_hint: Option<String>,
@@ -652,6 +659,8 @@ struct InnerState {
   conflicts: Vec<ConflictItem>,
   selected_provider_id: ProviderId,
   active_slot: Option<ActiveSessionSlot>,
+  #[cfg(mobile)]
+  network_view_id: Option<u64>,
   last_active_per_provider: HashMap<ProviderId, AccountKey>,
   #[cfg(desktop)]
   warm_pool: HashMap<AccountKey, WarmDesktopEntry>,
@@ -674,7 +683,6 @@ struct InnerState {
   in_flight_protocol_muse: HashMap<AccountKey, usize>,
   recent_muse_activity_ms: HashMap<AccountKey, u64>,
   group_context_synced: HashMap<(String, AccountKey), (u64, u64)>,
-  #[cfg(desktop)]
   group_member_locks: HashMap<AccountKey, Arc<tokio::sync::Mutex<()>>>,
   #[cfg_attr(not(desktop), allow(dead_code))]
   group_channel_last_account: HashMap<(String, ProviderId), AccountKey>,
@@ -1269,6 +1277,7 @@ pub struct SessionManager {
   cloud_push_notify: Arc<tokio::sync::Notify>,
   store_save_notify: Arc<tokio::sync::Notify>,
   store_disk_write_lock: tokio::sync::Mutex<()>,
+  team_dispatch_lock: tokio::sync::Mutex<()>,
   store_disk_revision: AtomicU64,
   store_disk_written_revision: AtomicU64,
   // Serialize profile deletion and incoming sync writes without holding inner across I/O.
@@ -1306,6 +1315,8 @@ pub struct SessionManager {
   #[cfg(desktop)]
   browser_bridge: Arc<crate::browser_bridge::BrowserBridgeRuntime>,
   #[cfg(desktop)]
+  local_controls: local_controls::Controls,
+  #[cfg(desktop)]
   builtin_browser_cancel: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
   #[cfg(desktop)]
   builtin_browser_ownership: Arc<tokio::sync::RwLock<()>>,
@@ -1327,6 +1338,8 @@ pub struct SessionManager {
 
 impl SessionManager {
   pub fn new(app_data_dir: PathBuf) -> Self {
+    #[cfg(not(test))]
+    crate::proxy_bridge::automatic::initialize(&app_data_dir);
     let store_path = app_data_dir.join("accounts.json");
     let mut loaded = load_or_migrate_store(&store_path);
     #[cfg(desktop)]
@@ -1412,6 +1425,7 @@ impl SessionManager {
       cloud_push_notify: Arc::new(tokio::sync::Notify::new()),
       store_save_notify: Arc::new(tokio::sync::Notify::new()),
       store_disk_write_lock: tokio::sync::Mutex::new(()),
+      team_dispatch_lock: tokio::sync::Mutex::new(()),
       store_disk_revision: AtomicU64::new(0),
       store_disk_written_revision: AtomicU64::new(0),
       profile_mutation_lock: tokio::sync::Mutex::new(()),
@@ -1445,6 +1459,8 @@ impl SessionManager {
       #[cfg(desktop)]
       browser_bridge,
       #[cfg(desktop)]
+      local_controls: local_controls::Controls::default(),
+      #[cfg(desktop)]
       builtin_browser_cancel: std::sync::Mutex::new(None),
       #[cfg(desktop)]
       builtin_browser_ownership: Arc::new(tokio::sync::RwLock::new(())),
@@ -1468,6 +1484,8 @@ impl SessionManager {
         conflicts: loaded.conflicts,
         selected_provider_id: initial_provider,
         active_slot: None,
+        #[cfg(mobile)]
+        network_view_id: None,
         last_active_per_provider: HashMap::new(),
         #[cfg(desktop)]
         warm_pool: HashMap::new(),
@@ -1488,7 +1506,6 @@ impl SessionManager {
         in_flight_protocol_muse: HashMap::new(),
         recent_muse_activity_ms: HashMap::new(),
         group_context_synced: HashMap::new(),
-        #[cfg(desktop)]
         group_member_locks: HashMap::new(),
         group_channel_last_account: HashMap::new(),
         account_last_assigned_ms: HashMap::new(),
@@ -2006,6 +2023,10 @@ impl SessionManager {
 
   #[cfg_attr(not(desktop), allow(dead_code))]
   pub fn set_main_window_focused(&self, focused: bool) {
+    #[cfg(desktop)]
+    if !focused {
+      self.invalidate_desktop_focus();
+    }
     self.main_window_focused.store(focused, Ordering::SeqCst);
   }
 
@@ -2304,6 +2325,7 @@ impl SessionManager {
 
   #[cfg(desktop)]
   pub async fn suspend_all_desktop_webviews_for_tray_hide(&self, app: &AppHandle) {
+    self.invalidate_desktop_focus();
     set_main_window_out_of_sight(true);
     let locked = self.inner.lock().await;
     *locked
@@ -2351,12 +2373,26 @@ impl SessionManager {
   #[cfg(desktop)]
   async fn apply_global_shortcut_on(app: &AppHandle, shortcut: &str) -> Result<bool, String> {
     let trimmed = shortcut.trim().to_string();
+    let mgr = app.try_state::<Arc<SessionManager>>();
+    let binding = match &mgr {
+      Some(mgr) => Some(mgr.local_controls.bindings.lock().await),
+      None => None,
+    };
+    if binding.as_deref().copied().unwrap_or(false) && local_controls::is_stop_shortcut(&trimmed) {
+      return Err("此组合键用于整机控制急停，请选择其他快捷键".into());
+    }
     let app_handle = app.clone();
     tokio::task::spawn_blocking(move || {
       use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 
       let gs = app_handle.global_shortcut();
-      let _ = gs.unregister_all();
+      // 只重绑呼出键，整机控制的急停键必须始终独立可用。
+      static TOGGLE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+      let mut previous = TOGGLE.lock().unwrap_or_else(|e| e.into_inner());
+      if let Some(old) = previous.as_deref() {
+        gs.unregister(old).map_err(|_| "原快捷键解绑失败".to_string())?;
+        *previous = None;
+      }
       if trimmed.is_empty() {
         return Ok(false);
       }
@@ -2366,6 +2402,7 @@ impl SessionManager {
         }
       })
       .map_err(|e| format!("快捷键格式无效或已被其他应用占用: {e}"))?;
+      *previous = Some(trimmed);
       Ok(true)
     })
     .await
@@ -2551,16 +2588,17 @@ impl SessionManager {
             acc.proxy_pool_node_id.as_deref(),
             false,
           ) {
-            Ok(Some((pool_name, candidates, expected_idx, _, _))) => {
-              let live_url = crate::proxy_bridge::get_account_active_pool_proxy(&acc.uuid);
-              let matched = live_url.as_ref().and_then(|u| {
+            Ok(Some((pool_name, candidates, expected_idx, pinned, _))) => {
+              let live = if pinned { None } else { crate::proxy_bridge::active_pool_route(&acc.uuid) };
+              let live_url = live.as_ref().map(|(url, _)| url);
+              let matched = live_url.and_then(|u| {
                 candidates
                   .iter()
                   .enumerate()
                   .find(|(_, (_, _, cu))| cu == u)
               });
               let (chosen_idx, failover_active) = match matched {
-                Some((idx, _)) => (idx, idx != expected_idx),
+                Some((idx, _)) => (idx, live.is_some_and(|(_, failed_over)| failed_over)),
                 None => (expected_idx, false),
               };
               let (nid, nname, nurl) = &candidates[chosen_idx];
@@ -2652,6 +2690,7 @@ impl SessionManager {
       global_shortcut_active: locked.global_shortcut_active,
       global_shortcut_error: locked.global_shortcut_error.clone(),
       group_chats_version: locked.store.group_chats.version(),
+      local_team_tasks_version: (!locked.store.local_team_tasks.is_empty()).then(|| locked.store.local_team_tasks.version()),
       group_chats: Some(locked.store.group_chats.clone()),
       active_group_id: locked.active_group_id.clone(),
       external_agents: locked.store.external_agents.clone(),
@@ -2730,6 +2769,18 @@ impl SessionManager {
       .collect()
   }
 
+  fn runnable_pool_nodes(pool: &ProxyPool) -> Vec<crate::singbox_sidecar::PoolLocalNode> {
+    let mut nodes = crate::singbox_sidecar::get_pool_local_nodes(&pool.id);
+    if !nodes.is_empty() {
+      // A refresh may remove a node before the previous listener is retired.
+      let enabled: HashSet<_> = pool.subscription_nodes.iter()
+        .filter(|n| crate::singbox_sidecar::is_runnable_node(n))
+        .map(|n| n.id.as_str()).collect();
+      nodes.retain(|n| enabled.contains(n.node_id.as_str()));
+    }
+    nodes
+  }
+
   #[allow(clippy::too_many_arguments, clippy::type_complexity)]
   fn resolve_account_pool_route_candidates_with_pools(
     pools: &[ProxyPool],
@@ -2747,7 +2798,7 @@ impl SessionManager {
     if cfg!(mobile) {
       Self::check_mobile_pool_route(pool, preferred_node_id)?;
     }
-    let sb_nodes = crate::singbox_sidecar::get_pool_local_nodes(&pool.id);
+    let sb_nodes = Self::runnable_pool_nodes(pool);
     let mut candidates: Vec<(String, String, Url)> =
       Vec::with_capacity(pool.proxies.len() + sb_nodes.len());
     for raw in &pool.proxies {
@@ -2763,12 +2814,8 @@ impl SessionManager {
         candidates.push((format!("manual:{raw}"), sanitize_proxy_display(raw), url));
       }
     }
-    // A refresh can invalidate a node before the previous listener is retired.
-    let inactive = Self::inactive_subscription_ids(pool);
     for n in sb_nodes {
-      if !inactive.contains(n.node_id.as_str()) {
-        candidates.push((n.node_id, n.name, n.url));
-      }
+      candidates.push((n.node_id, n.name, n.url));
     }
     let clean_pref = preferred_node_id.map(str::trim).filter(|s| !s.is_empty());
     let (active_idx, pinned) = if let Some(pref) = clean_pref {
@@ -2862,14 +2909,17 @@ impl SessionManager {
       else {
         return Err(format!("账号绑定的代理池（{pool_id}）不存在或暂无可用节点"));
       };
+      let plan = store.proxy_pools.iter().find(|p| p.id == pool_id)
+        .and_then(|pool| crate::proxy_bridge::automatic::Plan::for_account(account, pool, &candidates));
       let urls = candidates.into_iter().map(|(_, _, u)| u).collect();
       let preferred_idx = if pinned { Some(active_idx) } else { None };
-      let local_url = crate::proxy_bridge::resolve_pool_http_proxy(
+      let local_url = crate::proxy_bridge::resolve_account_pool_http_proxy(
         &account.uuid,
         pool_id,
         urls,
         preferred_idx,
         dynamic_rotating,
+        plan,
       )?;
       return Ok(Some(local_url));
     }
@@ -2975,6 +3025,7 @@ impl SessionManager {
         urls,
         preferred_idx,
         dynamic_rotating,
+        None,
       ))
     } else {
       Some((
@@ -2983,6 +3034,7 @@ impl SessionManager {
         Vec::new(),
         nid.map(|_| 0),
         false,
+        None,
       ))
     }
   }
@@ -3022,6 +3074,7 @@ impl SessionManager {
           false,
         )
       {
+        let plan = crate::proxy_bridge::automatic::Plan::for_account(acc, pool, &candidates);
         let urls = candidates.into_iter().map(|(_, _, u)| u).collect();
         let preferred_idx = if pinned { Some(active_idx) } else { None };
         crate::proxy_bridge::update_account_pool_route_if_present(
@@ -3030,6 +3083,7 @@ impl SessionManager {
           urls,
           preferred_idx,
           dynamic_rotating,
+          plan,
         );
       } else {
         let preferred_idx = acc
@@ -3044,11 +3098,12 @@ impl SessionManager {
           Vec::new(),
           preferred_idx,
           false,
+          None,
         );
       }
     }
     #[cfg(desktop)]
-    if let Some((uuid, pid, urls, preferred_idx, dynamic_rotating)) =
+    if let Some((uuid, pid, urls, preferred_idx, dynamic_rotating, plan)) =
       Self::build_builtin_browser_pool_route_update(
         &store.proxy_pools,
         &store.settings.builtin_browser_proxy_mode,
@@ -3062,6 +3117,7 @@ impl SessionManager {
           urls,
           preferred_idx,
           dynamic_rotating,
+          plan,
         );
       }
     }
@@ -3136,9 +3192,12 @@ impl SessionManager {
           Vec::new(),
           preferred_idx,
           false,
+          None,
         ));
         continue;
       };
+      let plan = pools.iter().find(|p| p.id == pid)
+        .and_then(|pool| crate::proxy_bridge::automatic::Plan::for_account(acc, pool, &candidates));
       let urls = candidates.into_iter().map(|(_, _, u)| u).collect();
       let preferred_idx = if pinned { Some(active_idx) } else { None };
       account_updates.push((
@@ -3147,6 +3206,7 @@ impl SessionManager {
         urls,
         preferred_idx,
         dynamic_rotating,
+        plan,
       ));
     }
     let bb_mode = Self::get_cached_builtin_browser_proxy_mode();
@@ -3778,6 +3838,19 @@ impl SessionManager {
     }
 
     self.start_webview_auto_approve_watcher(app.clone());
+    {
+      let manager = Arc::downgrade(self);
+      let app = app.clone();
+      tauri::async_runtime::spawn(async move {
+        loop {
+          crate::proxy_bridge::automatic::ROUTE_CHANGED.notified().await;
+          tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+          let Some(manager) = manager.upgrade() else { break };
+          let snap = manager.get_snapshot().await;
+          manager.emit_snapshot(&app, &snap);
+        }
+      });
+    }
     {
       let mgr_cleanup = Arc::clone(self);
       let app_cleanup = app.clone();
@@ -4670,6 +4743,7 @@ impl SessionManager {
   fn has_active_work(locked: &InnerState, key: &AccountKey) -> bool {
     let now = now_ms();
     locked.in_flight_group_members.get(key).copied().unwrap_or(0) > 0
+      || locked.group_member_locks.get(key).is_some_and(|lock| lock.try_lock().is_err())
       || locked.in_flight_protocol_muse.get(key).copied().unwrap_or(0) > 0
       || locked.warm_pool.get(key).is_some_and(|entry| entry.reply_pending_until_ms > now)
       || (key.provider_id.is_muse() && locked.muse_plugin_state.account_running(&key.uuid, now))
@@ -6072,7 +6146,7 @@ impl SessionManager {
         proxy_pool_node_id,
         true,
       )?;
-      let Some((pool_name, candidates, expected_idx, pinned, _dynamic_rotating)) = resolved else {
+      let Some((pool_name, candidates, expected_idx, pinned, dynamic_rotating)) = resolved else {
         return Err("所选代理池内没有可用节点（如已勾选订阅节点请先保存代理池）".to_string());
       };
       let req_node_clean = proxy_pool_node_id.map(str::trim).filter(|s| !s.is_empty());
@@ -6080,38 +6154,48 @@ impl SessionManager {
         acc.proxy_pool_id.as_deref().map(str::trim) == Some(pool_id)
           && acc.proxy_pool_node_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) == req_node_clean
       });
-      let live_url_opt = if matches_saved_binding {
-        crate::proxy_bridge::get_account_active_pool_proxy(probe_uuid)
+      let live = if matches_saved_binding && !pinned {
+        crate::proxy_bridge::active_pool_route(probe_uuid)
       } else {
         None
       };
-      let live_idx = live_url_opt
+      let live_idx = live
         .as_ref()
-        .and_then(|u| candidates.iter().position(|(_, _, cu)| cu == u));
+        .and_then(|(u, _)| candidates.iter().position(|(_, _, cu)| cu == u));
       let chosen_idx = live_idx.unwrap_or(expected_idx);
       let (_, raw_node_name, candidate_url) = candidates[chosen_idx].clone();
       let node_name = sanitize_proxy_display(&raw_node_name);
       let mode_label = if pinned {
         "固定"
-      } else if live_idx.is_some_and(|li| li != expected_idx) {
+      } else if dynamic_rotating {
+        "动态轮换"
+      } else if live.is_some_and(|(_, failed_over)| failed_over) {
         "自动·当前容灾"
       } else if live_idx.is_some() {
         "自动·当前生效"
       } else {
         "自动"
       };
-      Some((pool_name, node_name, mode_label, candidate_url))
+      let ticket = if matches_saved_binding && !pinned && !dynamic_rotating {
+        crate::proxy_bridge::automatic::Ticket::capture(probe_uuid, &entry_url, candidate_url.as_str(), true)
+      } else {
+        None
+      };
+      Some((pool_name, node_name, mode_label, candidate_url, ticket))
     } else {
       None
     };
 
-    if let Some((pool_name, node_name, mode_label, candidate_url)) = pool_probe {
+    if let Some((pool_name, node_name, mode_label, candidate_url, ticket)) = pool_probe {
       let route_tag = format!("池「{}」· {} ({})", pool_name, node_name, mode_label);
-      let proxy_str = candidate_url.to_string();
+      let proxy_str = platform::format_account_proxy(&candidate_url);
       let (res, exit_info) = tokio::join!(
         platform::test_account_proxy(&entry_url, &proxy_str),
         platform::probe_proxy_exit_ip(&proxy_str)
       );
+      if let Some(ticket) = ticket {
+        ticket.finish(res.as_ref().ok()).await;
+      }
       let mut result = res.map_err(|e| redact_proxy_credentials_in_text(&e))?;
       result.route_label = Some(route_tag.clone());
       result.message = redact_proxy_credentials_in_text(&result.message);
@@ -6506,6 +6590,9 @@ impl SessionManager {
     }
 
     if proxy_changed {
+      if updated.proxy_pool_id.is_none() && prev_record.proxy_pool_id.is_some() {
+        crate::proxy_bridge::update_account_pool_route_if_present(&uuid, "", Vec::new(), None, false, None);
+      }
       #[cfg(desktop)]
       Self::collect_and_sync_all_pool_routes_awaited(&candidate_store.proxy_pools, &candidate_store.accounts).await;
       // A pool keeps its local address across node changes. Do not reuse a
@@ -7886,10 +7973,15 @@ impl SessionManager {
             let expected_idx = crate::proxy_bridge::hash_pool_node_index(&acc.uuid, ordered.len());
             let live_idx = active_urls_by_uuid
               .get(&acc.uuid)
-              .and_then(|live_url| ordered.iter().position(|(_, _, u)| u == live_url));
+              .and_then(|live_url| {
+                // Manual URLs are stored without a slash; the live URL is canonical.
+                let parsed = Url::parse(live_url).ok();
+                ordered.iter().position(|(_, _, u)| u == live_url ||
+                  parsed.as_ref().is_some_and(|live| Url::parse(u).as_ref().ok() == Some(live)))
+              });
             let idx = live_idx.unwrap_or(expected_idx);
-            let mode_tag = if live_idx.is_some_and(|li| li != expected_idx) {
-              "当前容灾节点"
+            let mode_tag = if pool.dynamic_rotating {
+              "动态轮换"
             } else if live_idx.is_some() {
               "当前生效"
             } else {
@@ -7924,6 +8016,15 @@ impl SessionManager {
           }
           continue;
         }
+        planned.push(PlannedAccountProxyProbe {
+          provider_id: acc.provider_id.clone(),
+          uuid: acc.uuid.clone(),
+          target: PlannedProxyTarget::Unready {
+            message: "账号绑定的代理池不存在，已阻止直连".into(),
+            route_label: Some("代理池不可用".into()),
+          },
+        });
+        continue;
       }
 
       if let Some(raw_proxy) = acc
@@ -8007,7 +8108,7 @@ impl SessionManager {
       .ok_or_else(|| "未找到对应的服务配置".to_string())?;
     let entry_url = spec.info.entry_url;
 
-    let (accounts, pools, needs_singbox, relay_enabled) = {
+    let (accounts, pools, needs_singbox, relay_enabled, version) = {
       let locked = self.inner.lock().await;
       let accs = locked
         .store
@@ -8020,7 +8121,7 @@ impl SessionManager {
         .filter(|p| account_uuid.is_none() || accs.iter().any(|a| a.proxy_pool_id.as_ref() == Some(&p.id)))
         .cloned().collect::<Vec<_>>();
       let relay_on = locked.store.settings.relay_proxy.enabled;
-      let needs_sb = accs.iter().any(|acc| {
+      let needs_sb = cfg!(desktop) && accs.iter().any(|acc| {
         (acc.proxy_via_relay && relay_on)
           || acc.proxy_pool_id.as_deref().is_some_and(|pid| {
             pools.iter().any(|p| {
@@ -8028,7 +8129,7 @@ impl SessionManager {
             })
           })
       });
-      (accs, pools, needs_sb, relay_on)
+      (accs, pools, needs_sb, relay_on, self.proxy_config_version.load(Ordering::Acquire))
     };
 
     if needs_singbox && !self.singbox_ready.load(Ordering::Acquire) {
@@ -8040,13 +8141,17 @@ impl SessionManager {
       }
     }
 
+    if self.proxy_config_version.load(Ordering::Acquire) != version {
+      return Ok(Vec::new());
+    }
     let mut sb_nodes_by_pool: HashMap<String, Vec<(String, String, String)>> = HashMap::new();
     let mut chained_by_uuid: HashMap<String, String> = HashMap::new();
     let mut active_urls_by_uuid: HashMap<String, String> = HashMap::new();
     for acc in &accounts {
       if let Some(pid) = acc.proxy_pool_id.as_deref() {
         if !sb_nodes_by_pool.contains_key(pid) {
-          let nodes = crate::singbox_sidecar::get_pool_local_nodes(pid)
+          let nodes = pools.iter().find(|pool| pool.id == *pid)
+            .map(Self::runnable_pool_nodes).unwrap_or_default()
             .into_iter()
             .map(|n| (n.node_id, n.name, n.url.to_string()))
             .collect();
@@ -8062,7 +8167,7 @@ impl SessionManager {
       }
     }
 
-    let (mut planned, unique_proxies) = Self::plan_account_proxy_health_probes(
+    let (planned, unique_proxies) = Self::plan_account_proxy_health_probes(
       &accounts,
       &pools,
       &sb_nodes_by_pool,
@@ -8070,22 +8175,37 @@ impl SessionManager {
       &chained_by_uuid,
       &active_urls_by_uuid,
     );
-    // A post-switch check must not report a different pool member's success.
-    if account_uuid.is_some() {
-      for item in &mut planned {
-        if let PlannedProxyTarget::Pool { probe_urls, .. } = &mut item.target {
-          probe_urls.truncate(1);
+    let mut tickets: HashMap<String, Vec<crate::proxy_bridge::automatic::Ticket>> = HashMap::new();
+    for item in &planned {
+      if let PlannedProxyTarget::Pool { primary_url: Some(url), .. } = &item.target {
+        if let Some(ticket) = crate::proxy_bridge::automatic::Ticket::capture(&item.uuid, &entry_url, url, false) {
+          tickets.entry(url.clone()).or_default().push(ticket);
         }
       }
     }
-
-    let probe_results: Vec<(String, (bool, Option<u64>, String, bool))> = stream::iter(unique_proxies)
+    let result_map: HashMap<String, (bool, Option<u64>, String, bool)> = stream::iter(unique_proxies)
       .map(|proxy| {
         let target = entry_url.clone();
+        let observers = tickets.remove(&proxy).unwrap_or_default();
         async move {
-          let res = match platform::test_account_proxy(&target, &proxy).await {
-            Ok(r) => (r.ok, Some(r.latency_ms), r.message, r.target_blocked),
-            Err(e) => (false, None, e, false),
+          let _batch = if account_uuid.is_none() {
+            crate::proxy_bridge::automatic::BATCH_SLOTS.acquire().await.ok()
+          } else {
+            None
+          };
+          let _slot = crate::proxy_bridge::automatic::PROBE_SLOTS.acquire().await.ok();
+          if self.proxy_config_version.load(Ordering::Acquire) != version {
+            return (proxy, (false, None, "线路已变更".into(), false));
+          }
+          let result = platform::test_account_proxy(&target, &proxy).await;
+          if self.proxy_config_version.load(Ordering::Acquire) == version {
+            for observer in observers {
+              observer.finish(result.as_ref().ok()).await;
+            }
+          }
+          let res = match result {
+            Ok(r) => (r.ok, Some(r.latency_ms), redact_proxy_credentials_in_text(&r.message), r.target_blocked),
+            Err(e) => (false, None, redact_proxy_credentials_in_text(&e), false),
           };
           (proxy, res)
         }
@@ -8094,132 +8214,29 @@ impl SessionManager {
       .collect()
       .await;
 
-    let mut result_map: HashMap<String, (bool, Option<u64>, String, bool)> = probe_results
-      .into_iter()
-      .map(|(proxy, (ok, ms, msg, target_blocked))| {
-        (proxy, (ok, ms, redact_proxy_credentials_in_text(&msg), target_blocked))
-      })
-      .collect();
-
-    let mut extra_urls: Vec<String> = Vec::new();
-    for item in &planned {
-      if let PlannedProxyTarget::Pool { probe_urls, .. } = &item.target {
-        if probe_urls.len() > 1 {
-          let first_ok = probe_urls
-            .first()
-            .and_then(|u| result_map.get(u))
-            .is_some_and(|(ok, _, _, _)| *ok);
-          if !first_ok {
-            for u in probe_urls.iter().skip(1) {
-              if !result_map.contains_key(u) && !extra_urls.contains(u) {
-                extra_urls.push(u.clone());
-              }
-            }
-          }
-        }
-      }
+    if self.proxy_config_version.load(Ordering::Acquire) != version {
+      return Ok(Vec::new());
     }
-    if !extra_urls.is_empty() {
-      let extra_results: Vec<(String, (bool, Option<u64>, String, bool))> = stream::iter(extra_urls)
-        .map(|proxy| {
-          let target = entry_url.clone();
-          async move {
-            let res = match platform::test_account_proxy(&target, &proxy).await {
-              Ok(r) => (
-                r.ok,
-                Some(r.latency_ms),
-                redact_proxy_credentials_in_text(&r.message),
-                r.target_blocked,
-              ),
-              Err(e) => (false, None, redact_proxy_credentials_in_text(&e), false),
-            };
-            (proxy, res)
-          }
-        })
-        .buffer_unordered(4)
-        .collect()
-        .await;
-      result_map.extend(extra_results);
-    }
-
     let mut out = Vec::with_capacity(planned.len());
     for item in planned {
       match item.target {
-        PlannedProxyTarget::Pool {
-          pool_name,
-          total_nodes,
-          route_label,
-          primary_url: _,
-          fallback_url: _,
-          probe_urls,
-        } => {
-          let mut checked = 0usize;
-          let mut ok_count = 0usize;
-          let mut ok_pos: Option<usize> = None;
-          let mut best_ms: Option<u64> = None;
-          let mut first_err: Option<String> = None;
-          let mut saw_failure = false;
-          let mut all_failures_target_blocked = true;
-          for (idx, probe_url) in probe_urls.iter().enumerate() {
-            checked += 1;
-            if let Some((ok, ms, msg, target_blocked)) = result_map.get(probe_url) {
-              if *ok {
-                ok_count += 1;
-                if ok_pos.is_none() {
-                  ok_pos = Some(idx + 1);
-                }
-                if let Some(m) = ms {
-                  best_ms = Some(best_ms.map_or(*m, |prev| prev.min(*m)));
-                }
-                break;
-              } else if first_err.is_none() {
-                first_err = Some(msg.clone());
-                saw_failure = true;
-                all_failures_target_blocked = *target_blocked;
-              } else {
-                saw_failure = true;
-                all_failures_target_blocked &= *target_blocked;
-              }
-            }
-          }
-          let ok = ok_count > 0;
-          let target_blocked = !ok && saw_failure && all_failures_target_blocked;
-          let route_prefix = route_label
-            .as_ref()
-            .map(|r| format!("[{r}] "))
-            .unwrap_or_default();
+        PlannedProxyTarget::Pool { pool_name, total_nodes, route_label, probe_urls, .. } => {
+          // Only the active endpoint can answer an account health check. Backup
+          // samples are for selection and never turn a failed active route green.
+          let (ok, latency_ms, detail, target_blocked) = probe_urls.first()
+            .and_then(|url| result_map.get(url)).cloned()
+            .unwrap_or((false, None, "当前节点未就绪".to_string(), false));
           let message = if total_nodes == 0 {
-            format!("{route_prefix}代理池「{pool_name}」暂无可用节点")
-          } else if ok {
-            if ok_pos == Some(1) {
-              format!(
-                "{route_prefix}代理池「{pool_name}」可用 (抽检 1/{checked} · 共 {total_nodes} 节点 · {}ms)",
-                best_ms.unwrap_or(0)
-              )
-            } else {
-              format!(
-                "{route_prefix}代理池「{pool_name}」可用（备用第 {} 节点通畅 · 抽检 1/{checked} · 共 {total_nodes} 节点 · {}ms）",
-                ok_pos.unwrap_or(checked),
-                best_ms.unwrap_or(0)
-              )
-            }
-          } else if checked < total_nodes {
-            format!(
-              "{route_prefix}代理池「{pool_name}」部分抽测失败（已抽测 0/{checked} · 共 {total_nodes} 节点）：{}",
-              first_err.unwrap_or_else(|| "连接失败".to_string())
-            )
+            format!("代理池「{pool_name}」暂无可用节点")
           } else {
-            format!(
-              "{route_prefix}代理池「{pool_name}」全部已测节点不可用（0/{total_nodes}）：{}",
-              first_err.unwrap_or_else(|| "连接失败".to_string())
-            )
+            format!("[{}] {detail}", route_label.as_deref().unwrap_or(&pool_name))
           };
           out.push(AccountProxyHealthResult {
             provider_id: item.provider_id,
             uuid: item.uuid,
             configured: true,
             ok,
-            latency_ms: best_ms,
+            latency_ms,
             target_blocked,
             message,
             route_label,
@@ -9309,7 +9326,10 @@ impl SessionManager {
         .ok_or_else(|| "账号归属核对失败，未找到该账号".to_string())?;
 
       let removed_via_relay = locked.store.accounts[idx].proxy_via_relay;
+      self.proxy_config_version.fetch_add(1, Ordering::AcqRel);
+      crate::proxy_bridge::update_account_pool_route_if_present(&uuid, "", Vec::new(), None, false, None);
       locked.store.accounts.remove(idx);
+      locked.store.local_team_tasks.retain(|task| task.origin.owner() != Some(&key));
       for group in &mut locked.store.group_chats {
         group
           .members

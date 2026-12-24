@@ -279,8 +279,8 @@ export function renderPoolsPanel(params: PoolsPanelParams): string {
                       ? resolvePoolNodeDisplayName(curPool, acc.proxyPoolNodeId)
                       : null;
                     const hasInvalidPinnedNode = Boolean(curPool && rawNodeId && !curNodeName);
-                    const currentValue = curPool
-                      ? `pool:${curPool.id}|${acc.proxyPoolNodeId ?? ""}`
+                    const currentValue = acc.proxyPoolId
+                      ? `pool:${acc.proxyPoolId}|${acc.proxyPoolNodeId ?? ""}`
                       : acc.proxyUrl
                         ? "custom"
                         : "direct";
@@ -288,7 +288,8 @@ export function renderPoolsPanel(params: PoolsPanelParams): string {
                     const routeBadge = desktopOnly ? t("仅桌面端") : curPool
                       ? hasInvalidPinnedNode
                         ? t("{0} · 失效节点", curPool.name)
-                        : curNodeName || t("{0}·自动", curPool.name)
+                        : curNodeName || (curPool.dynamicRotating ? t("动态轮换") : t("智能优选"))
+                      : acc.proxyPoolId ? t("代理池或节点不可用")
                       : acc.proxyUrl
                         ? t("独立")
                         : t("直连");

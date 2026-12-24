@@ -233,6 +233,13 @@ fn build_tls_object_with_spider_x(
   Some(Value::Object(tls))
 }
 
+fn set_reality_mlkem(tls: &mut Value, flag: &Value) {
+  if let Some(reality) = tls.get_mut("reality") {
+    // Keep invalid input distinct from an omitted switch so selection can reject it.
+    reality["support_x25519mlkem768"] = json!(val_as_bool(flag));
+  }
+}
+
 fn build_xhttp_transport_object(
   path: Option<String>,
   host: Option<String>,
@@ -577,7 +584,7 @@ fn convert_clash_proxy_to_node(obj: &Value) -> Option<SubscriptionNode> {
       if let Some(enc) = encryption {
         out.insert("encryption".to_string(), json!(enc));
       }
-      if let Some(tls) = build_tls_object_with_spider_x(
+      if let Some(mut tls) = build_tls_object_with_spider_x(
         tls_enabled || r_pk.is_some(),
         sni,
         skip_cert,
@@ -587,6 +594,9 @@ fn convert_clash_proxy_to_node(obj: &Value) -> Option<SubscriptionNode> {
         r_sid,
         r_spx,
       ) {
+        if let Some(flag) = reality.and_then(|r| r.get("support-x25519mlkem768")) {
+          set_reality_mlkem(&mut tls, flag);
+        }
         out.insert("tls".to_string(), tls);
       }
       if let Some(tr) = transport {
@@ -888,9 +898,12 @@ fn parse_uri_line(raw_line: &str) -> Option<SubscriptionNode> {
       if let Some(enc) = encryption {
         out.insert("encryption".to_string(), json!(enc));
       }
-      if let Some(tls) =
+      if let Some(mut tls) =
         build_tls_object_with_spider_x(tls_enabled, sni, insecure, alpn, fp, r_pk, r_sid, r_spx)
       {
+        if let Some(flag) = q.get("support-x25519mlkem768") {
+          set_reality_mlkem(&mut tls, &json!(flag));
+        }
         out.insert("tls".to_string(), tls);
       }
       if let Some(t) = tr {
@@ -3833,6 +3846,54 @@ proxies:
     assert_eq!(cfg["proxies"].as_array().unwrap().len(), 6);
     assert_eq!(cfg["rules"], json!(["MATCH,REJECT"]));
     assert_eq!(cfg["unified-delay"], true);
+  }
+
+  #[test]
+  fn reality_mlkem_survives_clash_import_storage_and_selection() {
+    let yaml = r#"proxies:
+  - name: test-vision
+    type: vless
+    server: 127.0.0.1
+    port: 443
+    uuid: 11111111-2222-3333-4444-555555555555
+    network: tcp
+    flow: xtls-rprx-vision
+    tls: true
+    servername: example.test
+    reality-opts:
+      public-key: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+      short-id: abcd
+"#;
+    let parse = |extra: &str| parse_subscription_content(&format!("{yaml}{extra}")).unwrap().remove(0);
+    let legacy = parse("");
+    for (flag, expected) in [("true", true), ("false", false), (r#""false""#, false)] {
+      let node = parse(&format!("      support-x25519mlkem768: {flag}"));
+      assert_eq!(node.id, legacy.id);
+      let stored: SubscriptionNode = serde_json::from_value(serde_json::to_value(node).unwrap()).unwrap();
+      assert_eq!(stored.outbound["tls"]["reality"]["support_x25519mlkem768"], expected);
+      let Some(mihomo_runtime::Outbound::Mihomo(proxy)) =
+        mihomo_runtime::select(&stored.outbound, "test", None)
+      else {
+        panic!("expected a Mihomo route");
+      };
+      assert_eq!(proxy["reality-opts"]["support-x25519mlkem768"], expected);
+      let cfg = mihomo_delay::config_for(vec![proxy]);
+      assert_eq!(cfg["proxies"][0]["reality-opts"]["support-x25519mlkem768"], expected);
+    }
+    let bad = parse("      support-x25519mlkem768: invalid");
+    assert!(!is_runnable_node(&bad));
+  }
+
+  #[test]
+  fn reality_mlkem_xhttp_preserves_the_required_core() {
+    let uri = "vless://11111111-2222-3333-4444-555555555555@127.0.0.1:443?security=reality&pbk=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA&sid=abcd&sni=example.test&type=xhttp&support-x25519mlkem768=true";
+    let mut raw = parse_uri_line(uri).unwrap().outbound;
+    let proxy = mihomo_config::convert(&raw, "test").unwrap();
+    assert_eq!(proxy["reality-opts"]["support-x25519mlkem768"], true);
+    raw["tls"]["reality"]["spider_x"] = json!("/home");
+    assert!(matches!(mihomo_runtime::select(&raw, "test", None), Some(mihomo_runtime::Outbound::Xray)));
+    raw["tls"]["reality"]["support_x25519mlkem768"] = json!("invalid");
+    assert!(mihomo_runtime::select(&raw, "test", None).is_none());
   }
 
   #[test]

@@ -1030,6 +1030,14 @@ impl SessionManager {
         ctx_prompt = Some(format!("{note_prefix}\n\n{base_user}"));
       }
       let sync_user_msg = Self::sanitize_sync_message_for_event(&user_msg);
+      #[cfg(desktop)]
+      {
+        self.register_desktop_turn(&locked.store, &key, &assistant_id, None);
+        if let Some(request) = self.desktop_prompt(&key, &assistant_id) {
+          let base = ctx_prompt.take().unwrap_or_else(|| content.clone());
+          ctx_prompt = Some(format!("{request}\n\n{base}"));
+        }
+      }
       let msgs = &mut locked.store.cue_direct_chats[pos].messages;
       msgs.push(user_msg);
       msgs.push(assistant_msg);
@@ -1566,6 +1574,8 @@ impl SessionManager {
               true,
             )
             .await;
+          #[cfg(desktop)]
+          mgr.desktop_reply(&app_handle, &key, &assistant_msg_id, &final_reply_copy, false).await;
           mgr
             .handle_direct_reply_note_actions(
               &app_handle,
@@ -2562,8 +2572,14 @@ impl SessionManager {
     }
   }
 
-  pub(super) fn archive_current_direct_topic(chat: &mut CueDirectChatRecord) {
-    if chat.messages.is_empty() {
+  pub(super) fn archive_current_direct_topic(
+    chat: &mut CueDirectChatRecord,
+    tasks: &[crate::storage::LocalTeamTask],
+  ) {
+    let has_task = tasks.iter().any(|t| matches!(&t.origin, crate::storage::TeamOrigin::Direct { owner, topic_id }
+      if chat.provider_id.as_ref().unwrap_or(&ProviderId::cue()) == &owner.provider_id
+        && chat.account_uuid == owner.uuid && chat.active_topic_id == *topic_id));
+    if chat.messages.is_empty() && !has_task {
       return;
     }
     let topic_id = chat
@@ -2575,7 +2591,8 @@ impl SessionManager {
       .active_topic_title
       .take()
       .filter(|s| !s.trim().is_empty())
-      .unwrap_or_else(|| Self::build_topic_title_from_messages(&chat.messages));
+      .unwrap_or_else(|| if chat.messages.is_empty() { "协作任务".into() }
+        else { Self::build_topic_title_from_messages(&chat.messages) });
     let archived = DirectChatTopic {
       id: topic_id.clone(),
       title,
@@ -2618,11 +2635,12 @@ impl SessionManager {
           .info
           .short_name
       };
+      let tasks = locked.store.local_team_tasks.clone();
       if let Some(chat) = locked.store.cue_direct_chats.iter_mut().find(|c| {
         c.provider_id.as_ref().unwrap_or(&ProviderId::cue()) == &provider_id
           && c.account_uuid == uuid
       }) {
-        Self::archive_current_direct_topic(chat);
+        Self::archive_current_direct_topic(chat, &tasks);
         chat.active_topic_id = Some(format!("topic-{}", Uuid::new_v4().simple()));
         chat.active_topic_title = None;
         chat.thread_url = None;
@@ -2658,6 +2676,7 @@ impl SessionManager {
     }
     let snap = {
       let mut locked = self.inner.lock().await;
+      let tasks = locked.store.local_team_tasks.clone();
       let chat = locked
         .store
         .cue_direct_chats
@@ -2673,7 +2692,7 @@ impl SessionManager {
         .position(|t| t.id == topic_id)
         .ok_or_else(|| "未找到目标历史话题".to_string())?;
       let target = chat.archived_topics.remove(pos);
-      Self::archive_current_direct_topic(chat);
+      Self::archive_current_direct_topic(chat, &tasks);
       chat.active_topic_id = Some(target.id);
       chat.active_topic_title = Some(target.title.clone());
       chat.thread_url = target.thread_url;
@@ -2706,6 +2725,7 @@ impl SessionManager {
         c.provider_id.as_ref().unwrap_or(&ProviderId::cue()) == &provider_id
           && c.account_uuid == uuid
       }) {
+        let removed_topic = if topic_id == "__current__" { chat.active_topic_id.clone() } else { Some(topic_id.into()) };
         if topic_id == "__current__" {
           chat.messages.clear();
           chat.thread_url = None;
@@ -2715,6 +2735,8 @@ impl SessionManager {
         } else {
           chat.archived_topics.retain(|t| t.id != topic_id);
         }
+        locked.store.local_team_tasks.retain(|task| !matches!(&task.origin, crate::storage::TeamOrigin::Direct { owner, topic_id }
+          if owner.provider_id == provider_id && owner.uuid == uuid && *topic_id == removed_topic));
         self.schedule_debounced_store_save();
         self.mark_store_dirty();
       }

@@ -5,12 +5,17 @@ import android.content.ClipData
 import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.ContentValues
 import android.content.Intent
+import android.graphics.BitmapFactory
+import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
 import android.os.PersistableBundle
 import android.os.SystemClock
 import android.provider.Settings
+import android.provider.MediaStore
+import androidx.activity.result.ActivityResult
 import android.webkit.WebView
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -21,6 +26,7 @@ import androidx.core.content.FileProvider
 import androidx.webkit.ProfileStore
 import androidx.webkit.WebViewFeature
 import app.tauri.annotation.Command
+import app.tauri.annotation.ActivityCallback
 import app.tauri.annotation.InvokeArg
 import app.tauri.annotation.TauriPlugin
 import app.tauri.plugin.Channel
@@ -156,6 +162,13 @@ class ExportProfileCookiesArgs {
     var uuid: String = ""
     var allowedHosts: Array<String> = emptyArray()
     var urls: Array<String> = emptyArray()
+}
+
+@InvokeArg
+class SaveMediaArgs {
+    var path: String = ""
+    var mime: String = ""
+    var filename: String = ""
 }
 
 @InvokeArg
@@ -562,6 +575,95 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
                 invoke.resolve(ret)
             } catch (error: Exception) {
                 invoke.reject(AccountSessionLanguage.text("导出 Cookie 失败，请稍后重试", "Failed to export cookies. Please retry later."))
+            }
+        }
+    }
+
+    @Command
+    fun saveMediaToAlbum(invoke: Invoke) {
+        val args = invoke.parseArgs(SaveMediaArgs::class.java)
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            // Use a user-picked destination instead of broad legacy storage permission.
+            activity.runOnUiThread {
+                try {
+                    val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+                        addCategory(Intent.CATEGORY_OPENABLE)
+                        type = args.mime
+                        putExtra(Intent.EXTRA_TITLE, args.filename)
+                    }
+                    startActivityForResult(invoke, intent, "onMediaDestination")
+                } catch (_: Exception) {
+                    invoke.reject(AccountSessionLanguage.text("无法打开保存位置", "Cannot select a destination"))
+                }
+            }
+            return
+        }
+        thread {
+            val resolver = activity.contentResolver
+            var pending: Uri? = null
+            try {
+                val video = args.mime.startsWith("video/")
+                val collection = if (video) MediaStore.Video.Media.EXTERNAL_CONTENT_URI else MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+                val values = ContentValues().apply {
+                    put(MediaStore.MediaColumns.DISPLAY_NAME, args.filename)
+                    put(MediaStore.MediaColumns.MIME_TYPE, args.mime)
+                    put(MediaStore.MediaColumns.RELATIVE_PATH, if (video) "Movies/AgentMe" else "Pictures/AgentMe")
+                    put(MediaStore.MediaColumns.IS_PENDING, 1)
+                }
+                val uri = checkNotNull(resolver.insert(collection, values))
+                pending = uri
+                writeCachedMedia(args, uri)
+                val ready = ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }
+                check(resolver.update(uri, ready, null, null) == 1)
+                pending = null
+                invoke.resolve(JSObject().apply { put("album", true) })
+            } catch (_: Exception) {
+                pending?.let { uri -> runCatching { resolver.delete(uri, null, null) } }
+                invoke.reject(AccountSessionLanguage.text("保存失败，请检查文件格式和可用空间", "Could not save. Check the file and free space."))
+            }
+        }
+    }
+
+    private fun writeCachedMedia(args: SaveMediaArgs, destination: Uri) {
+        val source = File(args.path).canonicalFile
+        check(source.isFile && source.parentFile?.name == "media_cache")
+        val length = source.length()
+        check(length > 0)
+        FileInputStream(source).use { input ->
+            // Check the local file before publishing. A recognizable container can be audio-only.
+            if (args.mime.startsWith("video/")) {
+                val reader = MediaMetadataRetriever()
+                try {
+                    reader.setDataSource(input.fd)
+                    check(reader.extractMetadata(MediaMetadataRetriever.METADATA_KEY_HAS_VIDEO) == "yes")
+                } finally {
+                    reader.release()
+                }
+            } else {
+                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeFileDescriptor(input.fd, null, bounds)
+                check(bounds.outWidth > 0 && bounds.outHeight > 0)
+            }
+            input.channel.position(0)
+            checkNotNull(activity.contentResolver.openOutputStream(destination, "w")).use { output ->
+                check(input.copyTo(output) == length)
+            }
+        }
+    }
+
+    @ActivityCallback
+    fun onMediaDestination(invoke: Invoke, result: ActivityResult) {
+        val uri = result.data?.data
+        if (result.resultCode != Activity.RESULT_OK || uri == null) {
+            invoke.reject(AccountSessionLanguage.text("已取消保存", "Save cancelled"))
+            return
+        }
+        thread {
+            try {
+                writeCachedMedia(invoke.parseArgs(SaveMediaArgs::class.java), uri)
+                invoke.resolve(JSObject().apply { put("album", false) })
+            } catch (_: Exception) {
+                invoke.reject(AccountSessionLanguage.text("保存失败，请检查可用空间", "Could not save. Check free space."))
             }
         }
     }

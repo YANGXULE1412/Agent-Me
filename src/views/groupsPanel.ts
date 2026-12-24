@@ -23,7 +23,7 @@ function workflowModeLabel(mode?: string): string {
       return t("审校");
     case "router":
     case "commander":
-      return t("指挥官");
+      return t("指挥");
     default:
       return t("群聊");
   }

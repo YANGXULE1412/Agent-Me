@@ -578,11 +578,11 @@ pub fn format_account_proxy(proxy: &url::Url) -> String {
 /// Mobile WebViews only accept a local HTTP proxy override. The local bridge
 /// keeps SOCKS and authenticated upstreams working without exposing their
 /// credentials to the native WebView proxy API.
-#[cfg(mobile)]
+#[cfg(any(mobile, test))]
 pub fn resolve_mobile_proxy_for_webview(proxy_url: Option<&url::Url>) -> Result<Option<String>, String> {
   proxy_url
     .map(|upstream| {
-      crate::proxy_bridge::resolve_pinned_local_http_proxy(upstream)
+      crate::proxy_bridge::resolve_mobile_http_proxy(upstream)
         .map(|local| format_account_proxy(&local))
     })
     .transpose()
@@ -614,12 +614,17 @@ pub fn with_windows_account_proxy(
   proxy: Option<&url::Url>,
   app_id: &str,
 ) -> Result<tauri::webview::WebviewBuilder<tauri::Wry>, String> {
+  Ok(builder.additional_browser_args(&windows_account_browser_args(proxy, app_id)?))
+}
+
+#[cfg(windows)]
+pub(crate) fn windows_account_browser_args(proxy: Option<&url::Url>, app_id: &str) -> Result<String, String> {
   let Some(proxy) = proxy else {
-    return Ok(builder.additional_browser_args(WINDOWS_WEBVIEW2_PERF_ARGS));
+    return Ok(WINDOWS_WEBVIEW2_PERF_ARGS.to_string());
   };
   check_windows_proxy_overrides(app_id)?;
   let effective = crate::proxy_bridge::resolve_pinned_local_http_proxy(proxy)?;
-  Ok(builder.additional_browser_args(&windows_proxy_browser_args(&effective)))
+  Ok(windows_proxy_browser_args(&effective))
 }
 
 #[cfg(windows)]
