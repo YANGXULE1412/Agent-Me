@@ -313,3 +313,25 @@ async fn cold_connects_share_bounded_sampling_and_do_not_wait_for_a_slow_pool() 
   assert_eq!(guard.selection.as_ref().unwrap().order[0], 2);
   assert_eq!(guard.pinned_index, 1, "late fast result is for a future selection only");
 }
+
+#[test]
+fn rebuilding_started_route_keeps_healthy_pinned_node() {
+  let mut state = route(3);
+  let old_plan = state.selection.as_ref().unwrap().plan.clone();
+  // Mark node 1 healthy and fast, node 0 healthy and slower, then pin node 0 as started.
+  state.selection_started();
+  let rev = state.route_revision;
+  let seq0 = state.selection.as_mut().unwrap().reserve(0, false).unwrap();
+  let seq1 = state.selection.as_mut().unwrap().reserve(1, false).unwrap();
+  state.observe(rev, seq0, 0, Outcome::Reachable(80), now_ms());
+  state.observe(rev, seq1, 1, Outcome::Reachable(10), now_ms());
+  assert_eq!(state.pinned_index, 0);
+
+  // Simulate sidecar port rotation (same node keys, new local URLs).
+  let rotated: Vec<Url> = (0..3)
+    .map(|i| Url::parse(&format!("http://127.0.0.1:{}", 19000 + i)).unwrap())
+    .collect();
+  state.update_proxies(Some("account"), "pool", rotated, Some(None), false);
+  state.set_selection(Some(old_plan));
+  assert_eq!(state.pinned_index, 0, "healthy started node must not move to a faster node");
+}

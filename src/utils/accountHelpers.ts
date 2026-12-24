@@ -289,6 +289,9 @@ export function groupByMemberCategory<T extends { key: AccountKey }>(
 }
 
 export function resolveGroupMessageSenderName(state: ManagerSnapshot, msg: GroupChatMessage): string {
+  if (msg.role === "user" && (!msg.senderName || msg.senderName === "我")) {
+    return t("我");
+  }
   if (msg.sender && isExternalProviderId(msg.sender.providerId)) {
     return findExternalAgent(state, msg.sender)?.name || msg.senderName;
   }

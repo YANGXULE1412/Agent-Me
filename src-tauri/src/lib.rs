@@ -1112,6 +1112,19 @@ async fn retain_team_chat(
 }
 
 #[tauri::command]
+async fn cancel_team_task(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  id: String,
+) -> Result<(), String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以停止任务".into());
+  }
+  mgr.cancel_team_task(&app, id).await
+}
+
+#[tauri::command]
 async fn send_direct_message(
   app: AppHandle,
   mgr: State<'_, Arc<SessionManager>>,
@@ -3938,6 +3951,7 @@ pub fn run() {
       dispatch_confirmed_work,
       list_local_team_tasks,
       retain_team_chat,
+      cancel_team_task,
       resolve_direct_approval,
       clear_direct_chat,
       cancel_direct_message,

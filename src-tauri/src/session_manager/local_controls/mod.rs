@@ -245,7 +245,11 @@ impl SessionManager {
         let handle = app.clone();
         let manager = mgr.clone();
         if app.run_on_main_thread(move || {
-          let Ok(state) = manager.inner.try_lock() else { let _ = tx.send((true, None)); return };
+          let Ok(state) = manager.inner.try_lock() else {
+            let confirm = manager.local_controls.desktop.lock().unwrap().waiting_id();
+            let _ = tx.send((true, confirm));
+            return;
+          };
           let mut d = manager.local_controls.desktop.lock().unwrap();
           if d.has_approved_step() && !handle.get_window("main").as_ref().is_some_and(in_foreground) {
             manager.invalidate_desktop_focus();

@@ -49,6 +49,7 @@ const APP_COMMANDS: &[&str] = &[
   "dispatch_confirmed_work",
   "list_local_team_tasks",
   "retain_team_chat",
+  "cancel_team_task",
   "resolve_direct_approval",
   "clear_direct_chat",
   "cancel_direct_message",

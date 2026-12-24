@@ -112,6 +112,8 @@ pub struct PoolRouteState {
   pub fail_counts: Vec<u8>,
   pub cooldown_until: Vec<Option<Instant>>,
   pub last_active_url: Option<url::Url>,
+  /// Set while a running automatic route is rebuilt so a healthy node stays in place.
+  keep_pinned: bool,
 }
 
 impl PoolRouteState {
@@ -141,6 +143,7 @@ impl PoolRouteState {
       dynamic_rotating,
       rr_cursor: pinned_index,
       last_active_url: None,
+      keep_pinned: false,
     }
   }
 
@@ -173,6 +176,7 @@ impl PoolRouteState {
     // A previous connection may finish after a node change or a pool reorder.
     // Its index belongs to the old configuration only.
     self.route_revision = self.route_revision.wrapping_add(1);
+    self.keep_pinned = !pool_changed && self.selection.as_ref().is_some_and(|s| s.is_started());
     self.selection = None;
     self.pool_id = pool_id.to_string();
     self.dynamic_rotating = dynamic_rotating;
@@ -1578,9 +1582,13 @@ async fn handle_pool_client(mut client: TcpStream, state: Arc<RwLock<PoolRouteSt
                 Ok(Ok(true)) => return finish_tunnel(client, remote, false, Vec::new(), &[]).await.map(|_| ()),
                 _ => {
                   let mut guard = state.write().await;
-                  if guard.route_revision != revision { break; }
-                  guard.mark_immediate_cooldown(revision, idx);
-                  revision = guard.route_revision;
+                  // Another request may already have switched the route. Its
+                  // index no longer applies, but this request should still try
+                  // the remaining candidates before giving up.
+                  if guard.route_revision == revision {
+                    guard.mark_immediate_cooldown(revision, idx);
+                    revision = guard.route_revision;
+                  }
                   continue;
                 }
               }
@@ -1617,9 +1625,10 @@ async fn handle_pool_client(mut client: TcpStream, state: Arc<RwLock<PoolRouteSt
       }
       Err(_) => {
         let mut guard = state.write().await;
-        if guard.route_revision != revision { break; }
-        guard.mark_failure(revision, idx);
-        revision = guard.route_revision;
+        if guard.route_revision == revision {
+          guard.mark_failure(revision, idx);
+          revision = guard.route_revision;
+        }
       }
     }
   }

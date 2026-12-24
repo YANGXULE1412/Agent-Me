@@ -1,5 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import { escapeHtml, t } from "../i18n";
+import { escapeHtml, t, tBackend } from "../i18n";
 import type { ManagerSnapshot } from "../types";
 import type { DirectDraftAttachment } from "../state/uiTypes";
 import { applyRecommendation, confirmedPayload, draftIssue, memberPreview, recommendationInput, type Assignment, type TeamDraft, type TeamOrigin, type TeamTask } from "../utils/teamwork";
@@ -176,7 +176,7 @@ export function bindTeamDialog(
       const assignments = await invoke<Assignment[]>("recommend_team", input);
       applyRecommendation(draft, assignments);
     } catch (err) {
-      draft.error = String(err);
+      draft.error = tBackend(String(err));
     } finally {
       draft.planning = false;
       refresh();
@@ -190,7 +190,7 @@ export function bindTeamDialog(
     try {
       await invoke<string>("dispatch_confirmed_work", { request: confirmedPayload(draft) });
     } catch (err) {
-      draft.error = `${String(err)} · ${t("未自动重发，请先核对原话题")}`;
+      draft.error = `${tBackend(String(err))} · ${t("未自动重发，请先核对原话题")}`;
       draft.sending = false;
       refresh();
       return;

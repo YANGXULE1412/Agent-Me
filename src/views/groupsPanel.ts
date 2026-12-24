@@ -67,7 +67,7 @@ export function renderGroupsPanel(params: GroupsPanelParams): string {
               const lastTs = lastMsg?.createdAtMs ?? g.createdAtMs;
               const preview = lastMsg
                 ? lastMsg.content.trim()
-                  ? `${lastMsg.senderName || (lastMsg.role === "user" ? t("我") : "AI")}: ${lastMsg.content.trim()}`
+                  ? `${lastMsg.role === "user" && (!lastMsg.senderName || lastMsg.senderName === "我") ? t("我") : lastMsg.senderName || "AI"}: ${lastMsg.content.trim()}`
                   : lastMsg.media && lastMsg.media.length > 0
                     ? t("{0}: [附件 {1}]", lastMsg.senderName || "AI", lastMsg.media.length)
                     : t("{0} 位成员", g.members.length)

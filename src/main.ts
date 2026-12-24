@@ -2460,7 +2460,7 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
     const lastTs = lastMsg?.createdAtMs ?? g.createdAtMs;
     const rawPreview = lastMsg
       ? lastMsg.content.trim()
-        ? `${lastMsg.senderName || (lastMsg.role === "user" ? t("我") : "AI")}: ${lastMsg.content.trim()}`
+        ? `${lastMsg.role === "user" && (!lastMsg.senderName || lastMsg.senderName === "我") ? t("我") : lastMsg.senderName || "AI"}: ${lastMsg.content.trim()}`
         : lastMsg.media && lastMsg.media.length > 0
           ? t("{0}: [附件 {1}]", lastMsg.senderName || "AI", lastMsg.media.length)
           : t("{0} 位成员协同", g.members.length)
@@ -6815,13 +6815,13 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
           </div>
           ${archivedTopics
             .map(
-              (t) => `
+              (topic) => `
               <div class="direct-topic-item">
-                <button class="direct-topic-pick" data-switch-topic-id="${escapeHtml(t.id)}" type="button">
-                  <div class="direct-topic-title">${escapeHtml(t.title)}</div>
-                  <div class="direct-topic-meta">${tHtml("{0} · {1} 条消息", formatShortTime(t.updatedAtMs), t.messages.length)}</div>
+                <button class="direct-topic-pick" data-switch-topic-id="${escapeHtml(topic.id)}" type="button">
+                  <div class="direct-topic-title">${escapeHtml(topic.title === "协作任务" ? t("协作任务") : topic.title)}</div>
+                  <div class="direct-topic-meta">${tHtml("{0} · {1} 条消息", formatShortTime(topic.updatedAtMs), topic.messages.length)}</div>
                 </button>
-                <button class="mini-link-btn danger" data-delete-topic-id="${escapeHtml(t.id)}" type="button" title="${tHtml("删除话题")}">×</button>
+                <button class="mini-link-btn danger" data-delete-topic-id="${escapeHtml(topic.id)}" type="button" title="${tHtml("删除话题")}">×</button>
               </div>
             `
             )
@@ -8913,7 +8913,14 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       await invoke("retain_team_chat", { id });
       showInlineNotice(t("已保留为群聊"));
     } catch (err) {
-      showInlineNotice(String(err));
+      showInlineNotice(tBackend(String(err)));
+    }
+  }, async id => {
+    try {
+      await invoke("cancel_team_task", { id });
+      showInlineNotice(t("已停止，未开始的成员不会再发送"));
+    } catch (err) {
+      showInlineNotice(tBackend(String(err)));
     }
   });
   document.querySelectorAll<HTMLElement>("[data-team-web]").forEach(button => {

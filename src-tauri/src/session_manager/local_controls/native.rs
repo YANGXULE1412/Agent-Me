@@ -147,8 +147,9 @@ mod win {
   use super::Target;
   use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, HWND, LPARAM};
   use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetWindow, GetWindowLongPtrW, GetWindowThreadProcessId, IsWindowVisible,
-    SetForegroundWindow, ShowWindowAsync, GWL_EXSTYLE, GW_OWNER, SW_MINIMIZE, SW_RESTORE, WS_EX_TOOLWINDOW,
+    AllowSetForegroundWindow, BringWindowToTop, EnumWindows, GetWindow, GetWindowLongPtrW,
+    GetWindowThreadProcessId, IsIconic, IsWindowVisible, SetForegroundWindow, ShowWindow,
+    ShowWindowAsync, GWL_EXSTYLE, GW_OWNER, SW_MINIMIZE, SW_RESTORE, SW_SHOW, WS_EX_TOOLWINDOW,
   };
 
   #[link(name = "kernel32")]
@@ -218,7 +219,12 @@ mod win {
   pub(super) fn find(name: &str) -> Option<Target> {
     let mut query = Query { name, matches: Vec::new() };
     unsafe { EnumWindows(Some(collect), LPARAM(&mut query as *mut _ as isize)).ok()?; }
-    if query.matches.len() == 1 { query.matches.pop() } else { None }
+    let first = query.matches.first()?;
+    if query.matches.iter().all(|t| t.pid == first.pid && t.started == first.started) {
+      Some(query.matches.swap_remove(0))
+    } else {
+      None
+    }
   }
 
   pub(super) fn apply(target: &Target, action: &str) -> bool {
@@ -226,7 +232,18 @@ mod win {
     unsafe {
       if inspect(hwnd, &target.name).as_ref() != Some(target) { return false; }
       match action {
-        "focus" => SetForegroundWindow(hwnd).as_bool(),
+        "focus" => {
+          let _ = AllowSetForegroundWindow(target.pid);
+          if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+          }
+          if SetForegroundWindow(hwnd).as_bool() {
+            true
+          } else {
+            let _ = BringWindowToTop(hwnd);
+            ShowWindowAsync(hwnd, SW_SHOW).as_bool() || SetForegroundWindow(hwnd).as_bool()
+          }
+        }
         "minimize" => ShowWindowAsync(hwnd, SW_MINIMIZE).as_bool(),
         "restore" => ShowWindowAsync(hwnd, SW_RESTORE).as_bool(),
         _ => false,

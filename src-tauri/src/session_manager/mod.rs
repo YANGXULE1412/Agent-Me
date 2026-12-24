@@ -1278,6 +1278,7 @@ pub struct SessionManager {
   store_save_notify: Arc<tokio::sync::Notify>,
   store_disk_write_lock: tokio::sync::Mutex<()>,
   team_dispatch_lock: tokio::sync::Mutex<()>,
+  team_cancels: std::sync::Mutex<HashMap<String, tokio::sync::watch::Sender<bool>>>,
   store_disk_revision: AtomicU64,
   store_disk_written_revision: AtomicU64,
   // Serialize profile deletion and incoming sync writes without holding inner across I/O.
@@ -1426,6 +1427,7 @@ impl SessionManager {
       store_save_notify: Arc::new(tokio::sync::Notify::new()),
       store_disk_write_lock: tokio::sync::Mutex::new(()),
       team_dispatch_lock: tokio::sync::Mutex::new(()),
+      team_cancels: std::sync::Mutex::new(HashMap::new()),
       store_disk_revision: AtomicU64::new(0),
       store_disk_written_revision: AtomicU64::new(0),
       profile_mutation_lock: tokio::sync::Mutex::new(()),
@@ -9330,6 +9332,7 @@ impl SessionManager {
       crate::proxy_bridge::update_account_pool_route_if_present(&uuid, "", Vec::new(), None, false, None);
       locked.store.accounts.remove(idx);
       locked.store.local_team_tasks.retain(|task| task.origin.owner() != Some(&key));
+      self.stop_removed_team_tasks(&locked.store);
       for group in &mut locked.store.group_chats {
         group
           .members

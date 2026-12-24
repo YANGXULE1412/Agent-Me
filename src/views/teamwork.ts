@@ -1,4 +1,4 @@
-import { escapeHtml, t, tHtml } from "../i18n";
+import { escapeHtml, t, tBackend, tHtml } from "../i18n";
 import { sameAccountKey, formatShortTime } from "../utils/accountHelpers";
 import { draftCommander, draftIssue, materialDelivery, type TeamDraft, type TeamTask } from "../utils/teamwork";
 
@@ -23,7 +23,7 @@ export function renderTeamTasks(tasks: TeamTask[], query = ""): string {
           <div class="team-between"><strong>${escapeHtml(member.label)}</strong><span>${escapeHtml(status)}</span></div>
           ${member.instruction ? `<p>${escapeHtml(member.instruction)}</p>` : ""}
           ${member.reply && member.reply !== conclusion ? `<div class="team-text">${escapeHtml(member.reply)}</div>` : ""}
-          ${member.error ? `<p class="team-warning">${escapeHtml(member.error)}</p>` : ""}
+          ${member.error ? `<p class="team-warning">${escapeHtml(tBackend(member.error))}</p>` : ""}
         </div>`;
       }).join("");
       return `<article class="team-task" data-team-task="${escapeHtml(task.id)}">
@@ -38,12 +38,27 @@ export function renderTeamTasks(tasks: TeamTask[], query = ""): string {
           ${final && complete && task.origin.kind !== "group" ? task.savedGroupId
             ? `<span>${tHtml("已保留为群聊")}</span>`
             : `<button type="button" class="mini-link-btn" data-team-retain="${escapeHtml(task.id)}" title="${tHtml("保留任务、成员与结论，不复制原件")}">${tHtml("保留为群聊")}</button>` : ""}
+          ${!complete ? `<button type="button" class="mini-link-btn" data-team-cancel="${escapeHtml(task.id)}" title="${tHtml("未开始的成员不再发送，正在处理的会尽快停止")}">${tHtml("停止")}</button>` : ""}
         </div>
       </article>`;
     }).join("");
 }
 
-export function bindTeamTasks(render: () => void, retain: (id: string) => Promise<void>): void {
+export function bindTeamTasks(
+  render: () => void,
+  retain: (id: string) => Promise<void>,
+  cancel: (id: string) => Promise<void>,
+): void {
+  document.querySelectorAll<HTMLButtonElement>("[data-team-cancel]").forEach(button => {
+    button.onclick = async () => {
+      button.disabled = true;
+      try {
+        await cancel(button.dataset.teamCancel!);
+      } finally {
+        button.disabled = false;
+      }
+    };
+  });
   document.querySelectorAll<HTMLButtonElement>("[data-team-details]").forEach(button => {
     button.onclick = () => {
       expanded.set(button.dataset.teamDetails!, button.getAttribute("aria-expanded") !== "true");

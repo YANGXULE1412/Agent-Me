@@ -2737,6 +2737,7 @@ impl SessionManager {
         }
         locked.store.local_team_tasks.retain(|task| !matches!(&task.origin, crate::storage::TeamOrigin::Direct { owner, topic_id }
           if owner.provider_id == provider_id && owner.uuid == uuid && *topic_id == removed_topic));
+        self.stop_removed_team_tasks(&locked.store);
         self.schedule_debounced_store_save();
         self.mark_store_dirty();
       }

@@ -231,6 +231,10 @@ impl Selection {
     self.order.sort_by_cached_key(|&i| self.history[i].rank(now));
   }
 
+  pub(super) fn is_started(&self) -> bool {
+    self.started
+  }
+
   fn record(&mut self, idx: usize, result: Outcome, now: u64) {
     self.history[idx].add(now, result);
     save_sample(&self.plan.keys[idx], &self.history[idx]);
@@ -265,6 +269,10 @@ impl PoolRouteState {
       return;
     }
     self.route_revision = self.route_revision.wrapping_add(1);
+    // Rebuilding a route that is already carrying traffic (new local ports,
+    // the same node set) must not move a healthy session to a slightly faster node.
+    let keep_current = std::mem::take(&mut self.keep_pinned)
+      || self.selection.as_ref().is_some_and(|s| s.started);
     self.selection = None;
     let Some(plan) = plan else { return };
     let len = self.proxies.len();
@@ -278,11 +286,20 @@ impl PoolRouteState {
       }).collect()
     };
     self.last_active_url = None;
-    let selection = Selection::new(plan, history, self.pinned_index, now_ms());
-    if self.pinned_index != selection.order[0] {
+    let now = now_ms();
+    let mut selection = Selection::new(plan, history, self.pinned_index, now);
+    let next = if keep_current && self.pinned_index < len
+      && selection.history[self.pinned_index].rank(now).0 == 0
+    {
+      selection.started = true;
+      self.pinned_index
+    } else {
+      selection.order[0]
+    };
+    if self.pinned_index != next {
       ROUTE_CHANGED.notify_one();
     }
-    self.pinned_index = selection.order[0];
+    self.pinned_index = next;
     self.selection = Some(selection);
   }
 

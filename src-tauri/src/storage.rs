@@ -723,6 +723,8 @@ pub enum GroupReplyStatus {
   #[default]
   Done,
   NeedsAuth,
+  /// Unknown states written by another version read back as an error, never as data loss.
+  #[serde(other)]
   Error,
 }
 
@@ -980,23 +982,35 @@ pub enum TeamOrigin {
 #[serde(rename_all = "camelCase")]
 pub struct TeamMember {
   pub key: AccountKey,
+  #[serde(default)]
   pub label: String,
+  #[serde(default)]
   pub instruction: String,
+  #[serde(default)]
   pub status: GroupReplyStatus,
+  #[serde(default)]
   pub reply: String,
+  #[serde(default)]
   pub error: Option<String>,
 }
 
+// Defaults keep a task readable if a newer or older build wrote a slightly different row.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LocalTeamTask {
   pub id: String,
   pub origin: TeamOrigin,
+  #[serde(default)]
   pub goal: String,
+  #[serde(default)]
   pub created_at_ms: u64,
+  #[serde(default)]
   pub file_names: Vec<String>,
+  #[serde(default)]
   pub commander: Option<AccountKey>,
+  #[serde(default)]
   pub members: Vec<TeamMember>,
+  #[serde(default)]
   pub saved_group_id: Option<String>,
 }
 
@@ -2861,7 +2875,13 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
   }
 
   let mut local_team_tasks = root.get("localTeamTasks").and_then(|v| v.as_array())
-    .into_iter().flatten().filter_map(|v| serde_json::from_value::<LocalTeamTask>(v.clone()).ok())
+    .into_iter().flatten().filter_map(|v| match serde_json::from_value::<LocalTeamTask>(v.clone()) {
+      Ok(task) => Some(task),
+      Err(err) => {
+        eprintln!("[storage] skipped an unreadable local team task: {err}");
+        None
+      }
+    })
     .collect::<Vec<_>>();
   for task in &mut local_team_tasks {
     for member in &mut task.members {

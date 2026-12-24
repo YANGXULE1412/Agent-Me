@@ -11,6 +11,20 @@ use serde::Deserialize;
 const MAX_TEXT: usize = 20_000;
 const MAX_FILE: usize = 20 * 1024 * 1024;
 const MAX_PENDING: usize = 60;
+/// Finished tasks keep full replies; only the most recent ones stay on this device.
+const MAX_FINISHED: usize = 100;
+const STOPPED: &str = "已手动停止，已发出的内容请在原账号核对";
+
+async fn wait_cancelled(rx: &mut tokio::sync::watch::Receiver<bool>) {
+  loop {
+    if *rx.borrow_and_update() {
+      return;
+    }
+    if rx.changed().await.is_err() {
+      std::future::pending::<()>().await;
+    }
+  }
+}
 
 #[derive(Deserialize, Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
@@ -248,14 +262,15 @@ fn check_origin(store: &AccountsStoreFile, origin: &TeamOrigin) -> Result<(), St
 
 // Even a first message on an empty local conversation needs a stable archive ID.
 // No task text, files or worker replies enter the regular chat or the sync bundle.
-fn bind_topic(store: &mut AccountsStoreFile, origin: &mut TeamOrigin) {
-  let TeamOrigin::Direct { owner, topic_id } = origin else { return };
+// Returns what was changed so a failed dispatch can put the conversation back.
+fn bind_topic(store: &mut AccountsStoreFile, origin: &mut TeamOrigin) -> TopicBackup {
+  let TeamOrigin::Direct { owner, topic_id } = origin else { return TopicBackup::Unchanged };
   if topic_id.is_some() {
-    return;
+    return TopicBackup::Unchanged;
   }
   let id = format!("team-topic-{}", Uuid::new_v4().simple());
-  if let Some(chat) = store.cue_direct_chats.iter_mut().find(|chat| matches_owner(chat, owner)) {
-    chat.active_topic_id = Some(id.clone());
+  let backup = if let Some(chat) = store.cue_direct_chats.iter_mut().find(|chat| matches_owner(chat, owner)) {
+    TopicBackup::Existing(chat.active_topic_id.replace(id.clone()))
   } else {
     store.cue_direct_chats.push(CueDirectChatRecord {
       provider_id: Some(owner.provider_id.clone()),
@@ -267,8 +282,45 @@ fn bind_topic(store: &mut AccountsStoreFile, origin: &mut TeamOrigin) {
       archived_topics: vec![],
       messages: vec![],
     });
-  }
+    TopicBackup::Created
+  };
   *topic_id = Some(id);
+  backup
+}
+
+enum TopicBackup {
+  Unchanged,
+  Existing(Option<String>),
+  Created,
+}
+
+fn unbind_topic(store: &mut AccountsStoreFile, origin: &TeamOrigin, backup: TopicBackup) {
+  let TeamOrigin::Direct { owner, topic_id } = origin else { return };
+  match backup {
+    TopicBackup::Unchanged => {}
+    TopicBackup::Existing(previous) => {
+      if let Some(chat) = store.cue_direct_chats.iter_mut()
+        .find(|chat| matches_owner(chat, owner) && chat.active_topic_id == *topic_id)
+      {
+        chat.active_topic_id = previous;
+      }
+    }
+    TopicBackup::Created => store.cue_direct_chats.retain(|chat| {
+      !(matches_owner(chat, owner) && chat.messages.is_empty() && chat.archived_topics.is_empty()
+        && chat.active_topic_id == *topic_id)
+    }),
+  }
+}
+
+fn prune_finished(tasks: &mut crate::storage::ChatHistory<LocalTeamTask>) -> bool {
+  let mut finished: Vec<_> = tasks.iter().filter(|t| !t.pending()).map(|t| (t.created_at_ms, t.id.clone())).collect();
+  if finished.len() <= MAX_FINISHED {
+    return false;
+  }
+  finished.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+  let old: HashSet<String> = finished.into_iter().skip(MAX_FINISHED).map(|(_, id)| id).collect();
+  tasks.retain(|t| !old.contains(&t.id));
+  true
 }
 
 impl ConfirmedWork {
@@ -331,8 +383,40 @@ impl SessionManager {
     let matches = |task: &LocalTeamTask| matches!(&task.origin, TeamOrigin::Group { group_id } if group_id == id);
     if store.local_team_tasks.iter().any(matches) {
       store.local_team_tasks.retain(|t| !matches(t));
+      self.stop_removed_team_tasks(store);
       self.schedule_debounced_store_save();
     }
+  }
+
+  /// Stop turns that still run for tasks the user has just deleted.
+  pub(super) fn stop_removed_team_tasks(&self, store: &AccountsStoreFile) {
+    if let Ok(map) = self.team_cancels.lock() {
+      for (id, tx) in map.iter() {
+        if !store.local_team_tasks.iter().any(|t| &t.id == id) {
+          let _ = tx.send(true);
+        }
+      }
+    }
+  }
+
+  pub(crate) async fn cancel_team_task(&self, app: &AppHandle, id: String) -> Result<(), String> {
+    let snap = {
+      let mut locked = self.inner.lock().await;
+      let task = locked.store.local_team_tasks.iter_mut().find(|t| t.id == id).ok_or("未找到本机任务")?;
+      // Members still waiting never start. Turns already sent stop at the next
+      // cancellation point and are marked by the running task.
+      for member in task.members.iter_mut().filter(|m| m.status == GroupReplyStatus::Queued) {
+        member.status = GroupReplyStatus::Error;
+        member.error = Some(STOPPED.into());
+      }
+      self.schedule_debounced_store_save();
+      Self::snapshot_from_locked(&locked)
+    };
+    if let Some(tx) = self.team_cancels.lock().ok().and_then(|map| map.get(&id).cloned()) {
+      let _ = tx.send(true);
+    }
+    self.emit_snapshot(app, &snap);
+    Ok(())
   }
 
   fn check_team_key(locked: &InnerState, key: &AccountKey) -> Result<String, String> {
@@ -379,8 +463,12 @@ impl SessionManager {
     prompt: &str,
     uploads: &[DirectUploadAttachment],
     task_id: Option<&str>,
+    cancel: Option<tokio::sync::watch::Receiver<bool>>,
   ) -> Result<String, String> {
     let _guard = self.account_team_lock(key).await.lock_owned().await;
+    if cancel.as_ref().is_some_and(|rx| *rx.borrow()) {
+      return Err(STOPPED.into());
+    }
     {
       let locked = self.inner.lock().await;
       if task_id.is_some_and(|id| !locked.store.local_team_tasks.iter().any(|t| t.id == id)) {
@@ -391,12 +479,41 @@ impl SessionManager {
     #[cfg(desktop)]
     if key.provider_id.is_momo() {
       let (wv, _) = self.ensure_group_member_webview_ready(app, key).await?;
-      return self.send_momo_chat(app, None, &Uuid::new_v4().to_string(), &wv, prompt).await.map_err(|(_, e)| e);
+      if cancel.as_ref().is_some_and(|rx| *rx.borrow()) {
+        return Err(STOPPED.into());
+      }
+      let msg_id = Uuid::new_v4().to_string();
+      let send_fut = self.send_momo_chat(app, None, &msg_id, &wv, prompt);
+      return match cancel {
+        Some(mut watch) => tokio::select! {
+          res = send_fut => res.map_err(|(_, e)| e),
+          _ = wait_cancelled(&mut watch) => Err(STOPPED.into()),
+        },
+        None => send_fut.await.map_err(|(_, e)| e),
+      };
     }
-    let (_cancel, rx) = tokio::sync::oneshot::channel();
-    let result = self.execute_single_turn(app, &key.provider_id, &key.uuid, prompt, uploads, None, rx, true).await;
+    let (cancel_tx, rx) = tokio::sync::oneshot::channel();
+    let turn = self.execute_single_turn(app, &key.provider_id, &key.uuid, prompt, uploads, None, rx, true);
+    tokio::pin!(turn);
+    let mut stopped = false;
+    let result = match cancel {
+      Some(mut watch) => tokio::select! {
+        r = &mut turn => r,
+        _ = wait_cancelled(&mut watch) => {
+          stopped = true;
+          let _ = cancel_tx.send(());
+          (&mut turn).await
+        }
+      },
+      None => {
+        let result = (&mut turn).await;
+        drop(cancel_tx);
+        result
+      }
+    };
     match result {
       Ok(reply) if !reply.trim().is_empty() => Ok(reply),
+      _ if stopped => Err(STOPPED.into()),
       _ => Err("未取得有效回复或发送结果未知，请在原账号核对，未自动重发".into()),
     }
   }
@@ -442,7 +559,7 @@ impl SessionManager {
       Self::team_destination(&locked, owner)
     };
     let prompt = build_commander_system_instruction(1, 1, &goal, &workers, owner.provider_id.is_hark());
-    let answer = self.send_team_turn(app, &destination, &prompt, &[], None).await?;
+    let answer = self.send_team_turn(app, &destination, &prompt, &[], None, None).await?;
     match parse_commander_plan(&answer, &workers, owner) {
       CommanderPlan::Dispatch { tasks, .. } => Ok(tasks.into_iter().map(|t| Assignment {
         key: t.target_member,
@@ -466,7 +583,7 @@ impl SessionManager {
     request.validate_contents()?;
     let _guard = self.team_dispatch_lock.lock().await;
     let mut destinations = HashMap::new();
-    let revision = {
+    let (revision, topic_backup) = {
       let mut locked = self.inner.lock().await;
       if locked.store.local_team_tasks.iter().any(|t| t.id == request.id)
         || locked.store.group_chats.iter().any(|g| g.id == request.id)
@@ -490,7 +607,7 @@ impl SessionManager {
       if store.local_team_tasks.iter().filter(|task| task.pending()).count() >= MAX_PENDING {
         return Err("本机任务队列已满".into());
       }
-      bind_topic(store, &mut request.origin);
+      let topic_backup = bind_topic(store, &mut request.origin);
       store.local_team_tasks.push(LocalTeamTask {
         id: request.id.clone(),
         origin: request.origin.clone(),
@@ -501,18 +618,31 @@ impl SessionManager {
         members: rows,
         saved_group_id: None,
       });
-      self.bump_store_disk_revision()
+      (self.bump_store_disk_revision(), topic_backup)
     };
     if let Err(error) = self.persist_store_serialized(revision).await {
-      self.inner.lock().await.store.local_team_tasks.retain(|t| t.id != request.id);
+      let mut locked = self.inner.lock().await;
+      locked.store.local_team_tasks.retain(|t| t.id != request.id);
+      unbind_topic(&mut locked.store, &request.origin, topic_backup);
       return Err(error);
     }
+    if prune_finished(&mut self.inner.lock().await.store.local_team_tasks) {
+      self.schedule_debounced_store_save();
+    }
     let id = request.id.clone();
+    let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+    if let Ok(mut map) = self.team_cancels.lock() {
+      map.insert(id.clone(), cancel_tx);
+    }
     self.emit_snapshot(app, &self.get_snapshot().await);
     let mgr = Arc::clone(self);
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
-      mgr.run_confirmed_work(&app, request, destinations).await;
+      let task_id = request.id.clone();
+      mgr.run_confirmed_work(&app, request, destinations, cancel_rx).await;
+      if let Ok(mut map) = mgr.team_cancels.lock() {
+        map.remove(&task_id);
+      }
     });
     Ok(id)
   }
@@ -540,7 +670,13 @@ impl SessionManager {
     true
   }
 
-  async fn run_confirmed_work(self: &Arc<Self>, app: &AppHandle, request: ConfirmedWork, destinations: HashMap<AccountKey, AccountKey>) {
+  async fn run_confirmed_work(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    request: ConfirmedWork,
+    destinations: HashMap<AccountKey, AccountKey>,
+    cancel: tokio::sync::watch::Receiver<bool>,
+  ) {
     let ConfirmedWork { id, goal, commander, members, mut materials, .. } = request;
     let bodies = members.iter().map(|m| (m.key.clone(), material_text(&m.key, &materials))).collect::<HashMap<_, _>>();
     let uploads: Vec<_> = materials.iter_mut().filter_map(|file| file.original.take()).collect();
@@ -549,13 +685,20 @@ impl SessionManager {
       let destination = &destinations[&key];
       let uploads = &uploads;
       let id = &id;
+      let cancel = cancel.clone();
       async move {
+        if *cancel.borrow() {
+          // Members not yet started, and the commander's summary, never send after a stop.
+          let stopped = Err(STOPPED.to_string());
+          self.update_team_row(app, id, &key, Some(&stopped)).await;
+          return stopped;
+        }
         if !self.update_team_row(app, id, &key, None).await {
           return Err("原任务已移除".into());
         }
         let result = match &bodies[&key] {
           Ok(body) => self.send_team_turn(app, destination, &format!("{prompt}{body}"),
-            if takes_original(&key) { uploads.as_slice() } else { &[] }, Some(id)).await,
+            if takes_original(&key) { uploads.as_slice() } else { &[] }, Some(id), Some(cancel)).await,
           Err(e) => Err(e.clone()),
         };
         self.update_team_row(app, id, &key, Some(&result)).await;
@@ -753,5 +896,67 @@ mod tests {
     assert!(calls[2].1.contains("核对总计并列出三项差异"));
     assert!(!calls[0].1.contains("核对总计并列出三项差异"));
     assert!(calls[2].1.contains("结果未知") && calls[2].1.contains("完成 @其他账号"));
+  }
+
+  #[test]
+  fn unbind_topic_restores_existing_and_removes_created_placeholder() {
+    let mut work = fixture();
+    let mut store = AccountsStoreFile::default();
+    let created_backup = bind_topic(&mut store, &mut work.origin);
+    assert_eq!(store.cue_direct_chats.len(), 1);
+    unbind_topic(&mut store, &work.origin, created_backup);
+    assert!(store.cue_direct_chats.is_empty());
+
+    let mut work2 = fixture();
+    let owner = work2.origin.owner().unwrap().clone();
+    store.cue_direct_chats.push(CueDirectChatRecord {
+      provider_id: Some(owner.provider_id.clone()),
+      account_uuid: owner.uuid.clone(),
+      thread_url: None,
+      last_remote_event_id: None,
+      active_topic_id: Some("prev-topic".into()),
+      active_topic_title: None,
+      archived_topics: vec![],
+      messages: vec![],
+    });
+    let existing_backup = bind_topic(&mut store, &mut work2.origin);
+    assert_ne!(store.cue_direct_chats[0].active_topic_id.as_deref(), Some("prev-topic"));
+    unbind_topic(&mut store, &work2.origin, existing_backup);
+    assert_eq!(store.cue_direct_chats[0].active_topic_id.as_deref(), Some("prev-topic"));
+  }
+
+  #[test]
+  fn prune_finished_drops_oldest_finished_and_keeps_all_pending() {
+    let mut tasks = crate::storage::ChatHistory::<LocalTeamTask>::default();
+    for i in 0..(MAX_FINISHED + 5) {
+      let mut t = completed_task(&fixture());
+      t.created_at_ms = i as u64;
+      tasks.push(t);
+    }
+    let mut pending = completed_task(&fixture());
+    pending.created_at_ms = 0;
+    pending.members[0].status = GroupReplyStatus::Sending;
+    let pending_id = pending.id.clone();
+    tasks.push(pending);
+
+    assert!(prune_finished(&mut tasks));
+    assert_eq!(tasks.len(), MAX_FINISHED + 1);
+    assert!(tasks.iter().any(|t| t.id == pending_id));
+    let min_finished = tasks.iter().filter(|t| !t.pending()).map(|t| t.created_at_ms).min().unwrap();
+    assert_eq!(min_finished, 5);
+  }
+
+  #[test]
+  fn local_team_task_deserializes_with_defaults_and_unknown_status() {
+    let owner = key(ProviderId::muse());
+    let raw = serde_json::json!({
+      "id": Uuid::new_v4().to_string(),
+      "origin": { "kind": "web", "owner": owner },
+      "members": [{ "key": owner, "status": "some_future_state" }]
+    });
+    let task: LocalTeamTask = serde_json::from_value(raw).unwrap();
+    assert_eq!(task.goal, "");
+    assert_eq!(task.members.len(), 1);
+    assert_eq!(task.members[0].status, GroupReplyStatus::Error);
   }
 }
