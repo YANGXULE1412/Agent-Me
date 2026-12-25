@@ -720,7 +720,7 @@ class AccountWebActivity : AppCompatActivity() {
             return false
         }
 
-        private const val IDENTITY_PROBE_SCRIPT = QUOTA_HOOK_INIT_SCRIPT + """
+        private val IDENTITY_PROBE_SCRIPT = QUOTA_HOOK_INIT_SCRIPT + """
             (() => {
               try {
                 // Momo uses the same URL before and after sign-in. Ignore messages and unrelated forms.

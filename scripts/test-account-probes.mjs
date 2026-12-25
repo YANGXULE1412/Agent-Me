@@ -37,9 +37,53 @@ for (const [hostname, protocol, frame, expected] of [
 const probes = {
   "macOS/Windows": embeddedScript("IDENTITY_PROBE_JS"),
   Android: mobileInit + extract(android, 'const val QUOTA_HOOK_INIT_SCRIPT = """', '"""') +
-    extract(android, 'const val IDENTITY_PROBE_SCRIPT = QUOTA_HOOK_INIT_SCRIPT + """', '"""'),
+    extract(android, 'val IDENTITY_PROBE_SCRIPT = QUOTA_HOOK_INIT_SCRIPT + """', '"""'),
   iOS: mobileInit + extract(ios, 'let identityProbeJs = #"""', '"""#'),
 };
+
+// JVM CONSTANT_Utf8 caps compile-time string constants (including folded const val concatenations) at 65,535 bytes.
+{
+  const ktSource = readFileSync(new URL("../" + android, import.meta.url), "utf8");
+  const constSizes = new Map();
+  const constDeclRe = /\bconst\s+val\s+([A-Z0-9_]+)\s*=\s*([^\n]+)/g;
+  for (const m of ktSource.matchAll(constDeclRe)) {
+    const [, name, rhsLine] = m;
+    const rhsStart = m.index + m[0].indexOf("=") + 1;
+    let totalBytes = 0;
+    const refMatch = rhsLine.match(/^\s*([A-Z0-9_]+)\s*\+\s*"""/);
+    if (refMatch) {
+      totalBytes += constSizes.get(refMatch[1]) || 0;
+    }
+    const tripleIdx = ktSource.indexOf('"""', rhsStart);
+    const lineEnd = ktSource.indexOf("\n", rhsStart);
+    if (tripleIdx >= 0 && (lineEnd < 0 || tripleIdx < lineEnd)) {
+      const closeIdx = ktSource.indexOf('"""', tripleIdx + 3);
+      assert.ok(closeIdx > tripleIdx, `Unclosed triple-quoted string for const val ${name}`);
+      totalBytes += Buffer.byteLength(ktSource.slice(tripleIdx + 3, closeIdx), "utf8");
+    } else {
+      const quoteMatch = rhsLine.match(/^\s*"([^"]*)"/);
+      if (quoteMatch) totalBytes += Buffer.byteLength(quoteMatch[1], "utf8");
+    }
+    constSizes.set(name, totalBytes);
+    assert.ok(
+      totalBytes < 60_000,
+      `Android const val ${name} is ${totalBytes} UTF-8 bytes (>= 60000 limit; JVM CONSTANT_Utf8 max is 65535)`,
+    );
+  }
+  assert.ok(constSizes.has("QUOTA_HOOK_INIT_SCRIPT"), "Expected QUOTA_HOOK_INIT_SCRIPT const val in AccountWebActivity.kt");
+  assert.ok(!constSizes.has("IDENTITY_PROBE_SCRIPT"), "IDENTITY_PROBE_SCRIPT must not be const val (exceeds JVM 64KB UTF-8 limit)");
+  let pos = 0;
+  while ((pos = ktSource.indexOf('"""', pos)) !== -1) {
+    const close = ktSource.indexOf('"""', pos + 3);
+    assert.ok(close > pos, "Unclosed triple-quoted string in AccountWebActivity.kt");
+    const literalBytes = Buffer.byteLength(ktSource.slice(pos + 3, close), "utf8");
+    assert.ok(
+      literalBytes < 60_000,
+      `Android raw string literal at offset ${pos} is ${literalBytes} UTF-8 bytes (>= 60000 limit)`,
+    );
+    pos = close + 3;
+  }
+}
 
 // Only a real click on the official sign-in control can hand off to the desktop browser.
 {
