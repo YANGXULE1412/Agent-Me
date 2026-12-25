@@ -1,32 +1,32 @@
 {
-  "version": "0.8.25",
-  "notes": "- v0.8.25 修复组队任务中止与 CLI 安全提示、任务清理回滚、自动代理切换、整机控制提示闪烁与 Windows 窗口聚焦及英文翻译",
-  "pub_date": "2026-12-24T06:57:35Z",
-  "release_page_url": "https://github.com/YANGXULE1412/Agent-Me/releases/tag/v0.8.25",
+  "version": "0.8.26",
+  "notes": "- fix(android): avoid JVM 64KB UTF-8 const val limit in AccountWebActivity\n- v0.8.26 全端修复：macOS 14/15 兼容与通知线程、Windows 名称检测、组队取消与本机控制\n- Merge pull request #3 from 7827666/fix/macos-rounded-app-icon\n- Merge pull request #2 from 7827666/fix/macos-webkit-cookie-writes\n- fix(macOS): 为 AgentMe 应用图标添加连续圆角和透明边距\n- fix(macOS): 兼容不支持批量写入 Cookie 的 WebKit\n- chore(release): sync updates/latest.json for v0.8.25",
+  "pub_date": "2026-12-25T08:48:19Z",
+  "release_page_url": "https://github.com/YANGXULE1412/Agent-Me/releases/tag/v0.8.26",
   "platforms": {
     "macos": {
-      "url": "https://github.com/YANGXULE1412/Agent-Me/releases/download/v0.8.25/agent-me-macos-universal.app.tar.gz",
-      "sha256": "f34bf4931b1d6df8e0c44125fbc6725cf94eab41011f5e409789778c09880b3b",
+      "url": "https://github.com/YANGXULE1412/Agent-Me/releases/download/v0.8.26/agent-me-macos-universal.app.tar.gz",
+      "sha256": "79cc6b7a90627d9da9f8ddb2a586105bfe90fb7515333f7079e80a7f38e385d1",
       "filename": "agent-me-macos-universal.app.tar.gz",
-      "size": 100827517
+      "size": 101062341
     },
     "windows": {
-      "url": "https://github.com/YANGXULE1412/Agent-Me/releases/download/v0.8.25/agent-me-windows-x64-setup.exe",
-      "sha256": "192acdadaf0f358cb8700a8d8577cccbcec0deb4a1693ff25570bce89db856ea",
+      "url": "https://github.com/YANGXULE1412/Agent-Me/releases/download/v0.8.26/agent-me-windows-x64-setup.exe",
+      "sha256": "66e26908dd694b2590ec245c4b14b9131a4ab16f67cf6172777bb987f0901ada",
       "filename": "agent-me-windows-x64-setup.exe",
-      "size": 37806360
+      "size": 37817823
     },
     "android": {
-      "url": "https://github.com/YANGXULE1412/Agent-Me/releases/download/v0.8.25/agent-me-android-arm64-release.apk",
-      "sha256": "abb2ba8692af99d36f6258562249915f9710faaa0281dbb475252e31d35082da",
+      "url": "https://github.com/YANGXULE1412/Agent-Me/releases/download/v0.8.26/agent-me-android-arm64-release.apk",
+      "sha256": "f9db29c576fbeadb35938a0130c67a1a0b2146850b6cb8c10a98bdef1cd54a7d",
       "filename": "agent-me-android-arm64-release.apk",
-      "size": 31378387
+      "size": 31550419
     },
     "ios": {
-      "url": "https://github.com/YANGXULE1412/Agent-Me/releases/download/v0.8.25/agent-me-ios-unsigned.ipa",
-      "sha256": "612bb0f6295fcf1116a74c88279e2022d3d0ab69c1b1e4c0bee737986a826ced",
+      "url": "https://github.com/YANGXULE1412/Agent-Me/releases/download/v0.8.26/agent-me-ios-unsigned.ipa",
+      "sha256": "1ea23b14ef98255f15297f7bd6260242aab584b41af62450de18e7e4c8329c49",
       "filename": "agent-me-ios-unsigned.ipa",
-      "size": 13380285
+      "size": 13434839
     }
   }
 }
