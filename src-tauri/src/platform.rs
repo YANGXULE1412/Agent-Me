@@ -2183,13 +2183,34 @@ pub async fn read_macos_cookies_for_url(
   Ok((header, summary))
 }
 
+// WebKit 在主线程逐次回调。整组操作结束后才能进入下一步或使缓存失效。
+#[cfg(target_os = "macos")]
+fn macos_cookie_completion(
+  count: usize,
+  done: impl FnOnce() + 'static,
+) -> block2::RcBlock<dyn Fn()> {
+  use std::cell::Cell;
+
+  let remaining = Cell::new(count);
+  let done = Cell::new(Some(done));
+  block2::RcBlock::new(move || {
+    let left = remaining.get().saturating_sub(1);
+    remaining.set(left);
+    if left == 0 {
+      if let Some(finish) = done.take() {
+        finish();
+      }
+    }
+  })
+}
+
 #[cfg(target_os = "macos")]
 pub async fn write_macos_cookies_to_store(
   app: &tauri::AppHandle,
   uuid: Uuid,
   specs: &[ImportedCookieSpec],
 ) -> Result<(), String> {
-  use objc2::runtime::AnyObject;
+  use objc2::runtime::{AnyObject, NSObjectProtocol};
   use objc2::{AnyThread, MainThreadMarker};
   use objc2_foundation::{
     ns_string, NSArray, NSDate, NSHTTPCookie, NSHTTPCookieDomain, NSHTTPCookieExpires,
@@ -2198,7 +2219,7 @@ pub async fn write_macos_cookies_to_store(
     NSHTTPCookieValue, NSMutableDictionary, NSString, NSUUID,
   };
   use objc2_web_kit::WKWebsiteDataStore;
-  use std::cell::RefCell;
+  use std::cell::Cell;
   use std::ptr::NonNull;
 
   if specs.is_empty() {
@@ -2278,10 +2299,11 @@ pub async fn write_macos_cookies_to_store(
         return;
       }
 
-      let ns_array = NSArray::from_retained_slice(&ns_cookies);
-      let sender_cell = RefCell::new(Some(sender));
+      let pending = Cell::new(Some((sender, ns_cookies)));
       let cookie_store_for_set = cookie_store.clone();
       let set_all_cb = block2::RcBlock::new(move |existing: NonNull<NSArray<NSHTTPCookie>>| {
+        let Some((sender, ns_cookies)) = pending.take() else { return };
+        let mut conflicts = Vec::new();
         for old in unsafe { existing.as_ref() }.to_vec() {
           let old_name = old.name().to_string();
           let old_dom = old.domain().to_string().to_ascii_lowercase();
@@ -2289,16 +2311,34 @@ pub async fn write_macos_cookies_to_store(
             .iter()
             .any(|(n, conflict_dom)| n == &old_name && &old_dom == conflict_dom)
           {
-            unsafe { cookie_store_for_set.deleteCookie_completionHandler(&old, None) };
+            conflicts.push(old);
           }
         }
-        let sender_done = RefCell::new(sender_cell.borrow_mut().take());
-        let done_cb = block2::RcBlock::new(move || {
-          if let Some(tx) = sender_done.borrow_mut().take() {
-            let _ = tx.send(Ok(()));
+        let store = cookie_store_for_set.clone();
+        let write = move || {
+          // setCookies:completionHandler: 从 macOS 26 起可用，旧版 WebKit 只支持单条写入。
+          let batch = store.respondsToSelector(objc2::sel!(setCookies:completionHandler:));
+          let count = if batch { 1 } else { ns_cookies.len() };
+          let done = macos_cookie_completion(count, move || {
+            let _ = sender.send(Ok(()));
+          });
+          if batch {
+            let cookies = NSArray::from_retained_slice(&ns_cookies);
+            unsafe { store.setCookies_completionHandler(&cookies, Some(&done)) };
+          } else {
+            for cookie in &ns_cookies {
+              unsafe { store.setCookie_completionHandler(cookie, Some(&done)) };
+            }
           }
-        });
-        unsafe { cookie_store_for_set.setCookies_completionHandler(&ns_array, Some(&done_cb)) };
+        };
+        if conflicts.is_empty() {
+          write();
+        } else {
+          let deleted = macos_cookie_completion(conflicts.len(), write);
+          for old in &conflicts {
+            unsafe { cookie_store_for_set.deleteCookie_completionHandler(old, Some(&deleted)) };
+          }
+        }
       });
       unsafe { cookie_store.getAllCookies(&set_all_cb) };
     })
@@ -4370,6 +4410,27 @@ pub use tauri_plugin_account_session as mobile;
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[cfg(target_os = "macos")]
+  #[test]
+  fn macos_cookie_completion_waits_for_all_writes_and_fires_once() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    for count in [1, 3] {
+      let calls = Rc::new(Cell::new(0));
+      let completed = calls.clone();
+      let callback = macos_cookie_completion(count, move || completed.set(completed.get() + 1));
+      for _ in 1..count {
+        callback.call(());
+        assert_eq!(calls.get(), 0);
+      }
+      callback.call(());
+      assert_eq!(calls.get(), 1);
+      callback.call(());
+      assert_eq!(calls.get(), 1);
+    }
+  }
 
   #[test]
   fn a_closed_page_process_is_reaped_only_when_it_is_still_an_unowned_web_process() {
