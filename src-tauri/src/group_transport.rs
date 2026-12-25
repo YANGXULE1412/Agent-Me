@@ -467,6 +467,41 @@ enum CliStreamEvent {
 }
 
 #[cfg(desktop)]
+fn spawn_cli_child_watcher(
+  mut child: std::process::Child,
+  kill_rx: std::sync::mpsc::Receiver<()>,
+  tx_done: tokio::sync::mpsc::UnboundedSender<CliStreamEvent>,
+) -> std::thread::JoinHandle<()> {
+  std::thread::spawn(move || {
+    loop {
+      match child.try_wait() {
+        Ok(Some(status)) => {
+          let _ = tx_done.send(CliStreamEvent::Finished(Ok(status.code())));
+          return;
+        }
+        Ok(None) => {
+          if !matches!(kill_rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)) {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = tx_done.send(CliStreamEvent::Finished(Err(
+              "本地 CLI 执行超时（120 秒）".to_string(),
+            )));
+            return;
+          }
+          std::thread::sleep(Duration::from_millis(80));
+        }
+        Err(err) => {
+          let _ = tx_done.send(CliStreamEvent::Finished(Err(format!(
+            "等待 CLI 进程退出失败: {err}"
+          ))));
+          return;
+        }
+      }
+    }
+  })
+}
+
+#[cfg(desktop)]
 pub async fn execute_local_cli_turn<F>(
   agent: &ExternalAgentRecord,
   full_prompt: &str,
@@ -559,33 +594,7 @@ where
   let (kill_tx, kill_rx) = std::sync::mpsc::channel::<()>();
   let tx_done = tx.clone();
   drop(tx);
-  std::thread::spawn(move || {
-    loop {
-      match child.try_wait() {
-        Ok(Some(status)) => {
-          let _ = tx_done.send(CliStreamEvent::Finished(Ok(status.code())));
-          return;
-        }
-        Ok(None) => {
-          if kill_rx.try_recv().is_ok() {
-            let _ = child.kill();
-            let _ = child.wait();
-            let _ = tx_done.send(CliStreamEvent::Finished(Err(
-              "本地 CLI 执行超时（120 秒）".to_string(),
-            )));
-            return;
-          }
-          std::thread::sleep(Duration::from_millis(80));
-        }
-        Err(err) => {
-          let _ = tx_done.send(CliStreamEvent::Finished(Err(format!(
-            "等待 CLI 进程退出失败: {err}"
-          ))));
-          return;
-        }
-      }
-    }
-  });
+  let _ = spawn_cli_child_watcher(child, kill_rx, tx_done);
 
   let mut stdout_acc = String::new();
   let mut stderr_acc = String::new();
@@ -741,5 +750,38 @@ mod tests {
     .expect("cli agent should succeed");
     assert_eq!(cli_ok.command, "claude");
     assert_eq!(cli_ok.account_key().provider_id.as_str(), "cli");
+  }
+
+  #[cfg(desktop)]
+  #[test]
+  fn dropping_kill_tx_terminates_and_reaps_cli_child_quickly() {
+    let mut cmd = if cfg!(windows) {
+      let mut c = std::process::Command::new("cmd");
+      c.args(["/C", "ping -n 30 127.0.0.1 >nul"]);
+      c
+    } else {
+      let mut c = std::process::Command::new("sleep");
+      c.arg("30");
+      c
+    };
+    let child = cmd
+      .stdin(std::process::Stdio::null())
+      .stdout(std::process::Stdio::null())
+      .stderr(std::process::Stdio::null())
+      .spawn()
+      .expect("spawn sleep child");
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (kill_tx, kill_rx) = std::sync::mpsc::channel::<()>();
+    let handle = super::spawn_cli_child_watcher(child, kill_rx, tx);
+    let started = std::time::Instant::now();
+    drop(kill_tx);
+    handle.join().expect("watcher thread should exit cleanly");
+    assert!(
+      started.elapsed() < std::time::Duration::from_secs(1),
+      "child should be killed and reaped within 1s, took {:?}",
+      started.elapsed()
+    );
+    let event = rx.try_recv().expect("watcher should report Finished event");
+    assert!(matches!(event, super::CliStreamEvent::Finished(Err(_))));
   }
 }

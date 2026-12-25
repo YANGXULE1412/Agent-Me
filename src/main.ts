@@ -46,8 +46,8 @@ import {
 import { renderRailPanel } from "./views/railPanel";
 import { bindLocalControls, hasLocalReview, refreshLocalControls } from "./views/localControls";
 import { renderGroupsPanel } from "./views/groupsPanel";
-import { directTeamOrigin, makeTeamDraft, type TeamDraft, type TeamOrigin } from "./utils/teamwork";
-import { bindTeamDialog, documentDraft, localTaskHtml, prepareTeamDocuments } from "./views/teamActions";
+import { directTeamOrigin, makeTeamDraft, teamChannelIssue, type TeamDraft, type TeamOrigin } from "./utils/teamwork";
+import { bindTeamDialog, cancelTeamPlanning, documentDraft, hasLocalTeamTasks, localTaskHtml, prepareTeamDocuments } from "./views/teamActions";
 import { bindTeamTasks, renderTeamDialog } from "./views/teamwork";
 import { networkAccounts, renderMuseNetwork } from "./views/museNetwork";
 import { isPreviewDocument, previewDocument } from "./utils/documentPreview";
@@ -3813,7 +3813,7 @@ function renderDesktopStageArea(
             ${routeLabel ? `<span class="wx-stage-route-pill" title="${escapeHtml(routeTitle)}">${escapeHtml(routeLabel)}</span>` : ""}
           </div>
           <div class="wx-stage-actions">
-            ${activeAcc && activeAcc.authState === "authenticated" ? webTeamButton(activeAcc) : ""}
+            ${activeAcc && activeAcc.authState === "authenticated" ? webTeamButton(state, activeAcc) : ""}
             ${
               presence.state === "offline"
                 ? `<button class="wx-hdr-btn icon-only danger" data-provider-id="${escapeHtml(displayAcc.providerId)}" data-remove-uuid="${escapeHtml(displayAcc.uuid)}" type="button" title="${tHtml("移除该账号")}">${ICON_TRASH}</button>`
@@ -4306,6 +4306,9 @@ async function setModal(
 ): Promise<void> {
   if (modal.kind === "sync" && next.kind !== "sync" && modal.lanShareInfo) {
     void invoke("stop_lan_sync_share").catch(() => {});
+  }
+  if (modal.kind === "team" && modal.draft.planning && (next.kind !== "team" || next.draft !== modal.draft)) {
+    cancelTeamPlanning(modal.draft);
   }
   if (!opts?.preserveReturnStack) {
     const isParentModal =
@@ -5113,7 +5116,18 @@ function renderLazyModalPlaceholder(kind: ModalMode["kind"], loader: () => Promi
   return `<div class="${modalOverlayClass()}" role="dialog" aria-modal="true"><div class="modal-card"><div class="modal-hint">${tHtml("加载中...")}</div></div></div>`;
 }
 
-function webTeamButton(key: AccountKey): string {
+function webTeamButton(state: ManagerSnapshot, key: AccountKey): string {
+  const blocked = Boolean(teamChannelIssue(state, key));
+  if (
+    blocked &&
+    !hasLocalTeamTasks(
+      state,
+      { kind: "web", owner: { providerId: key.providerId, uuid: key.uuid } },
+      scheduleCoalescedRender
+    )
+  ) {
+    return "";
+  }
   return `<button type="button" class="wx-hdr-btn team-open" data-team-web="${escapeHtml(key.uuid)}" data-provider-id="${escapeHtml(key.providerId)}">${tHtml("组队")}</button>`;
 }
 
@@ -5541,6 +5555,7 @@ function renderAccountRowHtml(
   const switching = isSameKey(switchingKey, acc);
   const active = !switching && isSameKey(state.activeAccount, acc);
   const avatarText = computeAvatarText(acc);
+  const pendingIdentity = acc.autoAlias && !(acc.providerId === "muse" && acc.agentName);
   const isLoggedOut = acc.authState === "logged_out";
   const pageError = isLoggedOut ? null : findAccountPageError(state, acc);
   const hasPageError = Boolean(pageError);
@@ -5617,7 +5632,7 @@ function renderAccountRowHtml(
   } else if (hasPageError) {
     compactSubHtml = `<div class="account-sub auth-page-error"><span class="auth-dot-inline error"></span><span class="quota-label-text">${escapeHtml(tBackend(pageError!))}</span><button class="inline-relogin-btn" data-provider-id="${escapeHtml(acc.providerId)}" data-relogin-uuid="${escapeHtml(acc.uuid)}" type="button">${tHtml("清理重登")}</button></div>`;
   } else if (!hasDetail) {
-    const fallbackLabel = acc.autoAlias
+    const fallbackLabel = pendingIdentity
       ? t("登录后自动同步额度")
       : t("正在同步额度明细…");
     const quotaLabel = acc.quotaText ? tBackend(acc.quotaText) : fallbackLabel;
@@ -5653,7 +5668,7 @@ function renderAccountRowHtml(
 
   const avatarClass = [
     "avatar",
-    acc.autoAlias ? "pending-identity" : acc.providerId,
+    pendingIdentity ? "pending-identity" : acc.providerId,
   ].join(" ");
 
   const resolvedAvatarUrl = resolveAccountAvatarUrl(acc);
@@ -5929,7 +5944,7 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
               ${timeText ? `<span class="wx-chat-time">${escapeHtml(timeText)}</span>` : ""}
             </div>
             <div class="wx-chat-sub wx-mob-account-sub">
-              ${!lightweight && acc.authState === "authenticated" ? webTeamButton(acc) : ""}
+              ${!lightweight && acc.authState === "authenticated" ? webTeamButton(state, acc) : ""}
               ${preview ? `<span class="wx-chat-preview ${presence.state === "offline" ? "warn" : ""}">${escapeHtml(preview)}</span>` : ""}
               <span class="wx-mob-caption">${renderMobileQuotaCaption(sidebarQuota, Boolean(preview), lightweight)}</span>
             </div>
@@ -6912,7 +6927,7 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
           <button id="direct-attach-btn" class="btn direct-attach-btn" type="button" title="${escapeHtml(attachTitle)}" ${cueDirectSending ? "disabled" : ""}>+</button>
           <button id="direct-template-btn" class="btn direct-attach-btn" type="button" title="${tHtml("管理 / 插入 Prompt 模板（输入 / 也可呼出）")}">${ICON_TEMPLATE}</button>
           <button id="direct-note-btn" class="btn direct-attach-btn" type="button" title="${tHtml("从笔记本引用内容")}">${ICON_NOTEBOOK_SM}</button>
-          <button id="team-start" class="btn team-open" type="button" title="${tHtml("让当前账号担任指挥，确认后再派发")}" ${cueDirectSending || busyMsg ? "disabled" : ""}>${tHtml("组队")}</button>
+          ${!teamChannelIssue(state, cfg) ? `<button id="team-start" class="btn team-open" type="button" title="${tHtml("让当前账号担任指挥，确认后再派发")}" ${cueDirectSending || busyMsg ? "disabled" : ""}>${tHtml("组队")}</button>` : ""}
           <textarea
             id="cue-direct-input"
             class="group-chat-input"
@@ -8930,7 +8945,11 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         kind: "web",
         owner: { providerId: button.dataset.providerId!, uuid: button.dataset.teamWeb! },
       };
-      void openTeam(makeTeamDraft(state, origin, true, "", []));
+      const draft = makeTeamDraft(state, origin, true, "", []);
+      if (teamChannelIssue(state, origin.owner)) {
+        draft.history = true;
+      }
+      void openTeam(draft);
     };
   });
   if (modal.kind === "team") {
@@ -18509,6 +18528,7 @@ async function bootstrap(): Promise<void> {
     const renamedMuse = acc.providerId === "muse" &&
       (acc.alias !== patch.alias || acc.agentName !== (patch.agentName ?? null));
     acc.alias = patch.alias;
+    acc.autoAlias = patch.autoAlias ?? acc.autoAlias;
     acc.agentName = patch.agentName ?? null;
     acc.avatarUrl = patch.avatarUrl ?? null;
     acc.quotaText = patch.quotaText ?? null;
@@ -19113,6 +19133,7 @@ async function bootstrap(): Promise<void> {
     if (modal.kind !== "none") {
       if (
         ev.key === "Escape" &&
+        !isModalCloseBlocked(modal) &&
         !(modal.kind === "add" && modal.saving) &&
         !(modal.kind === "rename" && modal.saving) &&
         !(modal.kind === "group" && modal.saving) &&
@@ -19140,7 +19161,11 @@ async function bootstrap(): Promise<void> {
         !(modal.kind === "update" && updateState.installing)
       ) {
         ev.preventDefault();
-        await setModal({ kind: "none" });
+        if (modal.kind === "team") {
+          await closeCurrentModal();
+        } else {
+          await setModal({ kind: "none" });
+        }
       }
       return;
     }

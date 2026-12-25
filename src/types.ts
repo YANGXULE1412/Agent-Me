@@ -883,6 +883,7 @@ export interface AccountMetaPatchEvent {
   providerId: ProviderId;
   accountUuid: string;
   alias: string;
+  autoAlias?: boolean;
   agentName?: string | null;
   avatarUrl?: string | null;
   quotaText?: string | null;

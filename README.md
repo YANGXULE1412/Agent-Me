@@ -172,7 +172,9 @@ cargo test --manifest-path src-tauri/Cargo.toml --offline --locked --lib package
 
 Muse 插件在线数是所有账号的汇总。若当前账号报错，查看右栏对应行，代理隧道故障时先核对该账号的节点或系统代理。可单独重连失败账号。批量修改代理池后，`session_manager/mod.rs` 的 `pool_route_changed` 判断固定节点是否受影响，`session_manager/muse_browser_share.rs` 的 `prepare_muse_restarts` 只替换已登录账号的现有通道。运行 `node scripts/test-account-switch.mjs` 验证多账号提示和过期检测结果。
 
-桌面侧栏昵称不更新时，检查 `webview_scripts.rs` 的 `extractAgentName`、`webview_lifecycle.rs` 的 `apply_detected_agent_name_locked` 和 `sidebarAccountName`。左栏优先显示已识别的 Muse 昵称，手动备注仍可搜索。用 `node scripts/test-account-probes.mjs` 验证聊天顶部头像下的昵称、右侧大头像与「空闲中」或「已连接」之间的昵称，以及两次检查之间短暂打开资料卡的情况。仅在有聊天输入框且未能识别昵称时，才用「聊天 — 昵称」格式的页面标题兜底。运行 `cargo test --manifest-path src-tauri/Cargo.toml --locked --offline --lib agent_name` 和 `node scripts/test-account-switch.mjs` 验证连续改名、未读数字、页面加载失败和切换账号后的显示。仍需在 Windows 实机确认两种布局。
+Muse 昵称不更新时，先检查 `src-tauri/src/session_manager/agent_name.js`。四端共用这段脚本，识别聊天顶部头像下方和资料卡头像与状态之间的名字。仅在有聊天输入框且没有可靠昵称时，才用「聊天 — 昵称」格式的页面标题兜底。桌面端在两次常规检查之间只检查前台账号的昵称标签和接口值是否变化。预热、连接状态和未读数不能替代已确认的昵称。
+
+继续检查 `webview_lifecycle.rs` 的 `apply_detected_agent_name_locked`、`sync_ops.rs` 的 `merge_synced_account_identity` 和前端 `sidebarAccountName`。左栏优先显示 Muse 昵称，手动备注仍可搜索。运行 `node scripts/test-account-probes.mjs`、`node scripts/test-account-switch.mjs` 和 `cargo test --manifest-path src-tauri/Cargo.toml --locked --offline --lib agent_name` 验证连续改名、短暂打开资料卡、切号及重启后的显示。Windows 实机验收时，在聊天页和资料卡各改名一次，再切回原账号核对左栏和窗口标题。
 
 若左栏可切号但个别 Muse 网页无法输入或关闭资料页，先区分整页无响应和图片加载慢。检查 `webview_scripts.rs` 的 `appendRawEmails` 和 `webview_lifecycle.rs` 的 `identity_probe_channel`。长段内嵌图片数据曾导致网页主线程长时间忙于文本匹配。原生端等待超时后，脚本可能还在执行，同一页面需等回调完成或释放后再检测。运行 `cargo test --manifest-path src-tauri/Cargo.toml --locked --offline --lib identity_probe` 覆盖长文本、超时、切页和迟到的回调。手动重载网页前先保留未发送的草稿。
 

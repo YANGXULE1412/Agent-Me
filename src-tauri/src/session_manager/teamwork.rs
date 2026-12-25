@@ -14,6 +14,52 @@ const MAX_PENDING: usize = 60;
 /// Finished tasks keep full replies; only the most recent ones stay on this device.
 const MAX_FINISHED: usize = 100;
 const STOPPED: &str = "已手动停止，已发出的内容请在原账号核对";
+const PLANNING_CANCEL_PREFIX: &str = "__planning__";
+
+struct PlanningCancelGuard<'a> {
+  cancels: &'a std::sync::Mutex<HashMap<String, tokio::sync::watch::Sender<bool>>>,
+  token: String,
+}
+
+impl Drop for PlanningCancelGuard<'_> {
+  fn drop(&mut self) {
+    if let Ok(mut map) = self.cancels.lock() {
+      map.remove(&self.token);
+    }
+  }
+}
+
+fn signal_planning_cancels(
+  cancels: &std::sync::Mutex<HashMap<String, tokio::sync::watch::Sender<bool>>>,
+  id: &str,
+) -> Option<usize> {
+  if id == PLANNING_CANCEL_PREFIX {
+    let mut count = 0;
+    if let Ok(map) = cancels.lock() {
+      for tx in map.values() {
+        let _ = tx.send(true);
+        count += 1;
+      }
+    }
+    return Some(count);
+  }
+  if let Some(token) = id.strip_prefix("__planning__:") {
+    let mut count = 0;
+    if let Ok(map) = cancels.lock() {
+      if token.is_empty() {
+        for tx in map.values() {
+          let _ = tx.send(true);
+          count += 1;
+        }
+      } else if let Some(tx) = map.get(token) {
+        let _ = tx.send(true);
+        count += 1;
+      }
+    }
+    return Some(count);
+  }
+  None
+}
 
 async fn wait_cancelled(rx: &mut tokio::sync::watch::Receiver<bool>) {
   loop {
@@ -400,6 +446,9 @@ impl SessionManager {
   }
 
   pub(crate) async fn cancel_team_task(&self, app: &AppHandle, id: String) -> Result<(), String> {
+    if signal_planning_cancels(&self.team_planning_cancels, &id).is_some() {
+      return Ok(());
+    }
     let snap = {
       let mut locked = self.inner.lock().await;
       let task = locked.store.local_team_tasks.iter_mut().find(|t| t.id == id).ok_or("未找到本机任务")?;
@@ -465,7 +514,15 @@ impl SessionManager {
     task_id: Option<&str>,
     cancel: Option<tokio::sync::watch::Receiver<bool>>,
   ) -> Result<String, String> {
-    let _guard = self.account_team_lock(key).await.lock_owned().await;
+    let lock = self.account_team_lock(key).await;
+    let _guard = match cancel.clone() {
+      Some(mut watch) => tokio::select! {
+        biased;
+        _ = wait_cancelled(&mut watch) => return Err(STOPPED.into()),
+        guard = lock.lock_owned() => guard,
+      },
+      None => lock.lock_owned().await,
+    };
     if cancel.as_ref().is_some_and(|rx| *rx.borrow()) {
       return Err(STOPPED.into());
     }
@@ -558,8 +615,17 @@ impl SessionManager {
       }
       Self::team_destination(&locked, owner)
     };
+    let planning_token = Uuid::new_v4().to_string();
+    let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+    if let Ok(mut map) = self.team_planning_cancels.lock() {
+      map.insert(planning_token.clone(), cancel_tx);
+    }
+    let _planning_guard = PlanningCancelGuard {
+      cancels: &self.team_planning_cancels,
+      token: planning_token,
+    };
     let prompt = build_commander_system_instruction(1, 1, &goal, &workers, owner.provider_id.is_hark());
-    let answer = self.send_team_turn(app, &destination, &prompt, &[], None, None).await?;
+    let answer = self.send_team_turn(app, &destination, &prompt, &[], None, Some(cancel_rx)).await?;
     match parse_commander_plan(&answer, &workers, owner) {
       CommanderPlan::Dispatch { tasks, .. } => Ok(tasks.into_iter().map(|t| Assignment {
         key: t.target_member,
@@ -958,5 +1024,44 @@ mod tests {
     assert_eq!(task.goal, "");
     assert_eq!(task.members.len(), 1);
     assert_eq!(task.members[0].status, GroupReplyStatus::Error);
+  }
+
+  #[tokio::test]
+  async fn planning_cancel_signals_active_watch_senders_and_cleans_up_on_drop() {
+    let cancels = std::sync::Mutex::new(HashMap::new());
+    let (tx_a, mut rx_a) = tokio::sync::watch::channel(false);
+    let (tx_b, mut rx_b) = tokio::sync::watch::channel(false);
+    {
+      let mut map = cancels.lock().unwrap();
+      map.insert("tok-a".to_string(), tx_a);
+      map.insert("tok-b".to_string(), tx_b);
+    }
+    let guard_a = PlanningCancelGuard {
+      cancels: &cancels,
+      token: "tok-a".to_string(),
+    };
+    let guard_b = PlanningCancelGuard {
+      cancels: &cancels,
+      token: "tok-b".to_string(),
+    };
+
+    assert_eq!(signal_planning_cancels(&cancels, "regular-task-id"), None);
+    assert!(!*rx_a.borrow());
+    assert!(!*rx_b.borrow());
+
+    assert_eq!(signal_planning_cancels(&cancels, "__planning__:tok-a"), Some(1));
+    tokio::time::timeout(std::time::Duration::from_millis(200), wait_cancelled(&mut rx_a))
+      .await
+      .expect("targeted planning cancel should wake rx_a");
+    assert!(!*rx_b.borrow());
+
+    assert_eq!(signal_planning_cancels(&cancels, "__planning__"), Some(2));
+    tokio::time::timeout(std::time::Duration::from_millis(200), wait_cancelled(&mut rx_b))
+      .await
+      .expect("global __planning__ cancel should wake rx_b");
+
+    drop(guard_a);
+    drop(guard_b);
+    assert_eq!(signal_planning_cancels(&cancels, "__planning__"), Some(0));
   }
 }

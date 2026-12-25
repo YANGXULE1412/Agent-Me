@@ -7,7 +7,7 @@ async function loadModule(entry) {
     configFile: false, logLevel: "error",
     build: {
       write: false, lib: { entry, formats: ["es"] },
-      rollupOptions: { output: { inlineDynamicImports: true } },
+      rollupOptions: { external: [/^pdfjs-dist\//], output: { inlineDynamicImports: true } },
     },
   });
   const source = Buffer.from(bundle.output[0].code).toString("base64");
@@ -126,4 +126,62 @@ tasks[0].savedGroupId = "kept";
 assert(!renderTeamTasks(tasks).includes("data-team-retain"));
 tasks[0].members[1].status = "sending";
 assert.match(renderTeamTasks(tasks), /核实结果/);
+
+// Regression test: >30 blocked accounts must not evict presence cache or trigger an infinite IPC/render loop.
+{
+  let ipcCalls = 0;
+  let activeWithTasks = new Set(["blocked-0", "blocked-35"]);
+  globalThis.window = {
+    __TAURI_INTERNALS__: {
+      invoke: async (cmd, args) => {
+        if (cmd === "list_local_team_tasks") {
+          ipcCalls += 1;
+          const uid = args?.origin?.owner?.uuid;
+          return activeWithTasks.has(uid) ? [{ id: `task-${uid}` }] : [];
+        }
+        return [];
+      },
+    },
+  };
+  const { hasLocalTeamTasks } = await loadModule("src/views/teamActions.ts");
+  const blockedOrigins = Array.from({ length: 40 }, (_, i) => ({
+    kind: "web",
+    owner: { providerId: "momo", uuid: `blocked-${i}` },
+  }));
+  let refreshes = 0;
+  const renderPass = (version) => {
+    const snap = { ...state, platform: "ios", localTeamTasksVersion: version };
+    return blockedOrigins.map(o => hasLocalTeamTasks(snap, o, () => { refreshes += 1; }));
+  };
+
+  // Render 1: initial miss fires exactly 40 IPCs and does not evict index 0.
+  assert.deepEqual(renderPass("v1"), new Array(40).fill(false));
+  assert.equal(ipcCalls, 40);
+  await new Promise(r => setTimeout(r, 10));
+  assert.equal(refreshes, 2, "only the 2 accounts with tasks should trigger refresh");
+
+  // Render 2 & 3: 100% cache hit, 0 new IPCs, both index 0 and index 35 report true.
+  const pass2 = renderPass("v1");
+  const pass3 = renderPass("v1");
+  assert.equal(ipcCalls, 40, "subsequent renders at same version must not re-fire IPCs");
+  assert.equal(refreshes, 2);
+  assert.equal(pass2[0], true, "index 0 must not be evicted by >30 accounts");
+  assert.equal(pass2[35], true);
+  assert.equal(pass2.filter(Boolean).length, 2);
+  assert.deepEqual(pass3, pass2);
+
+  // Version bump invalidates cleanly and settles in 1 pass.
+  activeWithTasks = new Set(["blocked-0"]);
+  renderPass("v2");
+  assert.equal(ipcCalls, 80);
+  await new Promise(r => setTimeout(r, 10));
+  const passV2 = renderPass("v2");
+  assert.equal(ipcCalls, 80, "v2 should settle without further IPCs");
+  assert.equal(passV2[0], true);
+  assert.equal(passV2[35], false);
+
+  // Clearing version clears cache with 0 IPCs.
+  assert.deepEqual(renderPass(undefined), new Array(40).fill(false));
+  assert.equal(ipcCalls, 80);
+}
 console.log("Team confirmation, account/topic binding, document delivery, mobile filtering, partial failure and task cards passed.");

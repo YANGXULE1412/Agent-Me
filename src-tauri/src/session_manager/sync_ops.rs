@@ -368,8 +368,7 @@ impl SessionManager {
         !s.is_empty()
           && s.chars().count() <= 40
           && !s.contains('@')
-          && !Self::is_task_like_agent_name(s)
-          && !(provider_id.is_muse() && Self::is_muse_chat_label(s))
+          && !Self::is_agent_name_noise(provider_id, s)
       })
       .map(ToString::to_string)
   }
@@ -382,16 +381,14 @@ impl SessionManager {
     if let Some(inc_agent) =
       Self::sanitize_synced_agent_name(&incoming.provider_id, incoming.agent_name.as_deref())
     {
-      let existing_invalid = existing.agent_name.as_deref().is_some_and(|s| {
-        Self::is_task_like_agent_name(s)
-          || (existing.provider_id.is_muse() && Self::is_muse_chat_label(s))
-      });
+      let existing_invalid = existing.agent_name.as_deref()
+        .is_some_and(|s| Self::is_agent_name_noise(&existing.provider_id, s));
       if accept_cookie || existing.agent_name.is_none() || existing_invalid {
         existing.agent_name = Some(inc_agent);
       }
     }
     let inc_alias_trim = incoming.alias.trim();
-    if !inc_alias_trim.is_empty() {
+    if !inc_alias_trim.is_empty() && !Self::is_stale_muse_alias(incoming) {
       let ext_placeholder = Self::is_placeholder_alias(&existing.alias);
       let inc_placeholder = Self::is_placeholder_alias(inc_alias_trim);
       if !inc_placeholder && (existing.auto_alias || ext_placeholder || !incoming.auto_alias) {
@@ -664,6 +661,10 @@ impl SessionManager {
           continue;
         }
         incoming.uuid = norm_uuid.clone();
+        if Self::is_stale_muse_alias(&incoming) {
+          incoming.alias = "已登录账号".into();
+          incoming.auto_alias = true;
+        }
         incoming.agent_name =
           Self::sanitize_synced_agent_name(&incoming.provider_id, incoming.agent_name.as_deref());
         if locked.store.accounts.iter().any(|existing| {

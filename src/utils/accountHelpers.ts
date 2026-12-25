@@ -34,10 +34,14 @@ export function localizeAccountAlias(alias: string | null | undefined): string {
   return alias ?? "";
 }
 
+const museAction = /^(?:Muse|动态|Feed|文档|Documents|通话|邀请|批准记录|call|invite|approval (?:history|log|records))$/i;
+const museStatus = /(?:正在(?:预热|连接|重连|启动|初始化|唤醒|思考|工作)|(?:^|^Muse|[\s·•])(?:(?:预热|连接|重连|启动|初始化|唤醒|工作|思考|休眠)中|空闲中?|已连接|已断开|已休眠|待命|在线|忙碌|warming up|connecting|reconnecting|initializing|starting up|waking up|idle|connected|working|thinking|sleeping|busy))[.…]*$/i;
+
 export function sidebarAccountName(acc: AccountRecord): string {
   const alias = localizeAccountAlias(acc.alias);
-  const name = acc.providerId === "muse" ? acc.agentName?.trim() : "";
-  if (!name || /^(?:[(（]\s*\d+\+?\s*[)）]\s*)?(?:聊天|chats?)(?:\s*[(（]\s*\d+\+?\s*[)）])?$/i.test(name)) return alias;
+  const name = acc.providerId === "muse" ? acc.agentName?.trim().replace(/\s+/g, " ") : "";
+  if (!name || museAction.test(name) || museStatus.test(name) ||
+      /^(?:(?:.*·\s*)?[(（]\s*\d+\+?\s*[)）]\s*)?(?:聊天|chats?)(?:\s*[(（]\s*\d+\+?\s*[)）])?$/i.test(name)) return alias;
   return name;
 }
 

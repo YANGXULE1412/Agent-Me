@@ -3974,10 +3974,14 @@ impl SessionManager {
       (spec, target_entry_url, account)
     };
 
-    let timezone_init_script = Self::build_mobile_session_init_script(
+    let mut timezone_init_script = Self::build_mobile_session_init_script(
       account.timezone.as_deref(),
       !opening_network && self.auto_approve.load(Ordering::SeqCst),
     );
+    if account.provider_id.is_muse() {
+      // Use the existing per-session script on initial load and on restored mobile views.
+      timezone_init_script.get_or_insert_with(String::new).push_str(MOBILE_MUSE_AGENT_INIT_JS);
+    }
     let resolved_mobile_proxy_upstream = {
       let locked = self.inner.lock().await;
       Self::resolve_account_effective_proxy_strict(&locked.store, &account)
@@ -4969,14 +4973,31 @@ impl SessionManager {
       let meta_center_probe_inflight = Arc::new(std::sync::atomic::AtomicBool::new(false));
       let mut popup_probe = (String::new(), Arc::default());
       let mut next_delay_ms: Option<u64> = None;
+      let mut name_watch: Option<(String, std::sync::Weak<Mutex<()>>)> = None;
       loop {
         if let Some(delay_ms) = next_delay_ms.take() {
           if consecutive_logged_out == 1 || consecutive_page_error == 1 {
             tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
           } else {
-            tokio::select! {
-              _ = tokio::time::sleep(std::time::Duration::from_millis(delay_ms)) => {},
-              _ = probe_notify.notified() => {},
+            let due = tokio::time::sleep(std::time::Duration::from_millis(delay_ms));
+            tokio::pin!(due);
+            let watch = name_watch.take();
+            loop {
+              tokio::select! {
+                _ = &mut due => break,
+                _ = probe_notify.notified() => break,
+                _ = tokio::time::sleep(std::time::Duration::from_millis(1500)),
+                    if watch.is_some() && mgr.active_view_id.load(Ordering::SeqCst) == view_instance_id => {
+                  let Some((label, gate)) = &watch else { break };
+                  if gate.strong_count() == 0 || mgr.active_view_id.load(Ordering::SeqCst) != view_instance_id {
+                    break;
+                  }
+                  let Some(view) = app.get_webview(label) else { break };
+                  if Self::muse_name_changed(&view, gate).await {
+                    break;
+                  }
+                }
+              }
             }
           }
         }
@@ -5050,7 +5071,7 @@ impl SessionManager {
           }
           break;
         };
-        let Some(probe) = Self::eval_identity_probe(&main_wv, probe_gate).await else {
+        let Some(probe) = Self::eval_identity_probe(&main_wv, probe_gate.clone()).await else {
           next_delay_ms = Some(if tick_count < 6 { 800 } else { 6500 });
           continue;
         };
@@ -5114,6 +5135,9 @@ impl SessionManager {
         };
 
         if probe.is_auth {
+          if is_active_slot && key.provider_id.is_muse() {
+            name_watch = Some((wv_label, probe_gate));
+          }
           has_confirmed_auth = true;
           consecutive_auth_ticks = consecutive_auth_ticks.saturating_add(1);
           consecutive_logged_out = 0;
@@ -5312,6 +5336,21 @@ impl SessionManager {
         let _ = sender.send(raw);
       }
     }))
+  }
+
+  #[cfg(desktop)]
+  async fn muse_name_changed(webview: &tauri::Webview, gate: &std::sync::Weak<Mutex<()>>) -> bool {
+    // Use the same one-in-flight limit as a full probe. A positive signal only
+    // wakes that probe, which still checks authentication and the view instance.
+    let Some((rx, callback)) = Self::identity_probe_channel(gate) else { return false };
+    let js = "Boolean(!document.hidden && window.__maamMuseNameChanged?.())";
+    if webview.eval_with_callback(js, callback).is_err() {
+      return false;
+    }
+    matches!(
+      tokio::time::timeout(std::time::Duration::from_millis(500), rx).await,
+      Ok(Ok(raw)) if raw == "true" && gate.strong_count() != 0
+    )
   }
 
   #[cfg(desktop)]
@@ -5772,7 +5811,8 @@ impl SessionManager {
         .as_deref()
         .is_some_and(|n| !n.is_empty() && target.alias == n);
       if !has_detected_agent_name {
-        if let Some(raw_id) = identity_opt {
+        let usable = |name: &String| !key.provider_id.is_muse() || !Self::is_muse_ui_label(name);
+        if let Some(raw_id) = identity_opt.filter(usable) {
           let cleaned = raw_id.trim();
           if !cleaned.is_empty() && cleaned.len() <= 80 {
             if target.alias != cleaned {
@@ -5788,7 +5828,7 @@ impl SessionManager {
               changed = true;
             }
           }
-        } else if let Some(raw_soft) = soft_identity_opt {
+        } else if let Some(raw_soft) = soft_identity_opt.filter(usable) {
           let cleaned = raw_soft.trim();
           if !cleaned.is_empty() && cleaned.len() <= 80 {
             let should_apply_soft = target.alias == "待登录账号"
@@ -6117,6 +6157,10 @@ impl SessionManager {
 
   pub(super) fn is_muse_chat_label(raw: &str) -> bool {
     let lower = raw.trim().to_ascii_lowercase();
+    let lower = lower.rsplit_once('·')
+      .map(|(_, label)| label.trim())
+      .filter(|label| label.starts_with(['(', '（']))
+      .unwrap_or(&lower);
     ["聊天", "chats", "chat"].iter().any(|label| {
       let Some(rest) = lower.strip_prefix(label).or_else(|| lower.strip_suffix(label)) else {
         return false;
@@ -6131,6 +6175,41 @@ impl SessionManager {
       let digits = count.trim().trim_end_matches('+');
       !digits.is_empty() && digits.bytes().all(|c| c.is_ascii_digit())
     })
+  }
+
+  pub(super) fn is_agent_name_noise(provider: &ProviderId, name: &str) -> bool {
+    Self::is_task_like_agent_name(name) || (provider.is_muse() && Self::is_muse_ui_label(name))
+  }
+
+  // Older versions copied detected names into the alias, sometimes without
+  // setting auto_alias. Leave an independent note alone even if it says "Feed".
+  pub(super) fn is_stale_muse_alias(account: &AccountRecord) -> bool {
+    account.provider_id.is_muse()
+      && (account.auto_alias || account.agent_name.as_deref().map(str::trim) == Some(account.alias.trim()))
+      && Self::is_agent_name_noise(&account.provider_id, &account.alias)
+  }
+
+  // Some layouts join the avatar name and its status.
+  // Only the page reader can separate them reliably. Never store the joined label.
+  pub(super) fn is_muse_ui_label(raw: &str) -> bool {
+    if Self::is_muse_chat_label(raw) {
+      return true;
+    }
+    let lower = raw.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase();
+    let text = lower.trim_end_matches(['…', '.']).trim_end();
+    if matches!(text, "muse" | "动态" | "feed" | "文档" | "documents" | "通话" | "邀请" | "批准记录"
+      | "call" | "invite" | "approval history" | "approval log" | "approval records") {
+      return true;
+    }
+    [
+      "正在预热", "预热中", "正在连接", "连接中", "正在重连", "重连中", "正在启动", "启动中",
+      "正在初始化", "初始化中", "正在唤醒", "唤醒中", "空闲中", "空闲", "已连接", "已断开",
+      "工作中", "思考中", "已休眠", "休眠中", "待命", "在线", "忙碌", "正在思考", "正在工作",
+      "warming up", "connecting", "reconnecting", "initializing", "starting up", "waking up",
+      "idle", "connected", "working", "thinking", "sleeping", "busy",
+    ].iter().any(|status| text.strip_suffix(status).is_some_and(|prefix| {
+      prefix.is_empty() || prefix == "muse" || prefix.ends_with([' ', '·', '•']) || status.starts_with("正在")
+    }))
   }
 
   pub(super) fn is_task_like_agent_name(raw: &str) -> bool {
@@ -6352,8 +6431,8 @@ impl SessionManager {
       return (None, None);
     }
     let clean = raw_agent_name.trim();
-    if clean.is_empty() || clean.chars().count() > 40 || clean.contains('@') || Self::is_task_like_agent_name(clean)
-      || (key.provider_id.is_muse() && Self::is_muse_chat_label(clean))
+    if clean.is_empty() || clean.chars().count() > 40 || clean.contains('@')
+      || Self::is_agent_name_noise(&key.provider_id, clean)
     {
       return (None, None);
     }
@@ -6379,12 +6458,15 @@ impl SessionManager {
     let should_sync_alias = target.auto_alias
       || target.alias == "待登录账号"
       || target.alias == "已登录账号"
-      || email_alias
-      || (!key.provider_id.is_muse() && Self::is_task_like_agent_name(&target.alias))
-      || prev_agent.as_deref() == Some(target.alias.as_str());
+      || (email_alias && (!key.provider_id.is_muse() || prev_agent.is_none()))
+      || (!key.provider_id.is_muse() && (Self::is_task_like_agent_name(&target.alias)
+        || prev_agent.as_deref() == Some(target.alias.as_str())));
     let mut alias_updated = None;
     if should_sync_alias && target.alias != clean {
       target.alias = clean.to_string();
+      if key.provider_id.is_muse() {
+        target.auto_alias = true;
+      }
       alias_updated = Some(clean.to_string());
       changed = true;
     }
@@ -6416,8 +6498,7 @@ impl SessionManager {
         !s.is_empty()
           && s.chars().count() <= 40
           && !s.contains('@')
-          && !Self::is_task_like_agent_name(s)
-          && !Self::is_muse_chat_label(s)
+          && !Self::is_agent_name_noise(&acc.provider_id, s)
       }) {
         return agent;
       }
@@ -6449,6 +6530,7 @@ impl SessionManager {
       (patch, fg_title, mobile_seq)
     };
     let Some(patch) = patch else { return };
+    self.mark_store_dirty();
     self.schedule_debounced_store_save();
     self.emit_account_meta_patch(app, &patch);
     if let Some(title) = fg_title {

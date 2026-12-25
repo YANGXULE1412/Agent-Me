@@ -2191,6 +2191,10 @@ fn macos_cookie_completion(
 ) -> block2::RcBlock<dyn Fn()> {
   use std::cell::Cell;
 
+  if count == 0 {
+    done();
+    return block2::RcBlock::new(|| {});
+  }
   let remaining = Cell::new(count);
   let done = Cell::new(Some(done));
   block2::RcBlock::new(move || {
@@ -4417,16 +4421,20 @@ mod tests {
     use std::cell::Cell;
     use std::rc::Rc;
 
-    for count in [1, 3] {
+    for count in [0, 1, 3] {
       let calls = Rc::new(Cell::new(0));
       let completed = calls.clone();
       let callback = macos_cookie_completion(count, move || completed.set(completed.get() + 1));
-      for _ in 1..count {
+      if count == 0 {
+        assert_eq!(calls.get(), 1);
+      } else {
+        for _ in 1..count {
+          callback.call(());
+          assert_eq!(calls.get(), 0);
+        }
         callback.call(());
-        assert_eq!(calls.get(), 0);
+        assert_eq!(calls.get(), 1);
       }
-      callback.call(());
-      assert_eq!(calls.get(), 1);
       callback.call(());
       assert_eq!(calls.get(), 1);
     }

@@ -136,7 +136,7 @@ export function renderTeamDialog(draft: TeamDraft, overlay: string, webTasks: st
         ${draft.team ? `<p>${tHtml("指挥核对每位成员回复的前 2800 字，可在分工中查看完整回复。")}</p>` : ""}`}
       </div>
       ${draft.error ? `<div role="alert" class="team-warning">${escapeHtml(draft.error)}</div>` : ""}
-      ${draft.history ? `<button type="button" class="btn primary" id="team-again">${tHtml("新任务")}</button>` : `
+      ${draft.history ? (draft.rows[0]?.blocked ? "" : `<button type="button" class="btn primary" id="team-again">${tHtml("新任务")}</button>`) : `
         <div class="team-between team-footer">
           <span id="team-issue" role="status">${draft.loading ? tHtml("正在本地提取文档…") : escapeHtml(issue)}</span>
           <button type="button" class="btn primary" id="team-confirm" ${issue || busy ? "disabled" : ""}>${draft.sending ? tHtml("发送中…") : draft.team ? tHtml("确认派发") : tHtml("确认发送")}</button>

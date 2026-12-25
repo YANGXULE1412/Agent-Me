@@ -3852,6 +3852,12 @@ pub fn run() {
         });
       }
 
+      // On macOS, registering `tauri-plugin-notification` `on_action` forces `notify-rust` into
+      // `show_tracked` (`wait_for_click(true)` on `mac-notification-sys`), parking one permanent
+      // `"notification"` OS thread in `_pthread_cond_wait` per unclicked notification.
+      #[cfg(target_os = "macos")]
+      let _ = SessionManager::take_notification_target;
+      #[cfg(not(target_os = "macos"))]
       {
         use tauri::Emitter;
         use tauri_plugin_notification::NotificationExt;

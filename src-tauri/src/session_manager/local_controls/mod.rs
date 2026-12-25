@@ -77,7 +77,7 @@ fn local_origin(url: &url::Url) -> bool {
 }
 
 fn manager_origin(label: &str, url: &url::Url) -> bool {
-  label == "manager" && matches!(url.path(), "/" | "/index.html") && local_origin(url)
+  label == "manager" && matches!(url.path(), "" | "/" | "/index.html") && local_origin(url)
 }
 
 fn in_foreground(window: &tauri::Window) -> bool {
@@ -286,4 +286,39 @@ pub(crate) fn emergency_stop(app: &AppHandle) {
       }
     }
   });
+}
+
+#[cfg(test)]
+mod origin_tests {
+  use super::*;
+
+  #[test]
+  fn manager_origin_accepts_packaged_macos_empty_path_and_rejects_invalid_sources() {
+    let url = |raw| url::Url::parse(raw).unwrap();
+    assert_eq!(url("tauri://localhost").path(), "");
+    for valid in [
+      "tauri://localhost",
+      "tauri://localhost/",
+      "tauri://localhost/index.html",
+      "http://tauri.localhost/",
+    ] {
+      let parsed = url(valid);
+      assert!(manager_origin("manager", &parsed), "expected valid for {valid}");
+      assert!(!manager_origin("main", &parsed), "expected wrong label rejected for {valid}");
+      assert!(!manager_origin("desktop-draft", &parsed), "expected draft label rejected for {valid}");
+      assert!(!manager_origin("webview", &parsed), "expected webview label rejected for {valid}");
+    }
+    for invalid in [
+      "tauri://localhost/desktop-draft.html",
+      "tauri://localhost/other",
+      "tauri://localhost/index.html/extra",
+      "http://tauri.localhost/desktop-draft.html",
+      "http://tauri.localhost/sub/index.html",
+      "https://app.hark.com/",
+      "https://tauri.localhost.invalid/",
+      "tauri://user@localhost/",
+    ] {
+      assert!(!manager_origin("manager", &url(invalid)), "expected rejected for {invalid}");
+    }
+  }
 }

@@ -1322,6 +1322,10 @@
       card.querySelectorAll = () => [avatar, message];
       avatar.getAttribute = k=>k === 'aria-label' ? '白露' : null;
       assert.equal(read(), '白露', 'a visible avatar can provide the renamed label');
+      assert.equal(window.__maamMuseNameChanged(), false);
+      avatar.getAttribute = k=>k === 'aria-label' ? '初雪' : null;
+      assert.equal(window.__maamMuseNameChanged(), true);
+      assert.equal(read(), '初雪');
       anchors = [];
       media = [avatar];
       card.querySelectorAll = () => [avatar, message, name];
@@ -2718,6 +2722,14 @@
     SessionManager::apply_detected_agent_name_locked(&mut locked, &k2, 0, "月见");
     assert_eq!(locked.store.accounts[1].alias, "工作 @ 华东.主号");
     assert_eq!(locked.store.accounts[1].agent_name.as_deref(), Some("月见"));
+    // A manual note may coincide with one of several successive nicknames.
+    locked.store.accounts[1].alias = "月见".into();
+    SessionManager::apply_detected_agent_name_locked(&mut locked, &k2, 0, "雪松");
+    assert_eq!(locked.store.accounts[1].alias, "月见");
+    assert_eq!(SessionManager::account_display_name(&locked.store.accounts[1]), "雪松");
+    let (stale, title) = SessionManager::apply_detected_agent_name_locked(&mut locked, &k2, 998, "旧页面");
+    assert!(stale.is_none() && title.is_none());
+    assert_eq!(locked.store.accounts[1].agent_name.as_deref(), Some("雪松"));
 
     // Subsequent email detection on k1 must NOT overwrite detected agent_name ("杰尼龟").
     let (_snap4, _, _, _, _, _) = SessionManager::apply_detected_metadata_locked(
@@ -2783,8 +2795,14 @@
     let mut noted = make_test_account(ProviderId::muse(), &Uuid::new_v4().to_string(), "工作主号");
     noted.auto_alias = false;
     noted.agent_name = Some("(1) 聊天".into());
+    let mut warming = make_test_account(ProviderId::muse(), &Uuid::new_v4().to_string(), "Muse 正在预热");
+    warming.auto_alias = true;
+    warming.agent_name = Some(warming.alias.clone());
+    warming.auth_state = AuthState::Authenticated;
+    let mut manual = make_test_account(ProviderId::muse(), &Uuid::new_v4().to_string(), "动态");
+    manual.agent_name = Some("Muse正在预热".into());
     let initial = AccountsStoreFile {
-      accounts: vec![a1, noted],
+      accounts: vec![a1, noted, warming, manual],
       ..Default::default()
     };
     save_store_atomic(&store_path, &initial).unwrap();
@@ -2795,7 +2813,16 @@
     assert_eq!(locked.store.accounts[0].agent_name, None);
     assert_eq!(locked.store.accounts[1].alias, "工作主号");
     assert_eq!(locked.store.accounts[1].agent_name, None);
-    for title in ["聊天", "（12）聊天", "(99+) Chats", "Chat (3)"] {
+    assert_eq!(locked.store.accounts[2].alias, "已登录账号");
+    assert_eq!(locked.store.accounts[2].agent_name, None);
+    assert_eq!(locked.store.accounts[3].alias, "动态");
+    assert_eq!(locked.store.accounts[3].agent_name, None);
+    let warming_key = AccountKey { provider_id: ProviderId::muse(), uuid: locked.store.accounts[2].uuid.clone() };
+    SessionManager::apply_detected_metadata_locked(
+      &mut locked, &warming_key, 0, Some("Muse 正在预热".into()), Some("Feed".into()), None, None, None, None,
+    );
+    assert_eq!(locked.store.accounts[2].alias, "已登录账号");
+    for title in ["聊天", "（12）聊天", "(99+) Chats", "Chat (3)", "muse1 · (1) 聊天"] {
       assert!(SessionManager::is_muse_chat_label(title), "{title}");
     }
     assert!(!SessionManager::is_muse_chat_label("小星 (2)"));
@@ -2944,6 +2971,13 @@
         "详细信息",
         "搜到了，今天最主要的 GPT 消息有两条：",
         "正在预热",
+        "Muse 正在预热",
+        "Muse正在预热",
+        "Muse · 空闲中",
+        "Muse is warming up",
+        "青鸟 正在预热",
+        "动态",
+        "Feed",
         "预热中",
         "正在连接",
         "正在思考",
@@ -4529,6 +4563,16 @@
     SessionManager::merge_synced_account_identity(&mut existing, &incoming_placeholder, true);
     assert_eq!(existing.alias, "我的主力号");
     assert_eq!(existing.agent_name.as_deref(), Some("旧名字"));
+    incoming_placeholder.alias = "Muse 正在预热".into();
+    incoming_placeholder.agent_name = Some(incoming_placeholder.alias.clone());
+    incoming_placeholder.auto_alias = false;
+    SessionManager::merge_synced_account_identity(&mut existing, &incoming_placeholder, true);
+    assert_eq!(existing.alias, "我的主力号");
+    assert_eq!(existing.agent_name.as_deref(), Some("旧名字"));
+    assert_eq!(
+      SessionManager::sanitize_synced_agent_name(&ProviderId::cue(), Some("动态")).as_deref(),
+      Some("动态")
+    );
 
     let mut incoming_valid = make_test_account(ProviderId::muse(), "sync-u1", "新昵称");
     incoming_valid.auto_alias = true;

@@ -1181,6 +1181,7 @@ pub struct AccountMetaPatchEvent {
   pub provider_id: ProviderId,
   pub account_uuid: String,
   pub alias: String,
+  pub auto_alias: bool,
   pub agent_name: Option<String>,
   pub avatar_url: Option<String>,
   pub quota_text: Option<String>,
@@ -1279,6 +1280,9 @@ pub struct SessionManager {
   store_disk_write_lock: tokio::sync::Mutex<()>,
   team_dispatch_lock: tokio::sync::Mutex<()>,
   team_cancels: std::sync::Mutex<HashMap<String, tokio::sync::watch::Sender<bool>>>,
+  team_planning_cancels: std::sync::Mutex<HashMap<String, tokio::sync::watch::Sender<bool>>>,
+  #[cfg(desktop)]
+  muse_network_windows: std::sync::Mutex<HashMap<AccountKey, HashSet<String>>>,
   store_disk_revision: AtomicU64,
   store_disk_written_revision: AtomicU64,
   // Serialize profile deletion and incoming sync writes without holding inner across I/O.
@@ -1351,14 +1355,16 @@ impl SessionManager {
     Self::set_cached_builtin_browser_proxy_mode(&loaded.store.settings.builtin_browser_proxy_mode);
     let mut healed_task_names = false;
     for acc in &mut loaded.store.accounts {
-      let follows_agent = acc.auto_alias || acc.agent_name.as_deref() == Some(acc.alias.as_str());
-      let invalid_name = |name: &str| Self::is_task_like_agent_name(name)
-        || (acc.provider_id.is_muse() && Self::is_muse_chat_label(name));
-      if acc.agent_name.as_deref().is_some_and(invalid_name) {
+      let reset_alias = if acc.provider_id.is_muse() {
+        Self::is_stale_muse_alias(acc)
+      } else {
+        Self::is_task_like_agent_name(&acc.alias)
+      };
+      if acc.agent_name.as_deref().is_some_and(|s| Self::is_agent_name_noise(&acc.provider_id, s)) {
         acc.agent_name = None;
         healed_task_names = true;
       }
-      if (!acc.provider_id.is_muse() || follows_agent) && invalid_name(&acc.alias) {
+      if reset_alias {
         acc.alias = if acc.auth_state == AuthState::Authenticated {
           "已登录账号".to_string()
         } else {
@@ -1428,6 +1434,9 @@ impl SessionManager {
       store_disk_write_lock: tokio::sync::Mutex::new(()),
       team_dispatch_lock: tokio::sync::Mutex::new(()),
       team_cancels: std::sync::Mutex::new(HashMap::new()),
+      team_planning_cancels: std::sync::Mutex::new(HashMap::new()),
+      #[cfg(desktop)]
+      muse_network_windows: std::sync::Mutex::new(HashMap::new()),
       store_disk_revision: AtomicU64::new(0),
       store_disk_written_revision: AtomicU64::new(0),
       profile_mutation_lock: tokio::sync::Mutex::new(()),
@@ -3614,6 +3623,7 @@ impl SessionManager {
       provider_id: acc.provider_id.clone(),
       account_uuid: acc.uuid.clone(),
       alias: acc.alias.clone(),
+      auto_alias: acc.auto_alias,
       agent_name: acc.agent_name.clone(),
       avatar_url: acc.avatar_url.clone(),
       quota_text: acc.quota_text.clone(),
@@ -4363,6 +4373,13 @@ impl SessionManager {
   async fn delete_profile_for_key(&self, app: &AppHandle, uuid_str: &str) -> Result<(), String> {
     #[cfg(desktop)]
     {
+      self.close_muse_network_windows_for_account(
+        app,
+        &AccountKey {
+          provider_id: ProviderId::muse(),
+          uuid: uuid_str.to_string(),
+        },
+      );
       let app_data_dir = {
         let locked = self.inner.lock().await;
         locked.app_data_dir.clone()
@@ -6675,6 +6692,11 @@ impl SessionManager {
     }
 
     #[cfg(desktop)]
+    if proxy_changed || timezone_changed {
+      self.close_muse_network_windows_for_account(app, &key);
+    }
+
+    #[cfg(desktop)]
     if (proxy_changed || timezone_changed || (lightweight_changed && !final_acc.lightweight_chat))
       && !Self::uses_native_direct_stage(&final_acc)
     {
@@ -7120,6 +7142,7 @@ impl SessionManager {
         let mut target: Option<(AccountRecord, PathBuf, u64, u64)> = None;
         let active_key_opt = locked.active_slot.as_ref().map(|s| s.account_key.clone());
         for key in &affected_keys {
+          self.close_muse_network_windows_for_account(app, key);
           locked.prewarm_failed.remove(key);
           locked.keep_ready_errors.remove(key);
           if let Some(entry) = locked.warm_pool.remove(key) {
@@ -7316,6 +7339,7 @@ impl SessionManager {
         .as_ref()
         .is_some_and(|slot| slot.account_key == key);
       locked.prewarm_failed.remove(&key);
+      self.close_muse_network_windows_for_account(app, &key);
       if let Some(entry) = locked.warm_pool.remove(&key) {
         Self::close_warm_entry(app, entry);
       }
@@ -7478,6 +7502,7 @@ impl SessionManager {
         let mut target: Option<(AccountRecord, PathBuf, u64, u64)> = None;
         let active_key_opt = locked.active_slot.as_ref().map(|s| s.account_key.clone());
         for key in &affected_keys {
+          self.close_muse_network_windows_for_account(app, key);
           locked.prewarm_failed.remove(key);
           locked.keep_ready_errors.remove(key);
           if let Some(entry) = locked.warm_pool.remove(key) {
@@ -7675,6 +7700,7 @@ impl SessionManager {
         let mut target: Option<(AccountRecord, PathBuf, u64, u64)> = None;
         let active_key_opt = locked.active_slot.as_ref().map(|s| s.account_key.clone());
         for key in &affected_keys {
+          self.close_muse_network_windows_for_account(app, key);
           locked.prewarm_failed.remove(key);
           locked.keep_ready_errors.remove(key);
           if let Some(entry) = locked.warm_pool.remove(key) {
@@ -9411,6 +9437,7 @@ impl SessionManager {
       {
         locked.prewarm_failed.remove(&key);
         locked.cookie_checked_at.remove(&key);
+        let closed_network = self.close_muse_network_windows_for_account(app, &key);
         let closed = if let Some(warm_entry) = locked.warm_pool.remove(&key) {
           Self::close_warm_entry(app, warm_entry);
           Self::apply_desktop_layout_locked(app, &locked);
@@ -9419,7 +9446,7 @@ impl SessionManager {
           false
         };
         let pdir = locked.app_data_dir.join("profiles").join(&uuid);
-        (closed, removed_via_relay, pdir)
+        (closed || closed_network, removed_via_relay, pdir)
       }
       #[cfg(not(desktop))]
       {
@@ -10643,13 +10670,15 @@ impl SessionManager {
         locked.keep_ready_errors.remove(&key);
         locked.cookie_checked_at.remove(&key);
         locked.group_context_synced.retain(|(_, k), _| k != &key);
-        if let Some(entry) = locked.warm_pool.remove(&key) {
+        let closed_network = self.close_muse_network_windows_for_account(app, &key);
+        let closed_warm = if let Some(entry) = locked.warm_pool.remove(&key) {
           Self::close_warm_entry(app, entry);
           Self::apply_desktop_layout_locked(app, &locked);
           true
         } else {
           false
-        }
+        };
+        closed_warm || closed_network
       };
       #[cfg(not(desktop))]
       let closed = false;

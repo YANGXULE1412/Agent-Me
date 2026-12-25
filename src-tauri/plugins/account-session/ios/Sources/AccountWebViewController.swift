@@ -1310,11 +1310,14 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
       if (BAD_API_NAME_RE.test(clean) || TASK_PHRASE_RE.test(clean) || CODE_ID_NAME_RE.test(clean)) return;
       window.__maamApiName = clean;
     };
+    const AGENT_NOISE_RE = /^(?:动态|feed|文档|documents|通话|邀请|批准记录|发礼物|送礼物|语音通话|视频通话|更换头像|编辑头像|查看资料|call|invite|approval (?:history|log|records)|send (?:a )?gift|voice call|video call|edit avatar|view profile|空闲中?|待命|在线|离线|已连接|已断开|工作中|思考中|已休眠|休眠中?|忙碌|预热中?|连接中|重连中|初始化中|启动中|唤醒中|idle|ready|online|offline|connected|disconnected|working|thinking|sleeping|busy|warming(?:\s+up)?|initializing|preparing|connecting|reconnecting|waking(?:\s+up)?|starting(?:\s+up)?|standby|active)$/i;
+    const AGENT_STATUS_SUFFIX_RE = /(?:[·•]\s*[(（]\s*\d+\+?\s*[)）]\s*(?:聊天|chats?)$|^Muse\s*(?:正在|is\s+)|(?:正在(?:预热|连接|重连|启动|初始化|唤醒|思考|工作)|(?:[·•]\s*)?(?:空闲中|已连接|已断开|预热中|连接中|重连中|休眠中|已休眠|工作中|思考中|初始化中|启动中|唤醒中)|(?:\s*[·•]\s*|\s+(?:is\s+)?)(?:空闲中?|待命|在线|已连接|已断开|工作中|思考中|已休眠|休眠中?|忙碌|预热中|连接中|重连中|初始化中|启动中|唤醒中|idle|ready|online|connected|disconnected|working|thinking|sleeping|busy|warming\s*up|initializing|preparing|connecting|reconnecting|waking(?:\s+up)?|starting\s+up|standby|active))[.…]*$)/i;
     const recordAgentName = (raw) => {
       if (typeof raw !== 'string') return;
       const clean = unescapeUnicode(raw).replace(/\s+/g, ' ').trim();
       if (!clean || clean.length > 40 || clean.includes('@') || /^https?:\/\//i.test(clean) || /^\d+$/.test(clean)) return;
-      if (BAD_API_NAME_RE.test(clean) || TASK_PHRASE_RE.test(clean) || CHAT_LABEL_RE.test(clean)) return;
+      if (/[，。！？：；、,.!?:;\n\r]/.test(clean)) return;
+      if (BAD_API_NAME_RE.test(clean) || TASK_PHRASE_RE.test(clean) || CHAT_LABEL_RE.test(clean) || AGENT_NOISE_RE.test(clean) || AGENT_STATUS_SUFFIX_RE.test(clean)) return;
       window.__maamAgentName = clean;
     };
     window.__maamRecordAgentName = recordAgentName;
@@ -1539,7 +1542,29 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
     const hasLoginInput = Array.from(loginInputs).some((i) => !i.disabled && !i.readOnly && i.getBoundingClientRect().width > 20);
     const activeEl = document.activeElement;
     const hasFocusedInput = Boolean(activeEl && activeEl.tagName === 'INPUT' && !activeEl.disabled && !activeEl.readOnly);
-    const hasComposer = Array.from(document.querySelectorAll('textarea, [contenteditable="true"]')).some((el) => !el.disabled && !el.readOnly && el.getBoundingClientRect().width > 100);
+    const isComposerVisible = (el) => {
+      if (!el || el.isConnected === false || el.tagName === 'INPUT' || el.disabled || el.readOnly || el.hidden) return false;
+      if (el.getAttribute && (el.getAttribute('aria-hidden') === 'true' || el.getAttribute('aria-disabled') === 'true' || el.getAttribute('aria-readonly') === 'true')) return false;
+      const r = el.getBoundingClientRect();
+      if (!(r.width > 120 && r.height >= 16)) return false;
+      let cur = el;
+      for (let d = 0; cur && d < 8; d++) {
+        if (cur.hidden || (cur.getAttribute && cur.getAttribute('aria-hidden') === 'true')) return false;
+        try {
+          const st = getComputedStyle(cur);
+          if (st && (st.display === 'none' || st.visibility === 'hidden' || st.visibility === 'collapse' || parseFloat(st.opacity) < 0.05)) return false;
+        } catch (_) {}
+        cur = cur.parentElement;
+      }
+      return r;
+    };
+    let composerCenterX = 0;
+    const hasComposer = Array.from(document.querySelectorAll('textarea, [contenteditable="true"], [contenteditable="plaintext-only"], [contenteditable=""], [role="textbox"]')).some((el) => {
+      const r = isComposerVisible(el);
+      if (!r) return false;
+      composerCenterX = r.left + r.width / 2;
+      return true;
+    });
     const bodyText = (document.body && document.body.innerText) || '';
     const bad = /^(support|privacy|help|legal|press|noreply|no-reply|info|security|contact|abuse|feedback|sales|terms|hello|team|admin)@/i;
     const providerMail = /@(?:[a-z0-9-]+\.)?(?:muse\.ai|hark\.com|cue\.im|manus\.im|meta\.com|facebook\.com)$/i;
@@ -1778,18 +1803,9 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
       if (/^(?:[(（]\d+\+?[)）]\s*)?(?:聊天|chats?)(?:\s*[(（]\d+\+?[)）])?$/i.test(s) || /[，。！？：；、,.!?:;\n\r]/.test(s)) return '';
       return s;
     };
-    let agentName = validAgent(window.__maamAgentName || '');
-    if (isMuseHost && !agentName) {
-      for (const el of document.querySelectorAll('[data-testid*="hatch-name" i], [data-testid*="companion-name" i], [data-testid*="agent-name" i], [data-testid*="muse-name" i], [class*="hatch-name" i], [class*="companion-name" i]')) {
-        if (el.closest && el.closest('article, figure, [role="log"], [data-message-id]')) continue;
-        const cand = validAgent(el.innerText || el.textContent || '');
-        if (cand) { agentName = cand; break; }
-      }
-      if (!agentName && hasComposer) {
-        const mTitle = /^(?:[(（]\d+\+?[)）]\s*)?(?:聊天|chats?)(?:\s*[—–]\s*|\s+[|·-]\s+)([^—–|·\r\n]+?)(?:\s+[—–-]\s+Muse)?$/i.exec((document.title || '').trim());
-        if (mTitle) agentName = validAgent(mTitle[1]);
-      }
-    }
+    const agentName = isMuseHost && typeof window.__maamReadAgentName === 'function'
+      ? window.__maamReadAgentName(host, hasComposer, composerCenterX, { apiName: unescapeUnicode(window.__maamAgentName || '') })
+      : validAgent(window.__maamAgentName || '');
     return JSON.stringify({ auth: true, loggedOut: false, staleSession: false, typed, email: foundEmail, displayName, agentName, avatar: extractAvatar(), quotaText, quotaPct, quotaDetail: detail });
   } catch (_) {
     return JSON.stringify({ auth: false, loggedOut: false, staleSession: false, typed: '', email: '', displayName: '', agentName: '', avatar: '', quotaText: '', quotaPct: null, quotaDetail: null });

@@ -24,6 +24,7 @@ assert.equal(sidebarAccountName(museOwner), "山雀");
 assert.equal(museOwner.alias, "工作主号", "the note is still stored and searchable");
 assert.equal(sidebarAccountName({ ...museOwner, agentName: null }), "工作主号");
 assert.equal(sidebarAccountName({ ...museOwner, agentName: "(1) 聊天" }), "工作主号");
+assert.equal(sidebarAccountName({ ...museOwner, agentName: "muse1 · (1) 聊天" }), "工作主号");
 assert.equal(sidebarAccountName({ ...museOwner, agentName: "（12）聊天" }), "工作主号");
 assert.equal(sidebarAccountName({ ...museOwner, agentName: "  晚星 " }), "晚星");
 assert.equal(sidebarAccountName({ ...museOwner, alias: "山雀" }), "山雀");
@@ -31,6 +32,14 @@ assert.equal(sidebarAccountName({ ...museOwner, alias: "old@example.test" }), "�
 assert.equal(sidebarAccountName({ ...museOwner, alias: "工作 @ 华东.主号" }), "山雀");
 assert.equal(sidebarAccountName({ ...museOwner, alias: "资料姓名", autoAlias: true }), "山雀");
 assert.equal(sidebarAccountName({ ...museOwner, providerId: "hark" }), "工作主号");
+assert.equal(sidebarAccountName({ ...museOwner, autoAlias: false }), "山雀");
+for (const bad of ["Muse 正在预热", "Muse正在预热", "Muse · 空闲中", "Muse is warming up",
+  "山雀 正在预热", "山雀正在预热", "动态", "Feed", "预热中", "正在连接", "已连接"]) {
+  assert.equal(sidebarAccountName({ ...museOwner, agentName: bad }), "工作主号", bad);
+}
+assert.equal(sidebarAccountName({ ...museOwner, alias: "动态", agentName: null, autoAlias: false }), "动态");
+assert.equal(sidebarAccountName({ ...museOwner, agentName: "动态研究室" }), "动态研究室");
+assert.equal(sidebarAccountName({ ...museOwner, agentName: "Muse Studio" }), "Muse Studio");
 const versions = { groupChatsVersion: "7", cueDirectChatsVersion: "8" };
 const current = {
   ...versions,
@@ -285,6 +294,10 @@ assert.match(renderMuseTabActivities({ accounts }, tabs, tabState, now + 30_000)
 assert.doesNotMatch(renderMuseTabActivities({ accounts }, tabs.slice(1), tabState, now), /已读取网页/);
 assert.equal(renderMuseTabActivities({ accounts: [] }, tabs, tabState, now), "");
 assert.equal(renderMuseTabActivities({ accounts }, tabs, { ...tabState, enabled: false }, now), "");
+const staleOwner = { ...accounts[0], agentName: "Muse 正在预热", alias: "工作主号" };
+const staleActivity = renderMuseTabActivities({ accounts: [staleOwner] }, tabs, tabState, now);
+assert.match(staleActivity, /工作主号/);
+assert.doesNotMatch(staleActivity, /正在预热/);
 for (const phase of ["created", "blank", "failed", "unconfirmed"]) {
   const result = renderMuseTabActivities({ accounts: [{ ...accounts[0], alias: "<example>" }] }, tabs,
     { enabled: true, tabActivities: [{ ...tabActivities[0], phase }] }, now);

@@ -113,7 +113,7 @@ export function renderMuseTabActivities(
     const label = phase === "running" ? action[0] : phase === "created" ? activityLabels.create[1]
       : phase === "blank" ? "页面仍为空白" : phase === "failed" ? "操作失败"
       : phase === "unconfirmed" ? "结果未确认" : action[1];
-    const name = owner.agentName?.trim() || owner.alias || "Muse";
+    const name = sidebarAccountName(owner) || "Muse";
     const actionLabel = t("标签 {0} · {1}", index + 1, t(label));
     const text = `${name} · ${actionLabel}`;
     const stamp = new Date(item.updatedAtMs).toLocaleTimeString([], { hour12: false });

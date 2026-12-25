@@ -58,6 +58,56 @@ export async function prepareTeamDocuments(draft: TeamDraft, refresh: () => void
 }
 
 const history = new Map<string, { version: string; tasks: TeamTask[]; error?: string }>();
+const SUPPORTED_WEB_TEAM_PROVIDERS = new Set(["muse", "hark", "dot", "xiaodou", "cue", "api", "cli", "momo"]);
+let localTaskPresenceVersion = "";
+const localTaskPresence = new Map<string, boolean>();
+const localTaskPresencePending = new Set<string>();
+
+export function cancelTeamPlanning(draft: TeamDraft): void {
+  if (!draft.planning) return;
+  draft.planning = false;
+  void invoke("cancel_team_task", { id: "__planning__" }).catch(() => {});
+}
+
+export function hasLocalTeamTasks(state: ManagerSnapshot, origin: TeamOrigin, refresh: () => void): boolean {
+  const version = state.localTeamTasksVersion;
+  if (!version) {
+    if (localTaskPresenceVersion) {
+      localTaskPresenceVersion = "";
+      localTaskPresence.clear();
+      localTaskPresencePending.clear();
+    }
+    return false;
+  }
+  if (origin.kind !== "group" && !SUPPORTED_WEB_TEAM_PROVIDERS.has(origin.owner.providerId)) {
+    return false;
+  }
+  if (localTaskPresenceVersion !== version) {
+    localTaskPresenceVersion = version;
+    localTaskPresence.clear();
+    localTaskPresencePending.clear();
+  }
+  const key = JSON.stringify(origin);
+  if (localTaskPresence.has(key)) {
+    return localTaskPresence.get(key) === true;
+  }
+  if (!localTaskPresencePending.has(key)) {
+    localTaskPresencePending.add(key);
+    void invoke<TeamTask[]>("list_local_team_tasks", { origin }).then(tasks => {
+      if (localTaskPresenceVersion !== version) return;
+      localTaskPresencePending.delete(key);
+      const prev = localTaskPresence.get(key) === true;
+      const hasTasks = tasks.length > 0;
+      localTaskPresence.set(key, hasTasks);
+      if (hasTasks !== prev) refresh();
+    }, () => {
+      if (localTaskPresenceVersion !== version) return;
+      localTaskPresencePending.delete(key);
+      localTaskPresence.set(key, false);
+    });
+  }
+  return false;
+}
 
 export function localTaskHtml(state: ManagerSnapshot, origin: TeamOrigin, refresh: () => void, query = ""): string {
   const key = JSON.stringify(origin);
@@ -174,8 +224,10 @@ export function bindTeamDialog(
     refresh();
     try {
       const assignments = await invoke<Assignment[]>("recommend_team", input);
+      if (!draft.planning) return;
       applyRecommendation(draft, assignments);
     } catch (err) {
+      if (!draft.planning) return;
       draft.error = tBackend(String(err));
     } finally {
       draft.planning = false;

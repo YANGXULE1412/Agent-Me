@@ -484,10 +484,31 @@ jobs:
           mkdir -p "$pub_dir"
 
           cfg_version=$(jq -r '.version' src-tauri/tauri.conf.json)
+          cargo_version=$(awk '
+            /^\[package\]/ { in_pkg = 1; next }
+            /^\[/ { in_pkg = 0 }
+            in_pkg && /^version[[:space:]]*=/ {
+              gsub(/^[^"]*"|".*$/, "")
+              print
+              exit
+            }
+          ' src-tauri/Cargo.toml)
+          if [ -z "$cfg_version" ] || [ "$cfg_version" = "null" ] || [ -z "$cargo_version" ]; then
+            echo "Failed to read version from src-tauri/tauri.conf.json ($cfg_version) or src-tauri/Cargo.toml ($cargo_version)" >&2
+            exit 1
+          fi
           if [ "${{ github.ref_type }}" = "tag" ]; then
             tag="${GITHUB_REF_NAME}"
             version=$(printf '%s' "$tag" | sed 's/^[vV]//')
+            if [ "$version" != "$cfg_version" ] || [ "$version" != "$cargo_version" ]; then
+              echo "Version mismatch on tag ${tag}: tag=${version}, src-tauri/tauri.conf.json=${cfg_version}, src-tauri/Cargo.toml=${cargo_version}" >&2
+              exit 1
+            fi
           else
+            if [ "$cfg_version" != "$cargo_version" ]; then
+              echo "Version mismatch: src-tauri/tauri.conf.json=${cfg_version}, src-tauri/Cargo.toml=${cargo_version}" >&2
+              exit 1
+            fi
             version="$cfg_version"
             tag="v${version}"
           fi

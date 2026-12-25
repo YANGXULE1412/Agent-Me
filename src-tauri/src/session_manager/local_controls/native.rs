@@ -41,13 +41,82 @@ pub(super) fn close_draft(app: &AppHandle) {
   if let Some(w) = app.get_webview_window(DRAFT) { let _ = w.destroy(); }
 }
 
+#[cfg(target_os = "macos")]
+fn order_front_macos(window: &tauri::WebviewWindow) -> bool {
+  let Ok(raw) = window.ns_window() else { return false };
+  if raw.is_null() {
+    return false;
+  }
+  let ns_win = raw.cast::<objc2::runtime::AnyObject>();
+  let _: () = unsafe {
+    objc2::msg_send![ns_win, orderFront: std::ptr::null::<objc2::runtime::AnyObject>()]
+  };
+  true
+}
+
+fn show_draft_without_activating(
+  app: &AppHandle,
+  window: &tauri::WebviewWindow,
+) -> Result<(), &'static str> {
+  #[cfg(target_os = "macos")]
+  {
+    if objc2::MainThreadMarker::new().is_some() {
+      if order_front_macos(window) {
+        return Ok(());
+      }
+      return window.show().map_err(|_| "无法显示草稿");
+    }
+    let app_h = app.clone();
+    if app
+      .run_on_main_thread(move || {
+        if let Some(w) = app_h.get_webview_window(DRAFT) {
+          if !order_front_macos(&w) {
+            let _ = w.show();
+          }
+        }
+      })
+      .is_ok()
+    {
+      return Ok(());
+    }
+    return window.show().map_err(|_| "无法显示草稿");
+  }
+  #[cfg(windows)]
+  {
+    let _ = app;
+    if let Ok(raw_hwnd) = window.hwnd() {
+      if !raw_hwnd.0.is_null() {
+        let hwnd = windows::Win32::Foundation::HWND(raw_hwnd.0);
+        unsafe {
+          let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(
+            hwnd,
+            windows::Win32::UI::WindowsAndMessaging::SW_SHOWNOACTIVATE,
+          );
+        }
+        return Ok(());
+      }
+    }
+    return window.show().map_err(|_| "无法显示草稿");
+  }
+  #[cfg(not(any(target_os = "macos", windows)))]
+  {
+    let _ = app;
+    window.show().map_err(|_| "无法显示草稿")
+  }
+}
+
 impl Driver for Machine<'_> {
   fn show_draft(&mut self, text: &str) -> Result<(), &'static str> {
     let window = self.0.get_webview_window(DRAFT).ok_or("本机草稿窗口不可用")?;
     // The only interpreter input is a JSON-encoded string assigned to textContent.
     let literal = serde_json::to_string(text).map_err(|_| "无法编码草稿")?;
-    window.eval(format!("document.getElementById('draft').textContent = {literal}"))
-      .and_then(|_| window.show()).map_err(|_| "无法显示草稿")
+    window
+      .eval(format!("document.getElementById('draft').textContent = {literal}"))
+      .map_err(|_| "无法显示草稿")?;
+    if !window.is_visible().unwrap_or(false) {
+      show_draft_without_activating(self.0, &window)?;
+    }
+    Ok(())
   }
 
   fn resolve(&mut self, name: &str) -> Option<Target> {
