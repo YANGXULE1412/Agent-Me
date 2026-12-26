@@ -4461,7 +4461,7 @@ impl SessionManager {
             mgr_hark.handle_hark_oauth_callback(&app_hark, payload).await;
           });
         } else {
-          #[cfg(target_os = "android")]
+          #[cfg(mobile)]
           if let Ok(parsed) = Url::parse(&trimmed) {
             if matches!(parsed.scheme(), "cue" | "cuedev") {
               let mgr_cue = Arc::clone(self);

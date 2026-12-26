@@ -302,11 +302,101 @@ pub fn remove_account_cookies(app_data_dir: &Path, key: &AccountKey) {
   }
 }
 
-pub fn parse_set_cookie_header_for_hosts(
+enum SetCookieAction {
+  Upsert(ImportedCookieSpec),
+  Delete {
+    domain: String,
+    path: String,
+    name: String,
+  },
+}
+
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+  let y = year - if month <= 2 { 1 } else { 0 };
+  let era = if y >= 0 { y } else { y - 399 } / 400;
+  let yoe = (y - era * 400) as u64;
+  let m = month as u64;
+  let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + day as u64 - 1;
+  let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+  era * 146_097 + doe as i64 - 719_468
+}
+
+fn parse_http_month(token: &str) -> Option<u32> {
+  match token.get(..3)?.to_ascii_lowercase().as_str() {
+    "jan" => Some(1),
+    "feb" => Some(2),
+    "mar" => Some(3),
+    "apr" => Some(4),
+    "may" => Some(5),
+    "jun" => Some(6),
+    "jul" => Some(7),
+    "aug" => Some(8),
+    "sep" => Some(9),
+    "oct" => Some(10),
+    "nov" => Some(11),
+    "dec" => Some(12),
+    _ => None,
+  }
+}
+
+fn parse_http_date_to_unix_secs(raw: &str) -> Option<i64> {
+  let tokens: Vec<&str> = raw
+    .split(|c: char| !c.is_ascii_alphanumeric() && c != ':')
+    .filter(|t| !t.is_empty())
+    .collect();
+  let mut time: Option<(u32, u32, u32)> = None;
+  let mut month: Option<u32> = None;
+  let mut day: Option<u32> = None;
+  let mut year: Option<i64> = None;
+
+  for tok in tokens {
+    if time.is_none() && tok.contains(':') {
+      let mut hms = tok.split(':');
+      let h = hms.next()?.parse::<u32>().ok()?;
+      let m = hms.next()?.parse::<u32>().ok()?;
+      let s = hms.next()?.parse::<u32>().ok()?;
+      if hms.next().is_none() && h < 24 && m < 60 && s <= 60 {
+        time = Some((h, m, s.min(59)));
+        continue;
+      }
+    }
+    if month.is_none() {
+      if let Some(m) = parse_http_month(tok) {
+        month = Some(m);
+        continue;
+      }
+    }
+    if tok.bytes().all(|b| b.is_ascii_digit()) {
+      let val = tok.parse::<i64>().ok()?;
+      if day.is_none() && tok.len() <= 2 && (1..=31).contains(&val) {
+        day = Some(val as u32);
+      } else if year.is_none() && (tok.len() == 4 || tok.len() == 2) {
+        year = Some(if tok.len() == 2 {
+          if val >= 70 { 1900 + val } else { 2000 + val }
+        } else {
+          val
+        });
+      }
+    }
+  }
+
+  let (h, m, s) = time?;
+  let month = month?;
+  let day = day?;
+  let year = year?;
+  if !(1601..=9999).contains(&year) {
+    return None;
+  }
+  let days = days_from_civil(year, month, day);
+  Some(days * 86_400 + (h as i64) * 3600 + (m as i64) * 60 + s as i64)
+}
+
+fn parse_set_cookie_action_for_hosts(
   raw: &str,
   default_domain: &str,
   allowed_hosts: &[String],
-) -> Option<ImportedCookieSpec> {
+  now_unix_secs: i64,
+) -> Option<SetCookieAction> {
   let mut parts = raw.split(';');
   let first = parts.next()?.trim();
   let (name_raw, val_raw) = first.split_once('=')?;
@@ -322,7 +412,9 @@ pub fn parse_set_cookie_header_for_hosts(
   let mut http_only = false;
   let mut same_site = None;
   let mut max_age_secs = None;
-  let mut deleted = false;
+  let mut has_max_age = false;
+  let mut max_age_deleted = false;
+  let mut expires_past = false;
 
   for attr in parts {
     let a = attr.trim();
@@ -350,11 +442,19 @@ pub fn parse_set_cookie_header_for_hosts(
         }
         "max-age" => {
           if let Ok(n) = val.parse::<i64>() {
+            has_max_age = true;
             if n <= 0 {
-              deleted = true;
+              max_age_deleted = true;
+              max_age_secs = None;
             } else {
+              max_age_deleted = false;
               max_age_secs = Some(n);
             }
+          }
+        }
+        "expires" => {
+          if let Some(exp) = parse_http_date_to_unix_secs(val) {
+            expires_past = exp <= now_unix_secs;
           }
         }
         "samesite" => {
@@ -377,7 +477,7 @@ pub fn parse_set_cookie_header_for_hosts(
   }
 
   let bare_domain = domain.trim_start_matches('.');
-  if bare_domain.is_empty() || deleted || value.is_empty() {
+  if bare_domain.is_empty() {
     return None;
   }
   let host_allowed = allowed_hosts.is_empty()
@@ -388,7 +488,12 @@ pub fn parse_set_cookie_header_for_hosts(
     return None;
   }
 
-  Some(ImportedCookieSpec {
+  let deleted = max_age_deleted || (!has_max_age && expires_past) || value.is_empty();
+  if deleted {
+    return Some(SetCookieAction::Delete { domain, path, name });
+  }
+
+  Some(SetCookieAction::Upsert(ImportedCookieSpec {
     name,
     value,
     domain,
@@ -397,7 +502,7 @@ pub fn parse_set_cookie_header_for_hosts(
     http_only,
     same_site,
     max_age_secs,
-  })
+  }))
 }
 
 pub fn merge_set_cookie_headers(
@@ -416,23 +521,35 @@ pub fn merge_set_cookie_headers(
     map.insert(k, spec.clone());
   }
 
+  let now_secs = (now_ms() / 1000) as i64;
   let mut changed = false;
   for raw in set_cookies {
-    let Some(parsed) = parse_set_cookie_header_for_hosts(raw, default_domain, allowed_hosts) else {
+    let Some(action) = parse_set_cookie_action_for_hosts(raw, default_domain, allowed_hosts, now_secs)
+    else {
       continue;
     };
-    let k = (
-      parsed.domain.to_ascii_lowercase(),
-      parsed.path.clone(),
-      parsed.name.clone(),
-    );
-    let differs = map
-      .get(&k)
-      .is_none_or(|prev| prev.value != parsed.value || prev.max_age_secs != parsed.max_age_secs);
-    if differs {
-      changed = true;
+    match action {
+      SetCookieAction::Upsert(parsed) => {
+        let k = (
+          parsed.domain.to_ascii_lowercase(),
+          parsed.path.clone(),
+          parsed.name.clone(),
+        );
+        let differs = map
+          .get(&k)
+          .is_none_or(|prev| prev.value != parsed.value || prev.max_age_secs != parsed.max_age_secs);
+        if differs {
+          changed = true;
+        }
+        map.insert(k, parsed);
+      }
+      SetCookieAction::Delete { domain, path, name } => {
+        let k = (domain.to_ascii_lowercase(), path, name);
+        if map.remove(&k).is_some() {
+          changed = true;
+        }
+      }
     }
-    map.insert(k, parsed);
   }
 
   (map.into_values().collect(), changed)
@@ -581,5 +698,38 @@ mod tests {
     assert_eq!(merged.len(), 2);
     assert!(merged.iter().any(|c| c.name == "sid" && c.value == "new-sid"));
     assert!(merged.iter().any(|c| c.name == "prefs" && c.value == "dark"));
+  }
+
+  #[test]
+  fn merge_set_cookie_headers_deletes_existing_cookies_on_max_age_zero_past_expires_or_empty() {
+    let existing = vec![
+      sample_cookie("a", "val-a", ".muse.ai"),
+      sample_cookie("b", "val-b", ".muse.ai"),
+      sample_cookie("c", "val-c", "muse.ai"),
+      sample_cookie("keep", "val-keep", ".muse.ai"),
+    ];
+    let allowed = vec!["muse.ai".to_string()];
+    let set_cookies = vec![
+      "a=stale; Domain=.muse.ai; Path=/; Max-Age=0".to_string(),
+      "b=stale; Domain=.muse.ai; Path=/; Expires=Thu, 01 Jan 1970 00:00:00 GMT".to_string(),
+      "c=; Path=/".to_string(),
+      "keep=; Domain=.evil.example; Path=/; Max-Age=0".to_string(),
+    ];
+
+    let (merged, changed) = merge_set_cookie_headers(&existing, &set_cookies, "muse.ai", &allowed);
+    assert!(changed);
+    assert_eq!(merged.len(), 1);
+    assert_eq!(merged[0].name, "keep");
+    assert_eq!(merged[0].value, "val-keep");
+
+    // Deleting an already-absent cookie must report changed = false.
+    let (merged2, changed2) = merge_set_cookie_headers(
+      &merged,
+      &["missing=; Domain=.muse.ai; Path=/; Max-Age=0".to_string()],
+      "muse.ai",
+      &allowed,
+    );
+    assert!(!changed2);
+    assert_eq!(merged2.len(), 1);
   }
 }

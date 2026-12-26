@@ -91,7 +91,7 @@ pub enum MobileSessionEvent {
     #[serde(default)]
     url: Option<String>,
   },
-  #[serde(rename_all = "camelCase")]
+  #[serde(rename = "oauthCallback", alias = "oAuthCallback", rename_all = "camelCase")]
   OAuthCallback {
     url: String,
   },
@@ -509,4 +509,27 @@ pub async fn download_and_install_apk(
     )
     .await
     .map_err(|e| e.to_string())
+}
+
+#[cfg(all(test, mobile))]
+mod tests {
+  use super::MobileSessionEvent;
+
+  #[test]
+  fn oauth_callback_deserializes_both_casing_variants() {
+    for kind in ["oauthCallback", "oAuthCallback"] {
+      let json = serde_json::json!({
+        "kind": kind,
+        "url": "cue://auth/callback?token=tok123&nonce=abc"
+      });
+      let event: MobileSessionEvent = serde_json::from_value(json)
+        .unwrap_or_else(|err| panic!("failed to deserialize kind={kind}: {err}"));
+      match event {
+        MobileSessionEvent::OAuthCallback { url } => {
+          assert_eq!(url, "cue://auth/callback?token=tok123&nonce=abc");
+        }
+        other => panic!("expected OAuthCallback for kind={kind}, got {other:?}"),
+      }
+    }
+  }
 }

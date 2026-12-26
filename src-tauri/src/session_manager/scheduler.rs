@@ -616,12 +616,7 @@ impl SessionManager {
       };
     }
 
-    if !key.provider_id.is_hark()
-      && !key.provider_id.is_muse()
-      && !key.provider_id.is_cue()
-      && !key.provider_id.is_xiaodou()
-      && !key.provider_id.is_dot()
-    {
+    if !is_supported_scheduled_ai_provider(&key.provider_id) {
       return Err("该自定义网站仅支持网页浏览，暂不支持后台定时执行".to_string());
     }
 
@@ -1123,7 +1118,10 @@ impl SessionManager {
               .store
               .accounts
               .iter()
-              .find(|a| a.auth_state == AuthState::Authenticated)
+              .find(|a| {
+                a.auth_state == AuthState::Authenticated
+                  && is_supported_scheduled_ai_provider(&a.provider_id)
+              })
               .map(|a| AccountKey {
                 provider_id: a.provider_id.clone(),
                 uuid: a.uuid.clone(),
@@ -1260,18 +1258,14 @@ impl SessionManager {
   }
 
   pub(super) async fn run_due_scheduled_tasks_tick(self: &Arc<Self>, app: &AppHandle) {
-    if SCHEDULE_TICK_BUSY
-      .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-      .is_err()
-    {
+    let Some(busy_guard) = ScheduleTickBusyGuard::try_acquire() else {
       return;
-    }
+    };
     let has_enabled_tasks = {
       let locked = self.inner.lock().await;
       locked.store.scheduled_tasks.iter().any(|t| t.enabled)
     };
     if !has_enabled_tasks {
-      SCHEDULE_TICK_BUSY.store(false, Ordering::SeqCst);
       return;
     }
     let now = now_ms();
@@ -1290,20 +1284,40 @@ impl SessionManager {
     };
 
     if due_tasks.is_empty() {
-      SCHEDULE_TICK_BUSY.store(false, Ordering::SeqCst);
       return;
     }
 
     let mgr = Arc::clone(self);
     let app_h = app.clone();
     tauri::async_runtime::spawn(async move {
+      let _busy_guard = busy_guard;
       for (id, expected_last_run) in due_tasks {
         let _ = mgr
           .run_scheduled_task_internal(&app_h, &id, Some(expected_last_run))
           .await;
       }
-      SCHEDULE_TICK_BUSY.store(false, Ordering::SeqCst);
     });
+  }
+}
+
+fn is_supported_scheduled_ai_provider(pid: &ProviderId) -> bool {
+  pid.is_hark() || pid.is_muse() || pid.is_cue() || pid.is_xiaodou() || pid.is_dot()
+}
+
+struct ScheduleTickBusyGuard;
+
+impl ScheduleTickBusyGuard {
+  fn try_acquire() -> Option<Self> {
+    SCHEDULE_TICK_BUSY
+      .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+      .ok()
+      .map(|_| Self)
+  }
+}
+
+impl Drop for ScheduleTickBusyGuard {
+  fn drop(&mut self) {
+    SCHEDULE_TICK_BUSY.store(false, Ordering::SeqCst);
   }
 }
 
@@ -1566,5 +1580,32 @@ mod scheduler_tests {
     t.last_run_at_ms = Some(1_000_000);
     t.enabled = false;
     assert!(!SessionManager::should_execute_queued_auto_task(&t, Some(1_000_000), now));
+  }
+
+  #[test]
+  fn monitor_ai_provider_filter_excludes_custom_and_momo() {
+    assert!(is_supported_scheduled_ai_provider(&ProviderId::hark()));
+    assert!(is_supported_scheduled_ai_provider(&ProviderId::muse()));
+    assert!(is_supported_scheduled_ai_provider(&ProviderId::cue()));
+    assert!(is_supported_scheduled_ai_provider(&ProviderId::xiaodou()));
+    assert!(is_supported_scheduled_ai_provider(&ProviderId::dot()));
+    assert!(!is_supported_scheduled_ai_provider(&ProviderId::momo()));
+    assert!(!is_supported_scheduled_ai_provider(
+      &ProviderId::parse("custom-site1").unwrap()
+    ));
+  }
+
+  #[test]
+  fn schedule_tick_busy_guard_releases_on_drop_and_unwind() {
+    let res = std::panic::catch_unwind(|| {
+      let _guard = ScheduleTickBusyGuard::try_acquire().expect("acquire busy guard");
+      assert!(SCHEDULE_TICK_BUSY.load(Ordering::SeqCst));
+      assert!(ScheduleTickBusyGuard::try_acquire().is_none());
+      panic!("simulated tick panic");
+    });
+    assert!(res.is_err());
+    assert!(!SCHEDULE_TICK_BUSY.load(Ordering::SeqCst));
+    let reacquired = ScheduleTickBusyGuard::try_acquire();
+    assert!(reacquired.is_some());
   }
 }

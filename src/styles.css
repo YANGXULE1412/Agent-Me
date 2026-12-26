@@ -7,3 +7,295 @@
 @import "./styles/mobile-wx.css";
 @import "./styles/local-controls.css";
 @import "./styles/teamwork.css";
+
+/* ====== Background Update Pill, OAuth Fallback & Slow-Switch Escape Hatch ====== */
+.wx-bg-update-pill {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  border: 1px solid rgba(37, 99, 235, 0.28);
+  background: rgba(37, 99, 235, 0.1);
+  color: var(--wx-accent, #2563eb);
+  border-radius: 10px;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  overflow: hidden;
+  transition: background 140ms ease, border-color 140ms ease, transform 120ms ease;
+}
+
+.wx-bg-update-pill:hover {
+  background: rgba(37, 99, 235, 0.16);
+  border-color: rgba(37, 99, 235, 0.44);
+}
+
+.wx-bg-update-pill.is-ready {
+  background: rgba(16, 185, 129, 0.14);
+  border-color: rgba(16, 185, 129, 0.42);
+  color: #059669;
+}
+
+:root[data-theme="dark"] .wx-bg-update-pill.is-ready {
+  color: #34d399;
+}
+
+.wx-bg-update-pill.is-rail {
+  width: calc(100% - 12px);
+  min-height: 28px;
+  margin: 0 6px 6px;
+  padding: 4px 5px 6px;
+  flex-shrink: 0;
+  flex-direction: row;
+}
+
+.wx-bg-update-pill.is-mobile {
+  position: fixed;
+  left: 50%;
+  transform: translateX(-50%);
+  bottom: calc(64px + env(safe-area-inset-bottom, 0px));
+  padding: 6px 12px 8px;
+  border-radius: 999px;
+  box-shadow: 0 6px 18px rgba(15, 23, 42, 0.14);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  z-index: 88;
+}
+
+.wx-bg-update-pill-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+  flex-shrink: 0;
+  animation: wx-bg-update-pulse 1.4s ease-in-out infinite;
+}
+
+.wx-bg-update-pill.is-ready .wx-bg-update-pill-dot {
+  animation: none;
+}
+
+.wx-bg-update-pill-label {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  line-height: 1.2;
+}
+
+.wx-bg-update-bar {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 3px;
+  background: rgba(37, 99, 235, 0.14);
+}
+
+.wx-bg-update-pill.is-ready .wx-bg-update-bar {
+  background: rgba(16, 185, 129, 0.18);
+}
+
+.wx-bg-update-bar-fill {
+  display: block;
+  height: 100%;
+  background: currentColor;
+  transition: width 180ms linear;
+}
+
+.wx-bg-update-bar-fill.indeterminate {
+  width: 40%;
+  animation: wx-stage-bar-slide 1.2s ease-in-out infinite;
+}
+
+@keyframes wx-bg-update-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.35; }
+}
+
+.oauth-waiting-meta {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--wx-text-muted, var(--text-sub));
+}
+
+.oauth-waiting-elapsed {
+  font-variant-numeric: tabular-nums;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--wx-input-bg, rgba(148, 163, 184, 0.14));
+}
+
+.oauth-waiting-hint {
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--wx-text-muted, var(--text-sub));
+  max-width: 420px;
+}
+
+.oauth-cookie-details {
+  width: 100%;
+  margin-top: 6px;
+  border: 1px solid var(--wx-border, var(--border-strong));
+  border-radius: 10px;
+  padding: 8px 10px;
+  background: var(--wx-input-bg, rgba(148, 163, 184, 0.08));
+  text-align: left;
+}
+
+.oauth-cookie-details > summary {
+  cursor: pointer;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--wx-accent, #2563eb);
+  user-select: none;
+}
+
+.oauth-cookie-details[open] > summary {
+  margin-bottom: 6px;
+}
+
+.wx-stage-header {
+  position: relative;
+}
+
+.wx-stage-switch-bar {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 2px;
+  overflow: hidden;
+  background: rgba(37, 99, 235, 0.12);
+  pointer-events: none;
+}
+
+.wx-stage-switch-bar::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  width: 38%;
+  background: var(--wx-accent, #2563eb);
+  animation: wx-stage-bar-slide 1.15s ease-in-out infinite;
+}
+
+@keyframes wx-stage-bar-slide {
+  0% { transform: translateX(-100%); }
+  100% { transform: translateX(320%); }
+}
+
+.wx-stage-switch-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(37, 99, 235, 0.1);
+  color: var(--wx-accent, #2563eb);
+  font-size: 11px;
+  font-weight: 500;
+  white-space: nowrap;
+  opacity: 0;
+  animation: wx-stage-switching-in 160ms ease-out 200ms forwards;
+}
+
+.wx-stage-switch-pill.is-immediate {
+  opacity: 1;
+  animation: none;
+}
+
+.wx-stage-switch-dot {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  border: 1.5px solid currentColor;
+  border-right-color: transparent;
+  animation: wx-spin 0.85s linear infinite;
+  flex-shrink: 0;
+}
+
+.wx-stage-switch-dot.is-slow {
+  border-color: #d97706;
+  border-right-color: transparent;
+}
+
+.wx-stage-slow-wrap {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: rgba(217, 119, 6, 0.12);
+  border: 1px solid rgba(217, 119, 6, 0.32);
+  color: #b45309;
+  font-size: 11.5px;
+  -webkit-app-region: no-drag;
+}
+
+:root[data-theme="dark"] .wx-stage-slow-wrap {
+  color: #fbbf24;
+  background: rgba(245, 158, 11, 0.14);
+  border-color: rgba(245, 158, 11, 0.34);
+}
+
+.wx-stage-slow-wrap.is-compact {
+  padding: 2px 7px;
+  flex-wrap: nowrap;
+  max-width: 340px;
+}
+
+.wx-stage-slow-label {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 150px;
+  font-weight: 500;
+}
+
+.wx-stage-switch-btn {
+  border: 1px solid currentColor;
+  background: transparent;
+  color: inherit;
+  border-radius: 999px;
+  padding: 1px 8px;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.45;
+  cursor: pointer;
+  white-space: nowrap;
+  -webkit-app-region: no-drag;
+}
+
+.wx-stage-switch-btn:hover {
+  background: rgba(217, 119, 6, 0.14);
+}
+
+.wx-stage-switch-btn.primary {
+  background: #d97706;
+  border-color: #d97706;
+  color: #ffffff;
+}
+
+.wx-stage-switch-btn.primary:hover {
+  background: #b45309;
+  border-color: #b45309;
+}
+
+.wx-stage-switch-banner {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 36px;
+  padding: 4px 12px 6px;
+  background: var(--wx-header-bg);
+  border-bottom: 1px solid var(--wx-border);
+  flex-shrink: 0;
+}

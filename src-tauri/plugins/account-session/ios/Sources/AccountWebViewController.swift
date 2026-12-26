@@ -408,6 +408,18 @@ final class AccountSessionCoordinator {
     ]))
   }
 
+  func emitOAuthCallback(_ url: String) {
+    let trimmed = url.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return }
+    lock.lock()
+    let ch = eventChannel
+    lock.unlock()
+    ch?.send(.dictionary([
+      "kind": "oauthCallback",
+      "url": trimmed,
+    ]))
+  }
+
   func emitRecreateRequested(previousSwitchSeq: UInt64, providerId: String? = nil, uuid: String? = nil) {
     lock.lock()
     let ch = eventChannel
@@ -861,13 +873,20 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
       decisionHandler(.allow)
       return
     }
+    let scheme = url.scheme?.lowercased() ?? ""
+    if scheme == "cue" || scheme == "cuedev" || scheme == "hark-desktop" {
+      if webView === popupWebView {
+        closePopupWebView()
+      }
+      AccountSessionCoordinator.shared.emitOAuthCallback(url.absoluteString)
+      decisionHandler(.cancel)
+      return
+    }
     let isMainFrame = navigationAction.targetFrame?.isMainFrame ?? true
     if !isMainFrame {
-      let scheme = url.scheme?.lowercased() ?? ""
       decisionHandler((scheme == "https" || scheme == "http" || scheme == "about" || scheme == "blob" || scheme == "data") ? .allow : .cancel)
       return
     }
-    let scheme = url.scheme?.lowercased() ?? ""
     if scheme != "https" {
       decisionHandler(.cancel)
       return

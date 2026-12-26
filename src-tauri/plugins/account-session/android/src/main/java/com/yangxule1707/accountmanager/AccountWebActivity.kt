@@ -1799,6 +1799,15 @@ class AccountWebActivity : AppCompatActivity() {
                     request: WebResourceRequest,
                 ): Boolean {
                     val scheme = request.url?.scheme?.lowercase() ?: ""
+                    if (scheme in setOf("cue", "cuedev", "hark-desktop")) {
+                        if (ownsMainView(view, spec)) {
+                            val callbackUrl = request.url?.toString()?.trim().orEmpty()
+                            if (callbackUrl.isNotEmpty()) {
+                                AccountSessionCoordinator.emitOAuthCallback(callbackUrl)
+                            }
+                        }
+                        return true
+                    }
                     if (scheme !in setOf("http", "https", "about", "blob", "data")) {
                         return true
                     }
@@ -2231,6 +2240,16 @@ class AccountWebActivity : AppCompatActivity() {
                 request: WebResourceRequest,
             ): Boolean {
                 val scheme = request.url?.scheme?.lowercase() ?: ""
+                if (scheme in setOf("cue", "cuedev", "hark-desktop")) {
+                    if (view === popupWebView && AccountSessionCoordinator.isCurrent(spec.switchSeq, spec.viewInstanceId)) {
+                        val callbackUrl = request.url?.toString()?.trim().orEmpty()
+                        if (callbackUrl.isNotEmpty()) {
+                            AccountSessionCoordinator.emitOAuthCallback(callbackUrl)
+                        }
+                        destroyPopupWebView()
+                    }
+                    return true
+                }
                 if (scheme !in setOf("http", "https", "about", "blob", "data")) {
                     return true
                 }

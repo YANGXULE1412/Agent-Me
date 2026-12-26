@@ -3416,6 +3416,7 @@ async fn delete_external_agent(
 
 #[tauri::command]
 async fn update_group_workflow(
+  app: AppHandle,
   mgr: State<'_, Arc<SessionManager>>,
   webview: tauri::Webview,
   group_id: String,
@@ -3426,9 +3427,11 @@ async fn update_group_workflow(
   if webview.label() != "manager" {
     return Err("仅账号管理页可以修改协作模式".to_string());
   }
-  mgr
-    .update_group_workflow(group_id, workflow_mode, max_relay_hops, commander)
-    .await
+  let snap = mgr
+    .update_group_workflow(group_id.clone(), workflow_mode, max_relay_hops, commander)
+    .await?;
+  mgr.enqueue_group_upsert_by_id(&app, &group_id).await;
+  Ok(snap)
 }
 
 #[tauri::command]

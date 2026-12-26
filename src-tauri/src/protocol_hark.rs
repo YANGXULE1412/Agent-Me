@@ -195,7 +195,7 @@ fn parse_hark_billing_summary(node: &Value) -> Option<(Option<String>, Option<u8
         .and_then(|v| v.as_str())
         .map(str::trim)
         .unwrap_or("");
-      let short_plan = if raw_plan.len() >= 5 && raw_plan[..5].eq_ignore_ascii_case("hark ") {
+      let short_plan = if raw_plan.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("hark ")) {
         raw_plan[5..].trim()
       } else {
         raw_plan
@@ -2422,6 +2422,22 @@ mod tests {
     assert_eq!(detail.extra_label.as_deref(), Some("每月上限"));
     assert_eq!(detail.extra_value.as_deref(), Some("已使用 8%"));
     assert_eq!(detail.extra_used_percent, Some(8));
+
+    for chinese_plan in ["专业版", "免费版"] {
+      let cn_payload = serde_json::json!({
+        "plan": { "name": chinese_plan },
+        "meters": {
+          "harkTokens": {
+            "dailyLimit": 100,
+            "dailyUsed": 40
+          }
+        }
+      });
+      let (_, rem, cn_detail) =
+        parse_hark_billing_summary(&cn_payload).expect("should parse Chinese plan name without panic");
+      assert_eq!(rem, Some(60));
+      assert_eq!(cn_detail.plan_label, format!("{chinese_plan} · 每日"));
+    }
   }
 
   #[test]

@@ -758,6 +758,71 @@ function ensureXiaodouQrLifecycle(
 }
 let harkStageBusy = false;
 let harkStageError = "";
+let harkCookieDraft = "";
+let harkCookieDetailsOpen = false;
+let oauthWaitingStartedKey = "";
+let oauthWaitingStartedAtMs = 0;
+let oauthWaitingTimer: number | undefined;
+
+function clearOAuthWaitingTimer(): void {
+  if (oauthWaitingTimer !== undefined) {
+    window.clearInterval(oauthWaitingTimer);
+    oauthWaitingTimer = undefined;
+  }
+}
+
+function formatOAuthWaitingElapsed(): string {
+  const secs = oauthWaitingStartedAtMs > 0 ? Math.max(0, Math.floor((Date.now() - oauthWaitingStartedAtMs) / 1000)) : 0;
+  if (secs >= 60) {
+    return t("已等待 {0} 分 {1} 秒", Math.floor(secs / 60), secs % 60);
+  }
+  return t("已等待 {0} 秒", secs);
+}
+
+function syncOAuthWaitingElapsed(state: ManagerSnapshot | null): void {
+  let nextKey = "";
+  if (state) {
+    if (
+      state.selectedProviderId === "hark" &&
+      state.activeAccount?.providerId === "hark" &&
+      state.harkBrowserWaitingUuid &&
+      state.harkBrowserWaitingUuid === state.activeAccount.uuid
+    ) {
+      nextKey = `hark:${state.harkBrowserWaitingUuid}`;
+    } else if (
+      state.activeAccount?.providerId === "dot" &&
+      state.dotBrowserWaitingUuid &&
+      state.dotBrowserWaitingUuid === state.activeAccount.uuid
+    ) {
+      nextKey = `dot:${state.dotBrowserWaitingUuid}`;
+    }
+  }
+  if (!nextKey) {
+    if (oauthWaitingStartedKey || oauthWaitingTimer !== undefined) {
+      clearOAuthWaitingTimer();
+      oauthWaitingStartedKey = "";
+      oauthWaitingStartedAtMs = 0;
+      harkCookieDraft = "";
+      harkCookieDetailsOpen = false;
+    }
+    return;
+  }
+  if (nextKey !== oauthWaitingStartedKey) {
+    clearOAuthWaitingTimer();
+    oauthWaitingStartedKey = nextKey;
+    oauthWaitingStartedAtMs = Date.now();
+    harkCookieDraft = "";
+    harkCookieDetailsOpen = false;
+    oauthWaitingTimer = window.setInterval(() => {
+      const el = document.querySelector<HTMLElement>("#oauth-waiting-elapsed");
+      if (el) {
+        el.textContent = formatOAuthWaitingElapsed();
+      } else if (!oauthWaitingStartedKey) {
+        clearOAuthWaitingTimer();
+      }
+    }, 1000);
+  }
+}
 let directSearchOpen = false;
 let directSearchQuery = "";
 let groupSearchOpen = false;
@@ -1275,6 +1340,50 @@ async function triggerBuiltinBrowserPrompt(promptText: string): Promise<void> {
 }
 let modalReturnStack: ModalMode[] = [];
 let optimisticSwitching: AccountKey | null = null;
+const SLOW_SWITCH_THRESHOLD_MS = 4500;
+let switchingTrackedKey = "";
+let switchingStartedAtMs = 0;
+let switchingSlowElapsed = false;
+let switchingSlowTimer: number | undefined;
+
+function clearSwitchingSlowTimer(): void {
+  if (switchingSlowTimer !== undefined) {
+    window.clearTimeout(switchingSlowTimer);
+    switchingSlowTimer = undefined;
+  }
+}
+
+function armSwitchingSlowTimer(targetKey: string): void {
+  clearSwitchingSlowTimer();
+  switchingTrackedKey = targetKey;
+  switchingStartedAtMs = Date.now();
+  switchingSlowElapsed = false;
+  switchingSlowTimer = window.setTimeout(() => {
+    switchingSlowTimer = undefined;
+    if (!snapshot) return;
+    const cur = effectiveSwitchingKey(snapshot);
+    if (!cur || `${cur.providerId}:${cur.uuid}` !== targetKey) return;
+    switchingSlowElapsed = true;
+    rerenderPreservingScroll();
+  }, SLOW_SWITCH_THRESHOLD_MS);
+}
+
+function syncSwitchingState(state: ManagerSnapshot | null): void {
+  const key = state ? effectiveSwitchingKey(state) : null;
+  const nextId = key ? `${key.providerId}:${key.uuid}` : "";
+  if (!nextId) {
+    if (switchingTrackedKey || switchingStartedAtMs || switchingSlowElapsed || switchingSlowTimer !== undefined) {
+      clearSwitchingSlowTimer();
+      switchingTrackedKey = "";
+      switchingStartedAtMs = 0;
+      switchingSlowElapsed = false;
+    }
+    return;
+  }
+  if (nextId !== switchingTrackedKey) {
+    armSwitchingSlowTimer(nextId);
+  }
+}
 let busy = false;
 let viewMode: "provider" | "groups" = "provider";
 let mobileGroupListOpen = false;
@@ -2057,6 +2166,146 @@ const updateState: {
   lastFailedAt: 0,
 };
 
+function isUpdateDownloadMinimizable(): boolean {
+  const stage = updateState.progress?.stage;
+  return (
+    updateState.installing &&
+    updateState.outcomeStatus !== "restarting" &&
+    (stage === "downloading" || stage === "verifying")
+  );
+}
+
+function isUpdateModalCloseBlocked(): boolean {
+  if (updateState.outcomeStatus === "restarting") return true;
+  if (!updateState.installing) return false;
+  return !isUpdateDownloadMinimizable();
+}
+
+function shouldShowBackgroundUpdatePill(): boolean {
+  if (modal.kind === "update") return false;
+  const prog = updateState.progress;
+  if (!prog) return false;
+  if (updateState.outcomeStatus === "installer_launched") return false;
+  if (updateState.installing) {
+    return prog.stage === "downloading" || prog.stage === "verifying" || prog.stage === "installing";
+  }
+  return (
+    prog.stage === "ready" ||
+    updateState.outcomeStatus === "restarting" ||
+    updateState.outcomeStatus === "needs_permission"
+  );
+}
+
+function formatBackgroundUpdatePill(placement: "rail" | "mobile"): {
+  label: string;
+  title: string;
+  pct: number | null;
+  ready: boolean;
+} {
+  const prog = updateState.progress;
+  const ready =
+    prog?.stage === "ready" ||
+    updateState.outcomeStatus === "restarting" ||
+    updateState.outcomeStatus === "needs_permission";
+  if (ready) {
+    return {
+      label: placement === "rail" ? t("更新就绪") : t("更新就绪 · 安装"),
+      title: t("更新已就绪，点击安装"),
+      pct: 100,
+      ready: true,
+    };
+  }
+  if (prog?.stage === "installing") {
+    return {
+      label: placement === "rail" ? t("安装中") : t("正在安装更新…"),
+      title: t("正在安装更新…"),
+      pct: 100,
+      ready: false,
+    };
+  }
+  if (prog?.stage === "verifying") {
+    return {
+      label: placement === "rail" ? t("校验中") : t("正在校验更新…"),
+      title: t("正在校验更新…"),
+      pct: 100,
+      ready: false,
+    };
+  }
+  const pct = prog?.percent !== null && prog?.percent !== undefined ? Math.max(0, Math.min(100, Math.round(prog.percent))) : null;
+  if (pct !== null) {
+    return {
+      label: placement === "rail" ? `${pct}%` : t("更新下载 {0}%", pct),
+      title: `${t("更新下载 {0}%", pct)} · ${t("点击查看更新进度")}`,
+      pct,
+      ready: false,
+    };
+  }
+  return {
+    label: placement === "rail" ? t("下载中") : t("更新下载中…"),
+    title: `${t("更新下载中…")} · ${t("点击查看更新进度")}`,
+    pct: null,
+    ready: false,
+  };
+}
+
+function renderBackgroundUpdatePill(placement: "rail" | "mobile"): string {
+  if (!shouldShowBackgroundUpdatePill()) return "";
+  const info = formatBackgroundUpdatePill(placement);
+  const barStyle = info.pct !== null ? `style="width:${info.pct}%"` : "";
+  const barClass = info.pct === null ? "wx-bg-update-bar-fill indeterminate" : "wx-bg-update-bar-fill";
+  return `
+    <button id="bg-update-progress-pill" class="wx-bg-update-pill is-${placement} ${info.ready ? "is-ready" : ""}" data-bg-update-placement="${placement}" type="button" title="${escapeHtml(info.title)}">
+      <span class="wx-bg-update-pill-dot" aria-hidden="true"></span>
+      <span id="bg-update-pill-label" class="wx-bg-update-pill-label">${escapeHtml(info.label)}</span>
+      <span class="wx-bg-update-bar" aria-hidden="true"><span id="bg-update-pill-bar" class="${barClass}" ${barStyle}></span></span>
+    </button>
+  `;
+}
+
+function patchBackgroundUpdatePillDom(): void {
+  const existing = document.querySelector<HTMLElement>("#bg-update-progress-pill");
+  if (!shouldShowBackgroundUpdatePill()) {
+    existing?.remove();
+    return;
+  }
+  const isMobile = Boolean(snapshot && isMobilePlatform(snapshot.platform));
+  const placement: "rail" | "mobile" = isMobile ? "mobile" : "rail";
+  const info = formatBackgroundUpdatePill(placement);
+  if (existing && existing.dataset.bgUpdatePlacement === placement) {
+    existing.classList.toggle("is-ready", info.ready);
+    existing.title = info.title;
+    const labelEl = existing.querySelector<HTMLElement>("#bg-update-pill-label");
+    if (labelEl) labelEl.textContent = info.label;
+    const barEl = existing.querySelector<HTMLElement>("#bg-update-pill-bar");
+    if (barEl) {
+      if (info.pct === null) {
+        barEl.classList.add("indeterminate");
+        barEl.style.width = "";
+      } else {
+        barEl.classList.remove("indeterminate");
+        barEl.style.width = `${info.pct}%`;
+      }
+    }
+    return;
+  }
+  existing?.remove();
+  const wrap = document.createElement("div");
+  wrap.innerHTML = renderBackgroundUpdatePill(placement);
+  const el = wrap.firstElementChild;
+  if (!el) return;
+  if (placement === "rail") {
+    const footer = document.querySelector<HTMLElement>(".wx-rail > .wx-rail-footer");
+    if (footer?.parentElement) {
+      footer.parentElement.insertBefore(el, footer);
+    }
+  } else {
+    const shell = document.querySelector<HTMLElement>(".mobile-shell");
+    if (shell) {
+      shell.appendChild(el);
+    }
+  }
+}
+
 const scrollOffsets: Record<string, number> = {};
 
 function toggleDesktopPin(itemId: string): void {
@@ -2285,7 +2534,7 @@ function getCloudSyncIndicator(state: ManagerSnapshot): {
 }
 
 function renderDesktopLeftRail(state: ManagerSnapshot): string {
-  return renderRailPanel({
+  const html = renderRailPanel({
     state,
     desktopTab,
     chatPlatformFilter,
@@ -2300,6 +2549,10 @@ function renderDesktopLeftRail(state: ManagerSnapshot): string {
     railAppsPickerOpen,
     builtinBrowserOpen,
   });
+  const bgUpdateHtml = renderBackgroundUpdatePill("rail");
+  return bgUpdateHtml
+    ? html.replace('<div class="wx-rail-footer">', `${bgUpdateHtml}<div class="wx-rail-footer">`)
+    : html;
 }
 
 function renderDesktopQuickMenu(state: ManagerSnapshot): string {
@@ -2813,7 +3066,11 @@ function positionRoutePickerPopover(pop: HTMLElement, stateOpen: RoutePickerOpen
   let left = Math.max(8, Math.round(anchorRect.left));
   let width = 320;
   if (stateOpen.kind === "pools-account") {
-    const midCol = stateOpen.anchorEl.closest<HTMLElement>(".wx-middle-col");
+    const midCol =
+      stateOpen.anchorEl.closest<HTMLElement>(".wx-middle-col") ??
+      (snapshot && !isMobilePlatform(snapshot.platform) && snapshot.activeAccount
+        ? document.querySelector<HTMLElement>(".wx-middle-col")
+        : null);
     const colRect = midCol?.getBoundingClientRect();
     if (colRect && colRect.width > 120) {
       // Keep strictly inside the left/middle column so native child WebView never occludes it.
@@ -2882,8 +3139,15 @@ async function applyPoolsAccountRoutePick(
     if (desktopTab !== "pools" || isMobilePlatform(snapshot.platform)) showInlineNotice(text);
   } finally {
     poolsAssigningAccountKey = null;
-    if (saved && !sameAccountRoute(before, saved)) void verifyRouteSwitch(before, saved);
-    else rerenderPreservingScroll();
+    if (saved && !sameAccountRoute(before, saved)) {
+      void verifyRouteSwitch(before, saved);
+      if (switchingTrackedKey === keyStr) {
+        armSwitchingSlowTimer(keyStr);
+        void callCommand("switch_account", { providerId, uuid }, { providerId, uuid });
+      }
+    } else {
+      rerenderPreservingScroll();
+    }
   }
 }
 
@@ -3753,8 +4017,10 @@ function renderDesktopStageArea(
     ? (state.groupChats.find((g) => g.id === state.activeGroupId) ?? state.groupChats[0])
     : undefined;
   const switchingKey = effectiveSwitchingKey(state);
+  const switchingAcc = !isGroupsView && switchingKey ? findAccountRecord(state, switchingKey) : undefined;
+  const isSwitchingStage = Boolean(!isGroupsView && switchingKey && switchingAcc);
   const displayAcc = !isGroupsView
-    ? (activeAcc ?? findAccountRecord(state, switchingKey))
+    ? (activeAcc ?? switchingAcc)
     : undefined;
   const isWebViewStage =
     !isGroupsView &&
@@ -3793,9 +4059,15 @@ function renderDesktopStageArea(
       : activeRoute?.displayLabel || sanitizeProxyDisplay(displayAcc.proxyUrl);
     const headerQuota = buildSidebarQuotaSummary(displayAcc, presence, quotaState);
     const modeHtml = `<span class="wx-stage-mode-pill webview">${tHtml("网页")}</span>`;
+    const switchingHeaderHtml =
+      isSwitchingStage && switchingAcc && Boolean(activeAcc)
+        ? switchingSlowElapsed
+          ? renderSwitchingEscapeControls(state, switchingAcc, true)
+          : `<span class="wx-stage-switch-pill" role="status" aria-live="polite"><span class="wx-stage-switch-dot" aria-hidden="true"></span><span>${escapeHtml(t("正在切换至 {0}…", sidebarAccountName(switchingAcc)))}</span></span>`
+        : "";
     return `
       <main class="wx-stage wx-stage-webview">
-        <header class="wx-stage-header" data-wx-drag="1">
+        <header class="wx-stage-header ${isSwitchingStage ? "is-switching" : ""}" data-wx-drag="1">
           <div class="wx-stage-title-wrap" data-wx-drag="1">
             <span class="wx-hdr-presence ${presence.state}" title="${escapeHtml(presence.label)}"></span>
             <span class="wx-stage-title">${escapeHtml(sidebarAccountName(displayAcc))}</span>
@@ -3811,6 +4083,7 @@ function renderDesktopStageArea(
                     : ""
             }
             ${routeLabel ? `<span class="wx-stage-route-pill" title="${escapeHtml(routeTitle)}">${escapeHtml(routeLabel)}</span>` : ""}
+            ${switchingHeaderHtml}
           </div>
           <div class="wx-stage-actions">
             ${activeAcc && activeAcc.authState === "authenticated" ? webTeamButton(state, activeAcc) : ""}
@@ -3824,9 +4097,10 @@ function renderDesktopStageArea(
             <button id="desktop-drawer-toggle-btn" class="wx-hdr-btn icon-only ${drawerOpen && !showBuiltinBrowser ? "active" : ""}" type="button" title="${drawerOpen && !showBuiltinBrowser ? t("收起详情面板") : t("展开详情面板")}">${ICON_MORE_DOTS}</button>
             ${winControls}
           </div>
+          ${isSwitchingStage ? `<div class="wx-stage-switch-bar" aria-hidden="true"></div>` : ""}
         </header>
         <div class="wx-stage-split">
-          <div class="wx-webview-mount-hole">${!activeAcc && switchingKey ? renderStageSwitchingPlaceholder(displayAcc) : ""}</div>
+          <div class="wx-webview-mount-hole">${!activeAcc && switchingKey ? renderStageSwitchingPlaceholder(state, displayAcc) : ""}</div>
           ${showBuiltinBrowser ? buildBuiltinBrowserPaneHtml(state) : ""}
           ${drawerOpen && !showBuiltinBrowser ? renderDesktopDetailDrawer(state, provider, false) : ""}
         </div>
@@ -3838,11 +4112,27 @@ function renderDesktopStageArea(
   const stageBodyHtml = isGroupsView ? renderGroupRightStage(state) : renderRightStage(state, provider);
   const hasTopHeader =
     stageBodyHtml.includes("wx-direct-header") || stageBodyHtml.includes("wx-group-header");
+  const showNonWebSwitchingBanner =
+    isSwitchingStage && switchingAcc && !isSameKey(activeAcc ?? null, switchingAcc);
   return `
     <main class="wx-stage">
       <div class="wx-stage-split">
         <div class="wx-stage-primary">
           ${hasTopHeader ? "" : `<div class="wx-stage-drag-bar" data-wx-drag="1"></div>`}
+          ${
+            showNonWebSwitchingBanner && switchingAcc
+              ? `
+                <div class="wx-stage-switch-banner" role="status" aria-live="polite">
+                  <div class="wx-stage-switch-bar" aria-hidden="true"></div>
+                  ${
+                    switchingSlowElapsed
+                      ? renderSwitchingEscapeControls(state, switchingAcc, true)
+                      : `<span class="wx-stage-switch-pill is-immediate"><span class="wx-stage-switch-dot" aria-hidden="true"></span><span>${escapeHtml(t("正在切换至 {0}…", sidebarAccountName(switchingAcc)))}</span></span>`
+                  }
+                </div>
+              `
+              : ""
+          }
           ${stageBodyHtml}
           ${winControls}
           ${
@@ -3871,13 +4161,63 @@ function effectiveSwitchingKey(state: ManagerSnapshot): AccountKey | null {
   return state.switchingAccount ?? optimisticSwitching;
 }
 
+function accountRoutePickerValue(acc: AccountRecord): string {
+  if (acc.proxyPoolId) {
+    return acc.proxyPoolNodeId ? `pool:${acc.proxyPoolId}|${acc.proxyPoolNodeId}` : `pool:${acc.proxyPoolId}`;
+  }
+  if (acc.proxyUrl) return "custom";
+  return "direct";
+}
+
+function formatSwitchingRouteLabel(state: ManagerSnapshot, acc: AccountRecord): string {
+  const poolSummary = resolveAccountPoolSummary(state, acc);
+  if (poolSummary) {
+    if (poolSummary.hasInvalidPinnedNode) return t("节点失效（需重选）");
+    if (poolSummary.resolvedNodeName) {
+      return poolSummary.failoverActive
+        ? t("节点: {0} (容灾)", poolSummary.resolvedNodeName)
+        : t("节点: {0}", poolSummary.resolvedNodeName);
+    }
+    return t("代理池: {0}", poolSummary.poolName);
+  }
+  const activeRoute = (state.activeRoutes ?? []).find(
+    (r) => r.providerId === acc.providerId && r.uuid === acc.uuid
+  );
+  if (activeRoute?.displayLabel) return activeRoute.displayLabel;
+  if (acc.proxyUrl) return sanitizeProxyDisplay(acc.proxyUrl) || t("独立代理");
+  return t("直连");
+}
+
+function renderSwitchingEscapeControls(
+  state: ManagerSnapshot,
+  acc: AccountRecord,
+  compact: boolean
+): string {
+  const routeText = formatSwitchingRouteLabel(state, acc);
+  const currentVal = accountRoutePickerValue(acc);
+  const canPickRoute = supportsAccountProxy(state.platform);
+  return `
+    <span class="wx-stage-slow-wrap ${compact ? "is-compact" : ""}" role="status" aria-live="polite">
+      <span class="wx-stage-switch-dot is-slow" aria-hidden="true"></span>
+      <span class="wx-stage-slow-label" title="${escapeHtml(routeText)}">${escapeHtml(t("切换较慢 · {0}", routeText))}</span>
+      ${
+        canPickRoute
+          ? `<button class="wx-stage-switch-btn" type="button" data-route-picker-trigger="1" data-route-picker-kind="pools-account" data-route-provider="${escapeHtml(acc.providerId)}" data-route-uuid="${escapeHtml(acc.uuid)}" data-current-value="${escapeHtml(currentVal)}" data-direct-label="${tHtml("直连")}">${tHtml("切换节点")}</button>`
+          : ""
+      }
+      <button class="wx-stage-switch-btn primary" type="button" data-switch-retry-provider="${escapeHtml(acc.providerId)}" data-switch-retry-uuid="${escapeHtml(acc.uuid)}">${tHtml("重试")}</button>
+    </span>
+  `;
+}
+
 // 账号网页加载期间被放在管理页后面，挖空区域原本是空白；这里先显示载入提示，
 // 网页就绪后会盖到它上面。延迟淡入，已暖账号的瞬间切换不会闪出它。
-function renderStageSwitchingPlaceholder(acc: AccountRecord): string {
+function renderStageSwitchingPlaceholder(state: ManagerSnapshot, acc: AccountRecord): string {
   return `
     <div class="wx-stage-switching" role="status" aria-live="polite">
       <span class="wx-stage-switching-spinner" aria-hidden="true"></span>
       <span class="wx-stage-switching-text">${escapeHtml(t("正在打开 {0}…", localizeAccountAlias(acc.alias)))}</span>
+      ${switchingSlowElapsed ? renderSwitchingEscapeControls(state, acc, false) : ""}
     </div>
   `;
 }
@@ -4239,8 +4579,12 @@ async function runDownloadAndInstall(): Promise<void> {
     updateState.outcomeMessage = outcome.message;
   } catch (err) {
     updateState.error = String(err);
+    if (modal.kind !== "update") {
+      showInlineNotice(tBackend(updateState.error));
+    }
   } finally {
     updateState.installing = false;
+    patchBackgroundUpdatePillDom();
     rerenderPreservingScroll();
   }
 }
@@ -4248,7 +4592,7 @@ async function runDownloadAndInstall(): Promise<void> {
 function isModalCloseBlocked(m: ModalMode): boolean {
   if (m.kind === "team") return Boolean(m.draft.sending);
   if (m.kind === "none") return false;
-  if (m.kind === "update") return updateState.installing;
+  if (m.kind === "update") return isUpdateModalCloseBlocked();
   if (
     m.kind === "add" ||
     m.kind === "rename" ||
@@ -5080,6 +5424,8 @@ function renderUpdateModal(): string {
     ? `<button id="update-open-page-btn" class="btn" type="button">${tHtml("发布页")}</button>`
     : "";
 
+  const closeBlocked = isUpdateModalCloseBlocked();
+  const canMinimizeDownload = isUpdateDownloadMinimizable();
   return `
     <div class="${modalOverlayClass()}" role="dialog" aria-modal="true">
       <div class="modal-card">
@@ -5087,7 +5433,7 @@ function renderUpdateModal(): string {
         ${versionRow}
         ${bodyHtml}
         <div class="modal-footer">
-          <button id="modal-cancel-btn" class="btn" type="button" ${updateState.installing ? "disabled" : ""}>${tHtml("关闭")}</button>
+          <button id="modal-cancel-btn" class="btn" type="button" ${closeBlocked ? "disabled" : ""} ${canMinimizeDownload ? `title="${tHtml("在后台继续下载，可随时点击进度标签查看")}"` : ""}>${canMinimizeDownload ? tHtml("后台下载") : tHtml("关闭")}</button>
           ${pageBtn}
           ${primaryBtn}
         </div>
@@ -7255,6 +7601,12 @@ function renderNativeDirectStageCard(
           }
         </div>
         ${isWaiting ? `<div class="progress-track"><div class="progress-bar"></div></div>` : ""}
+        ${
+          isWaiting
+            ? `<div class="oauth-waiting-meta"><span id="oauth-waiting-elapsed" class="oauth-waiting-elapsed">${escapeHtml(formatOAuthWaitingElapsed())}</span></div>
+               <div class="oauth-waiting-hint">${tHtml("若浏览器代理与账号线路不一致或拦截了 localhost:1455 回调，可点击下方手动粘贴回调链接或 Token。")}</div>`
+            : ""
+        }
         <div class="cue-meta-rows">
           ${effectiveProxy ? `<div class="modal-hint">${tHtml("协议代理：")}<code>${escapeHtml(effectiveProxy)}</code></div>` : ""}
         </div>
@@ -7506,11 +7858,24 @@ function renderRightStage(state: ManagerSnapshot, provider: ProviderInfo): strin
             <div class="placeholder-title">${tHtml("正在等待系统浏览器完成授权…")}</div>
             <div class="placeholder-desc">${tHtml("请在默认浏览器中选择登录账号，授权完成后将自动同步会话并返回「AgentMe」。")}</div>
             <div class="progress-track"><div class="progress-bar"></div></div>
+            <div class="oauth-waiting-meta">
+              <span id="oauth-waiting-elapsed" class="oauth-waiting-elapsed">${escapeHtml(formatOAuthWaitingElapsed())}</span>
+            </div>
+            <div class="oauth-waiting-hint">${tHtml("若浏览器代理与账号线路不一致或拦截了本地回跳，可直接展开下方手动粘贴 Cookie 完成登录。")}</div>
             ${harkStageError ? `<div class="update-error-box" role="alert">${escapeHtml(tBackend(harkStageError))}</div>` : ""}
             <div class="cue-stage-actions">
               <button id="hark-cancel-waiting-btn" class="btn primary" type="button" ${harkStageBusy ? "disabled" : ""}>${tHtml("返回登录页")}</button>
               <button id="hark-reopen-browser-btn" class="btn" type="button" ${harkStageBusy ? "disabled" : ""}>${tHtml("重新打开默认浏览器")}</button>
             </div>
+            <details id="hark-cookie-fallback" class="oauth-cookie-details" ${harkCookieDetailsOpen ? "open" : ""}>
+              <summary>${tHtml("无法自动回跳？粘贴 Cookie 导入")}</summary>
+              <div class="cue-token-box">
+                <textarea id="hark-cookie-input" class="modal-textarea compact-cookie-textarea" rows="3" placeholder="${tHtml("粘贴从浏览器复制的 Hark Cookie（Header 字符串或 JSON 数组）")}" ${harkStageBusy ? "disabled" : ""}>${escapeHtml(harkCookieDraft)}</textarea>
+                <div class="cue-token-actions">
+                  <button id="hark-import-cookie-btn" class="btn mini-test-btn primary" type="button" ${harkStageBusy ? "disabled" : ""}>${harkStageBusy ? t("导入中...") : t("导入 Cookie 并登录")}</button>
+                </div>
+              </div>
+            </details>
             <div class="cue-stage-danger-row"><button class="mini-link-btn danger" data-provider-id="${escapeHtml(activeHark.providerId)}" data-remove-uuid="${escapeHtml(activeHark.uuid)}" type="button">${tHtml("移除该账号")}</button></div>
           </div>
         </main>
@@ -8655,6 +9020,8 @@ function render(): void {
       : null;
 
   const provider = currentProvider(snapshot);
+  syncSwitchingState(snapshot);
+  syncOAuthWaitingElapsed(snapshot);
   const isMobile = isMobilePlatform(snapshot.platform);
   const isGroupsView = viewMode === "groups";
   const anyGroupNeedsAuth = snapshot.groupChats.some(groupHasNeedsAuth);
@@ -8673,6 +9040,7 @@ function render(): void {
       root.innerHTML = `
         <div class="mobile-shell wx-mobile">
           ${renderGroupRightStage(snapshot)}
+          ${renderBackgroundUpdatePill("mobile")}
           ${renderDesktopNoticeToast(snapshot)}
           ${renderDownloadToast()}
           ${renderModal(snapshot, provider)}
@@ -8702,6 +9070,7 @@ function render(): void {
               <span class="mobile-nav-label">${tHtml("我")}</span>
             </button>
           </nav>
+          ${renderBackgroundUpdatePill("mobile")}
           ${renderDesktopNoticeToast(snapshot)}
           ${renderDownloadToast()}
           ${renderModal(snapshot, provider)}
@@ -14117,6 +14486,40 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         });
       });
     });
+
+    const harkCookieDetails = document.querySelector<HTMLDetailsElement>("#hark-cookie-fallback");
+    harkCookieDetails?.addEventListener("toggle", () => {
+      harkCookieDetailsOpen = harkCookieDetails.open;
+    });
+
+    const harkCookieInput = document.querySelector<HTMLTextAreaElement>("#hark-cookie-input");
+    harkCookieInput?.addEventListener("input", () => {
+      harkCookieDraft = harkCookieInput.value;
+      harkStageError = "";
+    });
+
+    document.querySelector("#hark-import-cookie-btn")?.addEventListener("click", () => {
+      const raw = harkCookieDraft.trim();
+      if (!raw) {
+        harkStageError = t("请先粘贴 Hark Cookie 内容");
+        rerenderPreservingScroll();
+        return;
+      }
+      void runHarkStageAction(async () => {
+        snapshot = await invoke<ManagerSnapshot>("import_account_cookies", {
+          providerId: "hark",
+          uuid: activeHarkUuid,
+          rawCookies: raw,
+        });
+        if (snapshot.harkBrowserWaitingUuid === activeHarkUuid) {
+          snapshot = await invoke<ManagerSnapshot>("cancel_hark_browser_waiting", {
+            uuid: activeHarkUuid,
+          }).catch(() => snapshot!);
+        }
+        harkCookieDraft = "";
+        harkCookieDetailsOpen = false;
+      });
+    });
   }
 
   document.querySelector("#check-update-btn")?.addEventListener("click", async () => {
@@ -17449,7 +17852,10 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         : "muse";
     const defaultUuid = firstAcc ? firstAcc.uuid : (firstExt?.id ?? "");
     modal.taskError = null;
-    modal.taskForm = {
+    type DashboardTaskForm = NonNullable<Extract<ModalMode, { kind: "dashboard" }>["taskForm"]> & {
+      notifyImChannels?: boolean;
+    };
+    const nextForm: DashboardTaskForm = {
       id: null,
       title: "",
       providerId: defaultPid,
@@ -17464,7 +17870,9 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       notifyOnFinish: true,
       monitorUrl: null,
       monitorCondition: "",
+      notifyImChannels: false,
     };
+    modal.taskForm = nextForm;
     render();
   });
 
@@ -17519,6 +17927,11 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       modal.taskForm.prompt = (ev.currentTarget as HTMLTextAreaElement).value;
     }
   });
+  document.querySelector<HTMLInputElement>("#dash-task-monitor-url-input")?.addEventListener("input", (ev) => {
+    if (modal.kind === "dashboard" && modal.taskForm) {
+      modal.taskForm.monitorUrl = (ev.currentTarget as HTMLInputElement).value;
+    }
+  });
   document.querySelector<HTMLInputElement>("#dash-task-condition-input")?.addEventListener("input", (ev) => {
     if (modal.kind === "dashboard" && modal.taskForm) {
       modal.taskForm.monitorCondition = (ev.currentTarget as HTMLInputElement).value;
@@ -17534,18 +17947,26 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       modal.taskForm.notifyOnFinish = (ev.currentTarget as HTMLInputElement).checked;
     }
   });
+  document.querySelector<HTMLInputElement>("#dash-task-notify-im-chk")?.addEventListener("change", (ev) => {
+    if (modal.kind === "dashboard" && modal.taskForm) {
+      (modal.taskForm as NonNullable<typeof modal.taskForm> & { notifyImChannels?: boolean }).notifyImChannels =
+        (ev.currentTarget as HTMLInputElement).checked;
+    }
+  });
 
   document.querySelector("#dash-task-save-btn")?.addEventListener("click", async () => {
     const cur = modal;
     if (cur.kind !== "dashboard" || !cur.taskForm) return;
-    const tf = cur.taskForm;
+    const tf = cur.taskForm as NonNullable<typeof cur.taskForm> & { notifyImChannels?: boolean };
+    const cleanMonitorUrl =
+      tf.monitorUrl !== undefined && tf.monitorUrl !== null ? tf.monitorUrl.trim() || null : null;
     const taskPayload: ScheduledTaskRecord = {
       id: tf.id ?? "",
       title: tf.title.trim(),
       providerId: tf.providerId,
       accountUuid: tf.accountUuid,
       prompt: tf.prompt.trim(),
-      monitorUrl: tf.monitorUrl ?? null,
+      monitorUrl: cleanMonitorUrl,
       monitorCondition: (tf.monitorCondition ?? "").trim() || null,
       schedule:
         tf.scheduleKind === "daily"
@@ -17554,6 +17975,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       enabled: tf.enabled,
       autoFailoverOnLimit: tf.autoFailoverOnLimit,
       notifyOnFinish: tf.notifyOnFinish,
+      notifyImChannels: Boolean(tf.notifyImChannels),
       createdAtMs: 0,
     };
     try {
@@ -17578,13 +18000,13 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       const task = (state.scheduledTasks ?? []).find((t) => t.id === tid);
       if (!task) return;
       modal.taskError = null;
-      modal.taskForm = {
+      const nextForm: NonNullable<typeof modal.taskForm> & { notifyImChannels?: boolean } = {
         id: task.id,
         title: task.title,
         providerId: task.providerId,
         accountUuid: task.accountUuid,
         prompt: task.prompt,
-        monitorUrl: task.monitorUrl ?? null,
+        monitorUrl: task.monitorUrl ?? (task.accountUuid === "builtin_monitor" ? "" : null),
         monitorCondition: task.monitorCondition ?? "",
         scheduleKind: task.schedule.kind,
         hour: task.schedule.kind === "daily" ? task.schedule.hour : 9,
@@ -17593,7 +18015,9 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         enabled: task.enabled,
         autoFailoverOnLimit: task.autoFailoverOnLimit,
         notifyOnFinish: task.notifyOnFinish,
+        notifyImChannels: Boolean(task.notifyImChannels),
       };
+      modal.taskForm = nextForm;
       render();
     });
   });
@@ -18586,6 +19010,8 @@ async function bootstrap(): Promise<void> {
       if (snapshot.activeAccount || !snapshot.switchingAccount) {
         optimisticSwitching = null;
       }
+      syncSwitchingState(snapshot);
+      syncOAuthWaitingElapsed(snapshot);
       return;
     }
     if (
@@ -18600,6 +19026,8 @@ async function bootstrap(): Promise<void> {
       if (snapshot.activeAccount || !snapshot.switchingAccount) {
         optimisticSwitching = null;
       }
+      syncSwitchingState(snapshot);
+      syncOAuthWaitingElapsed(snapshot);
       return;
     }
     snapshot = nextSnapshot;
@@ -18608,6 +19036,8 @@ async function bootstrap(): Promise<void> {
     if (snapshot.activeAccount || !snapshot.switchingAccount) {
       optimisticSwitching = null;
     }
+    syncSwitchingState(snapshot);
+    syncOAuthWaitingElapsed(snapshot);
     const selectionChanged =
       !prevSnapshot ||
       prevSnapshot.activeGroupId !== nextSnapshot.activeGroupId ||
@@ -18778,6 +19208,7 @@ async function bootstrap(): Promise<void> {
       updateState.error = evt.message;
     }
     if (modal.kind !== "update") {
+      patchBackgroundUpdatePillDom();
       return;
     }
     const barEl = document.querySelector<HTMLElement>("#update-progress-bar");
@@ -19034,6 +19465,25 @@ async function bootstrap(): Promise<void> {
       }
       return;
     }
+    const bgUpdateBtn = target?.closest<HTMLButtonElement>("#bg-update-progress-pill");
+    if (bgUpdateBtn) {
+      ev.stopPropagation();
+      if (!isModalCloseBlocked(modal)) {
+        void setModal({ kind: "update" });
+      }
+      return;
+    }
+    const switchRetryBtn = target?.closest<HTMLButtonElement>("[data-switch-retry-uuid]");
+    if (switchRetryBtn) {
+      ev.stopPropagation();
+      const pid = switchRetryBtn.dataset.switchRetryProvider;
+      const uid = switchRetryBtn.dataset.switchRetryUuid;
+      if (pid && uid) {
+        armSwitchingSlowTimer(`${pid}:${uid}`);
+        void callCommand("switch_account", { providerId: pid, uuid: uid }, { providerId: pid, uuid: uid });
+      }
+      return;
+    }
     const routeTrigger = target?.closest<HTMLElement>("[data-route-picker-trigger]");
     if (routeTrigger) {
       ev.stopPropagation();
@@ -19158,7 +19608,7 @@ async function bootstrap(): Promise<void> {
             modal.fileExportBusy ||
             modal.fileImportBusy)
         ) &&
-        !(modal.kind === "update" && updateState.installing)
+        !(modal.kind === "update" && isUpdateModalCloseBlocked())
       ) {
         ev.preventDefault();
         if (modal.kind === "team") {

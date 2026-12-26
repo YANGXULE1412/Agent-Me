@@ -575,6 +575,82 @@ impl SessionManager {
     (records, read_payloads, store_mutated)
   }
 
+  fn push_note_sync_events_for_actions_locked(
+    &self,
+    app: &AppHandle,
+    locked: &InnerState,
+    actions: &[AiNoteActionRecord],
+  ) {
+    let mut pushed_upserts = HashSet::<String>::new();
+    let mut pushed_deletes = HashSet::<String>::new();
+    for action in actions {
+      match (action.status, action.kind) {
+        (
+          AiNoteActionStatus::Executed,
+          AiNoteActionKind::Create | AiNoteActionKind::Append | AiNoteActionKind::Replace,
+        ) => {
+          if let Some(nid) = action.note_id.as_deref() {
+            if pushed_upserts.insert(nid.to_string()) {
+              if let Some(note) = locked.store.notes.iter().find(|n| n.id == nid).cloned() {
+                Self::spawn_self_hosted_event_push(
+                  app,
+                  &locked.store.settings.webdav,
+                  &self.self_hosted_rt,
+                  "note_upsert",
+                  note.id.clone(),
+                  crate::self_hosted_sync::SyncEventPayload::NoteUpsert { note },
+                );
+              }
+            }
+          }
+        }
+        (AiNoteActionStatus::Executed, AiNoteActionKind::Delete)
+        | (AiNoteActionStatus::Undone, AiNoteActionKind::Create) => {
+          if let Some(nid) = action.note_id.as_deref() {
+            if pushed_deletes.insert(nid.to_string()) {
+              Self::spawn_self_hosted_event_push(
+                app,
+                &locked.store.settings.webdav,
+                &self.self_hosted_rt,
+                "note_delete",
+                nid.to_string(),
+                crate::self_hosted_sync::SyncEventPayload::NoteDelete {
+                  note_id: nid.to_string(),
+                  deleted_at_ms: now_ms(),
+                },
+              );
+            }
+          }
+        }
+        (
+          AiNoteActionStatus::Undone,
+          AiNoteActionKind::Append | AiNoteActionKind::Replace | AiNoteActionKind::Delete,
+        ) => {
+          let nid_opt = action
+            .previous_note
+            .as_ref()
+            .map(|n| n.id.as_str())
+            .or(action.note_id.as_deref());
+          if let Some(nid) = nid_opt {
+            if pushed_upserts.insert(nid.to_string()) {
+              if let Some(note) = locked.store.notes.iter().find(|n| n.id == nid).cloned() {
+                Self::spawn_self_hosted_event_push(
+                  app,
+                  &locked.store.settings.webdav,
+                  &self.self_hosted_rt,
+                  "note_upsert",
+                  note.id.clone(),
+                  crate::self_hosted_sync::SyncEventPayload::NoteUpsert { note },
+                );
+              }
+            }
+          }
+        }
+        _ => {}
+      }
+    }
+  }
+
   pub(super) async fn process_ai_note_actions_for_direct(
     &self,
     app: &AppHandle,
@@ -607,12 +683,20 @@ impl SessionManager {
       if records.is_empty() {
         return None;
       }
+      let synced_records = if store_mutated {
+        Some(records.clone())
+      } else {
+        None
+      };
       if let Some(msg) = Self::find_message_mut_locked(&mut locked.store, "direct", &target_id, msg_id) {
         msg.note_actions = records;
       }
       self.schedule_debounced_store_save();
       if store_mutated {
         self.mark_store_dirty();
+        if let Some(ref synced) = synced_records {
+          self.push_note_sync_events_for_actions_locked(app, &locked, synced);
+        }
       }
       let followup = if read_payloads.is_empty() {
         None
@@ -659,12 +743,20 @@ impl SessionManager {
       if records.is_empty() {
         return None;
       }
+      let synced_records = if store_mutated {
+        Some(records.clone())
+      } else {
+        None
+      };
       if let Some(msg) = Self::find_message_mut_locked(&mut locked.store, "group", group_id, msg_id) {
         msg.note_actions = records;
       }
       self.schedule_debounced_store_save();
       if store_mutated {
         self.mark_store_dirty();
+        if let Some(ref synced) = synced_records {
+          self.push_note_sync_events_for_actions_locked(app, &locked, synced);
+        }
       }
       let followup = if read_payloads.is_empty() {
         None
@@ -1009,6 +1101,11 @@ impl SessionManager {
       )?;
       if store_mutated {
         self.mark_store_dirty();
+        let resolved_action = Self::find_message_mut_locked(&mut locked.store, scope, target_id, msg_id)
+          .and_then(|msg| msg.note_actions.iter().find(|a| a.id == action_id).cloned());
+        if let Some(act) = resolved_action {
+          self.push_note_sync_events_for_actions_locked(app, &locked, &[act]);
+        }
       }
       let save_rev = self.bump_store_disk_revision();
       (save_rev, Self::snapshot_from_locked(&locked))
@@ -1031,6 +1128,11 @@ impl SessionManager {
       let mut locked = self.inner.lock().await;
       Self::undo_ai_note_action_locked(&mut locked.store, scope, target_id, msg_id, action_id)?;
       self.mark_store_dirty();
+      let undone_action = Self::find_message_mut_locked(&mut locked.store, scope, target_id, msg_id)
+        .and_then(|msg| msg.note_actions.iter().find(|a| a.id == action_id).cloned());
+      if let Some(act) = undone_action {
+        self.push_note_sync_events_for_actions_locked(app, &locked, &[act]);
+      }
       let save_rev = self.bump_store_disk_revision();
       (save_rev, Self::snapshot_from_locked(&locked))
     };

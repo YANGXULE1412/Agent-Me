@@ -681,53 +681,20 @@ impl SessionManager {
       }) else {
         return;
       };
-      let mut changed = false;
-      if let Some(tu) = thread_url.filter(|s| !s.trim().is_empty()) {
-        if chat.thread_url.as_deref() != Some(tu.as_str()) {
-          chat.thread_url = Some(tu);
-          changed = true;
-        }
-      }
-      let has_extra_updates =
-        changed || error.is_some() || media.is_some() || pending_approval.is_some();
-      let Some(msg) = chat.messages.iter_mut().find(|m| m.id == msg_id) else {
+      let Some((changed, has_extra_updates, prev_status, topic_thread_url, msg_snapshot)) =
+        apply_direct_reply_update_in_chat(
+          chat,
+          msg_id,
+          status,
+          content,
+          error,
+          media,
+          thread_url,
+          pending_approval,
+        )
+      else {
         return;
       };
-      let prev_status = msg.status;
-      if prev_status != status {
-        changed = true;
-      }
-      msg.status = status;
-      msg.stage_label = match status {
-        GroupReplyStatus::Sending => Some("思考中…".to_string()),
-        GroupReplyStatus::Streaming => Some("输入中…".to_string()),
-        GroupReplyStatus::WaitingApproval => Some("等待授权…".to_string()),
-        _ => None,
-      };
-      if let Some(txt) = content {
-        if msg.content != txt {
-          msg.content = txt;
-          changed = true;
-        }
-      }
-      if let Some(err_opt) = error {
-        if msg.error != err_opt {
-          msg.error = err_opt;
-          changed = true;
-        }
-      }
-      if let Some(items) = media {
-        if msg.media != items {
-          msg.media = items;
-          changed = true;
-        }
-      }
-      if let Some(ap_opt) = pending_approval {
-        if msg.pending_approval != ap_opt {
-          msg.pending_approval = ap_opt;
-          changed = true;
-        }
-      }
       if !changed && !persist {
         return;
       }
@@ -738,25 +705,26 @@ impl SessionManager {
           account_uuid: Some(account_uuid.to_string()),
           group_id: None,
           msg_id: msg_id.to_string(),
-          content: msg.content.clone(),
+          content: msg_snapshot.content,
           history_version: locked.store.cue_direct_chats.version(),
         })
       } else {
-        let has_content = !msg.content.trim().is_empty() || !msg.media.is_empty();
+        let has_content = !msg_snapshot.content.trim().is_empty() || !msg_snapshot.media.is_empty();
         let notify_info = if prev_status != GroupReplyStatus::Done
           && status == GroupReplyStatus::Done
-          && msg.role == "assistant"
+          && msg_snapshot.role == "assistant"
           && has_content
         {
-          let preview = Self::format_notification_preview(&msg.content, !msg.media.is_empty());
+          let preview =
+            Self::format_notification_preview(&msg_snapshot.content, !msg_snapshot.media.is_empty());
           Some((format!("{provider_label} · {display_alias}"), preview))
         } else {
           None
         };
         let direct_sync_item = if persist && status == GroupReplyStatus::Done {
           Some((
-            Self::sanitize_sync_message_for_event(msg),
-            chat.thread_url.clone(),
+            Self::sanitize_sync_message_for_event(&msg_snapshot),
+            topic_thread_url,
           ))
         } else {
           None
@@ -1712,21 +1680,8 @@ impl SessionManager {
         c.provider_id.as_ref().unwrap_or(&ProviderId::cue()) == &key.provider_id
           && c.account_uuid == key.uuid
       }) {
-        if let Some(msg) = chat.messages.iter_mut().find(|m| m.id == msg_id) {
-          if matches!(
-            msg.status,
-            GroupReplyStatus::Queued | GroupReplyStatus::Sending | GroupReplyStatus::Streaming
-          ) {
-            msg.stage_label = None;
-            if msg.content.trim().is_empty() {
-              msg.status = GroupReplyStatus::Error;
-              msg.error = Some("已手动停止生成".to_string());
-            } else {
-              msg.status = GroupReplyStatus::Done;
-              msg.error = None;
-            }
-            self.schedule_debounced_store_save();
-          }
+        if finalize_cancelled_direct_reply_in_chat(chat, msg_id) {
+          self.schedule_debounced_store_save();
         }
       }
       Self::snapshot_from_locked(&locked)
@@ -1930,7 +1885,7 @@ impl SessionManager {
       uuid: uuid.clone(),
     };
 
-    let (proxy_url, bound_thread_url, approval, base_text, snap) = {
+    let (proxy_url, timezone, bound_thread_url, approval, base_text, orig_content, snap) = {
       let mut locked = self.inner.lock().await;
       let spec = resolve_provider(&provider_id)
         .ok_or_else(|| "未找到对应的服务配置".to_string())?;
@@ -1945,6 +1900,16 @@ impl SessionManager {
         return Err(format!("请先完成该 {} 账号的登录授权", spec.info.short_name));
       }
       let proxy_url = Self::resolve_account_effective_proxy(&locked.store, &acc)?;
+      let timezone = acc.timezone.clone().or_else(|| {
+        acc.proxy_pool_id.as_deref().and_then(|pid| {
+          locked
+            .store
+            .proxy_pools
+            .iter()
+            .find(|p| p.id == pid)
+            .and_then(|p| p.timezone.clone())
+        })
+      });
       let pos = locked
         .store
         .cue_direct_chats
@@ -1960,6 +1925,12 @@ impl SessionManager {
         .iter()
         .position(|m| m.id == msg_id && m.role == "assistant")
         .ok_or_else(|| "未找到对应的授权消息".to_string())?;
+      let orig_content = locked.store.cue_direct_chats[pos].messages[..msg_idx]
+        .iter()
+        .rev()
+        .find(|m| m.role == "user")
+        .map(|m| m.content.clone())
+        .unwrap_or_default();
       let approval = locked.store.cue_direct_chats[pos].messages[msg_idx]
         .pending_approval
         .take()
@@ -1977,7 +1948,7 @@ impl SessionManager {
       });
       self.schedule_debounced_store_save();
       let snap = Self::snapshot_from_locked(&locked);
-      (proxy_url, bound_thread, approval, base_text, snap)
+      (proxy_url, timezone, bound_thread, approval, base_text, orig_content, snap)
     };
     self.emit_snapshot(app, &snap);
 
@@ -2137,11 +2108,34 @@ impl SessionManager {
       match outcome {
         crate::protocol_client::ProtocolOutcome::Ok(reply) => {
           let final_text = merge_protocol_reply_text(&base_text, &reply.text);
-          let media = if reply.media.is_empty() {
+          let mut combined_media = reply.media;
+          for item in crate::protocol_client::extract_markdown_media(&final_text) {
+            if !combined_media.iter().any(|m| m.url == item.url) {
+              combined_media.push(item);
+            }
+          }
+          let cached_media = if combined_media.is_empty() {
+            Vec::new()
+          } else {
+            let app_data_dir = {
+              let locked = mgr.inner.lock().await;
+              locked.app_data_dir.clone()
+            };
+            Self::cache_group_media_attachments(
+              &app_data_dir,
+              &key.provider_id,
+              proxy_url.as_ref(),
+              &cookie_header,
+              combined_media,
+            )
+            .await
+          };
+          let media = if cached_media.is_empty() {
             None
           } else {
-            Some(reply.media)
+            Some(cached_media)
           };
+          let final_reply_copy = final_text.clone();
           mgr
             .update_direct_reply(
               &app_handle,
@@ -2154,6 +2148,21 @@ impl SessionManager {
               media,
               reply.thread_url,
               Some(None),
+              true,
+            )
+            .await;
+          #[cfg(desktop)]
+          mgr.desktop_reply(&app_handle, &key, &mid, &final_reply_copy, false).await;
+          mgr
+            .handle_direct_reply_note_actions(
+              &app_handle,
+              &key,
+              &proxy_url,
+              &timezone,
+              &None,
+              &orig_content,
+              &mid,
+              &final_reply_copy,
               true,
             )
             .await;
@@ -2844,4 +2853,217 @@ impl SessionManager {
     Ok(snap)
   }
 
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_direct_reply_update_in_chat(
+  chat: &mut CueDirectChatRecord,
+  msg_id: &str,
+  status: GroupReplyStatus,
+  content: Option<String>,
+  error: Option<Option<String>>,
+  media: Option<Vec<GroupMediaAttachment>>,
+  thread_url: Option<String>,
+  pending_approval: Option<Option<DirectApprovalRequest>>,
+) -> Option<(bool, bool, GroupReplyStatus, Option<String>, GroupChatMessage)> {
+  let clean_thread_url = thread_url.filter(|s| !s.trim().is_empty());
+  let mut changed = false;
+  let (msg, topic_thread_url) =
+    if let Some(msg) = chat.messages.iter_mut().find(|m| m.id == msg_id) {
+      if let Some(tu) = clean_thread_url {
+        if chat.thread_url.as_deref() != Some(tu.as_str()) {
+          chat.thread_url = Some(tu);
+          changed = true;
+        }
+      }
+      (msg, chat.thread_url.clone())
+    } else if let Some(topic) = chat
+      .archived_topics
+      .iter_mut()
+      .find(|t| t.messages.iter().any(|m| m.id == msg_id))
+    {
+      if let Some(tu) = clean_thread_url {
+        if topic.thread_url.as_deref() != Some(tu.as_str()) {
+          topic.thread_url = Some(tu);
+          changed = true;
+        }
+      }
+      let tid = topic.thread_url.clone();
+      let msg = topic
+        .messages
+        .iter_mut()
+        .find(|m| m.id == msg_id)
+        .expect("archived topic contains msg_id");
+      (msg, tid)
+    } else {
+      return None;
+    };
+
+  let has_extra_updates =
+    changed || error.is_some() || media.is_some() || pending_approval.is_some();
+  let prev_status = msg.status;
+  if prev_status != status {
+    changed = true;
+  }
+  msg.status = status;
+  msg.stage_label = match status {
+    GroupReplyStatus::Sending => Some("思考中…".to_string()),
+    GroupReplyStatus::Streaming => Some("输入中…".to_string()),
+    GroupReplyStatus::WaitingApproval => Some("等待授权…".to_string()),
+    _ => None,
+  };
+  if let Some(txt) = content {
+    if msg.content != txt {
+      msg.content = txt;
+      changed = true;
+    }
+  }
+  if let Some(err_opt) = error {
+    if msg.error != err_opt {
+      msg.error = err_opt;
+      changed = true;
+    }
+  }
+  if let Some(items) = media {
+    if msg.media != items {
+      msg.media = items;
+      changed = true;
+    }
+  }
+  if let Some(ap_opt) = pending_approval {
+    if msg.pending_approval != ap_opt {
+      msg.pending_approval = ap_opt;
+      changed = true;
+    }
+  }
+  Some((changed, has_extra_updates, prev_status, topic_thread_url, msg.clone()))
+}
+
+fn finalize_cancelled_direct_reply_in_chat(chat: &mut CueDirectChatRecord, msg_id: &str) -> bool {
+  let target = chat
+    .messages
+    .iter_mut()
+    .find(|m| m.id == msg_id)
+    .or_else(|| {
+      chat
+        .archived_topics
+        .iter_mut()
+        .find_map(|t| t.messages.iter_mut().find(|m| m.id == msg_id))
+    });
+  let Some(msg) = target else {
+    return false;
+  };
+  if !matches!(
+    msg.status,
+    GroupReplyStatus::Queued | GroupReplyStatus::Sending | GroupReplyStatus::Streaming
+  ) {
+    return false;
+  }
+  msg.stage_label = None;
+  if msg.content.trim().is_empty() {
+    msg.status = GroupReplyStatus::Error;
+    msg.error = Some("已手动停止生成".to_string());
+  } else {
+    msg.status = GroupReplyStatus::Done;
+    msg.error = None;
+  }
+  true
+}
+
+#[cfg(test)]
+mod topic_switch_tests {
+  use super::*;
+
+  fn make_msg(id: &str, status: GroupReplyStatus, content: &str) -> GroupChatMessage {
+    GroupChatMessage {
+      id: id.to_string(),
+      role: "assistant".to_string(),
+      sender: None,
+      sender_name: "Muse".to_string(),
+      content: content.to_string(),
+      created_at_ms: 1,
+      status,
+      targets: Vec::new(),
+      error: None,
+      stage_label: Some("输入中…".to_string()),
+      hop_depth: 0,
+      auto_routed_channel: None,
+      media: Vec::new(),
+      pending_approval: None,
+      remote_id: None,
+      note_actions: Vec::new(),
+    }
+  }
+
+  #[test]
+  fn topic_switch_mid_stream_updates_archived_topic_without_corrupting_active_thread_url() {
+    let mut chat = CueDirectChatRecord {
+      provider_id: Some(ProviderId::hark()),
+      account_uuid: "u1".to_string(),
+      thread_url: Some("https://app.hark.com/chat/topic-b".to_string()),
+      last_remote_event_id: None,
+      active_topic_id: Some("topic-b".to_string()),
+      active_topic_title: Some("Topic B".to_string()),
+      archived_topics: vec![DirectChatTopic {
+        id: "topic-a".to_string(),
+        title: "Topic A".to_string(),
+        thread_url: None,
+        last_remote_event_id: None,
+        updated_at_ms: 1,
+        messages: vec![make_msg("msg-a", GroupReplyStatus::Streaming, "partial")],
+      }],
+      messages: vec![make_msg("msg-b", GroupReplyStatus::Done, "hello B")],
+    };
+
+    // Completing Topic A's streaming reply after switching to Topic B must not touch Topic B.
+    let res = apply_direct_reply_update_in_chat(
+      &mut chat,
+      "msg-a",
+      GroupReplyStatus::Done,
+      Some("final answer A".to_string()),
+      Some(None),
+      None,
+      Some("https://app.hark.com/chat/topic-a".to_string()),
+      Some(None),
+    )
+    .expect("archived msg-a should be found and updated");
+    assert!(res.0);
+    assert_eq!(res.3.as_deref(), Some("https://app.hark.com/chat/topic-a"));
+    assert_eq!(chat.thread_url.as_deref(), Some("https://app.hark.com/chat/topic-b"));
+    assert_eq!(
+      chat.archived_topics[0].thread_url.as_deref(),
+      Some("https://app.hark.com/chat/topic-a")
+    );
+    assert_eq!(chat.archived_topics[0].messages[0].status, GroupReplyStatus::Done);
+    assert_eq!(chat.archived_topics[0].messages[0].content, "final answer A");
+    assert!(chat.archived_topics[0].messages[0].stage_label.is_none());
+
+    // Unknown msg_id must never overwrite active thread_url either.
+    assert!(apply_direct_reply_update_in_chat(
+      &mut chat,
+      "msg-missing",
+      GroupReplyStatus::Done,
+      Some("x".to_string()),
+      None,
+      None,
+      Some("https://app.hark.com/chat/bogus".to_string()),
+      None,
+    )
+    .is_none());
+    assert_eq!(chat.thread_url.as_deref(), Some("https://app.hark.com/chat/topic-b"));
+
+    // Cancelling an archived streaming message must finalize it cleanly.
+    chat.archived_topics[0]
+      .messages
+      .push(make_msg("msg-a-cancel", GroupReplyStatus::Streaming, ""));
+    assert!(finalize_cancelled_direct_reply_in_chat(&mut chat, "msg-a-cancel"));
+    let cancelled = chat.archived_topics[0]
+      .messages
+      .iter()
+      .find(|m| m.id == "msg-a-cancel")
+      .unwrap();
+    assert_eq!(cancelled.status, GroupReplyStatus::Error);
+    assert_eq!(cancelled.error.as_deref(), Some("已手动停止生成"));
+    assert!(cancelled.stage_label.is_none());
+  }
 }

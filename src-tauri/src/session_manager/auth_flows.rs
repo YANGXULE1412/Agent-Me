@@ -184,6 +184,12 @@ impl SessionManager {
       }
       #[cfg(desktop)]
       Self::apply_desktop_layout_locked(app, &locked);
+      #[cfg(mobile)]
+      {
+        locked.active_slot = None;
+        locked.pending_external_auth = None;
+        self.active_view_id.store(0, Ordering::SeqCst);
+      }
       locked.account_page_errors.remove(&key);
       locked.notice = Some("Cue 登录成功，已接入原生协议通道".to_string());
       Self::snapshot_from_locked(&locked)
@@ -212,7 +218,7 @@ impl SessionManager {
     .await
   }
 
-  #[cfg(any(desktop, target_os = "android"))]
+  #[cfg(any(desktop, mobile))]
   pub(super) async fn handle_cue_desktop_callback(self: &Arc<Self>, app: &AppHandle, callback_url: &str) {
     #[cfg(desktop)]
     platform::focus_main_window(app);
@@ -226,31 +232,50 @@ impl SessionManager {
       })
       .filter(|s| !s.is_empty());
 
-    let (target_uuid, waiter) = {
+    #[cfg(any(desktop, target_os = "android"))]
+    let (nonce_uuid, fallback_latest_uuid, waiter) = {
       let mut state = self.cue_login_state.lock().unwrap_or_else(|e| e.into_inner());
       if let Some(ref nonce) = parsed_nonce {
         if let Some((uuid, tx_opt)) = state.nonces.get_mut(nonce) {
-          (Some(uuid.clone()), tx_opt.take())
+          (Some(uuid.clone()), None, tx_opt.take())
         } else {
-          (state.latest_uuid.clone(), None)
+          (None, state.latest_uuid.clone(), None)
         }
       } else {
-        (state.latest_uuid.clone(), None)
+        (None, state.latest_uuid.clone(), None)
       }
     };
+    #[cfg(target_os = "ios")]
+    let (nonce_uuid, fallback_latest_uuid, waiter): (
+      Option<String>,
+      Option<String>,
+      Option<tokio::sync::oneshot::Sender<Result<ManagerSnapshot, String>>>,
+    ) = {
+      let _ = parsed_nonce;
+      (None, None, None)
+    };
 
-    let target_uuid = match target_uuid {
+    let target_uuid = match nonce_uuid {
       Some(u) => u,
       None => {
         let locked = self.inner.lock().await;
-        match locked
-          .store
-          .accounts
-          .iter()
-          .find(|a| a.provider_id.is_cue() && a.auth_state != AuthState::Authenticated)
-          .or_else(|| locked.store.accounts.iter().find(|a| a.provider_id.is_cue()))
-          .map(|a| a.uuid.clone())
-        {
+        let active_cue = locked
+          .active_slot
+          .as_ref()
+          .filter(|s| s.account_key.provider_id.is_cue())
+          .map(|s| s.account_key.uuid.clone());
+        match active_cue
+          .or(fallback_latest_uuid)
+          .or_else(|| locked.cue_browser_waiting_uuid.clone())
+          .or_else(|| {
+            locked
+              .store
+              .accounts
+              .iter()
+              .find(|a| a.provider_id.is_cue() && a.auth_state != AuthState::Authenticated)
+              .or_else(|| locked.store.accounts.iter().find(|a| a.provider_id.is_cue()))
+              .map(|a| a.uuid.clone())
+          }) {
           Some(u) => u,
           None => return,
         }
@@ -269,12 +294,30 @@ impl SessionManager {
         provider_id: ProviderId::cue(),
         uuid: target_uuid,
       };
+      #[cfg(mobile)]
+      let mut should_close_mobile_session = false;
       let snap = {
         let mut locked = self.inner.lock().await;
+        #[cfg(mobile)]
+        if locked
+          .active_slot
+          .as_ref()
+          .is_some_and(|slot| slot.account_key == key)
+        {
+          locked.active_slot = None;
+          locked.pending_external_auth = None;
+          self.active_view_id.store(0, Ordering::SeqCst);
+          should_close_mobile_session = true;
+        }
         locked.account_page_errors.insert(key, err_msg.clone());
         locked.notice = Some(err_msg.clone());
         Self::snapshot_from_locked(&locked)
       };
+      #[cfg(mobile)]
+      if should_close_mobile_session {
+        let next_seq = self.current_seq.load(Ordering::SeqCst);
+        let _ = crate::platform::mobile::close_active_session(app, next_seq).await;
+      }
       self.emit_snapshot(app, &snap);
     }
 
@@ -2413,7 +2456,13 @@ impl SessionManager {
             mgr.read_xiaodou_cookie_header_for_key(&app_bg, &key_bg).await.ok()
           };
           #[cfg(not(windows))]
-          let cookie_hdr_opt = mgr.read_xiaodou_cookie_header_for_key(&app_bg, &key_bg).await.ok();
+          let cookie_hdr_opt = {
+            #[cfg(target_os = "macos")]
+            if let Ok(parsed_uuid) = Uuid::parse_str(&key_bg.uuid) {
+              platform::invalidate_macos_cookie_cache(parsed_uuid);
+            }
+            mgr.read_xiaodou_cookie_header_for_key(&app_bg, &key_bg).await.ok()
+          };
 
           if let Some(hdr) = cookie_hdr_opt {
             if crate::protocol_xiaodou::extract_xiaodou_session(&hdr).is_some() {
@@ -2566,6 +2615,10 @@ impl SessionManager {
       provider_id: ProviderId::xiaodou(),
       uuid,
     };
+    #[cfg(target_os = "macos")]
+    if let Ok(parsed_uuid) = Uuid::parse_str(&key.uuid) {
+      platform::invalidate_macos_cookie_cache(parsed_uuid);
+    }
     self.refresh_lightweight_account_status(app, key, true).await
   }
 

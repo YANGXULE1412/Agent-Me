@@ -338,6 +338,10 @@ impl PoolRouteState {
     if seq <= s.last_probe[idx] { return; }
     s.last_probe[idx] = seq;
     s.record(idx, result, now);
+    if matches!(result, Outcome::Reachable(_)) {
+      self.cooldown_until[idx] = None;
+      self.fail_counts[idx] = 0;
+    }
     if idx == self.pinned_index {
       s.failures = if matches!(result, Outcome::Reachable(_)) {
         0
@@ -455,9 +459,19 @@ where
       for &i in &indices {
         s.last_probe[i] = seq - 1;
       }
-      let candidates: Vec<_> = indices.into_iter()
+      let mut candidates: Vec<_> = indices.into_iter()
         .filter(|&i| guard.cooldown_until[i].is_none())
         .map(|i| (i, guard.proxies[i].clone())).collect();
+      if candidates.is_empty() {
+        if let Some(recovery_idx) = guard.earliest_cooldown_index() {
+          if let Some(s) = guard.selection.as_mut() {
+            if recovery_idx < s.last_probe.len() {
+              s.last_probe[recovery_idx] = seq - 1;
+            }
+          }
+          candidates.push((recovery_idx, guard.proxies[recovery_idx].clone()));
+        }
+      }
       let state = Arc::clone(state);
       tauri::async_runtime::spawn(async move {
         let mut probes = stream::iter(candidates).map(|(i, url)| {
@@ -491,5 +505,58 @@ where
   };
   if let Some(mut ready) = wait {
     let _ = tokio::time::timeout(FIRST_WAIT, ready.changed()).await;
+  }
+}
+
+#[cfg(test)]
+mod cooldown_recovery_tests {
+  use super::*;
+  use std::sync::Mutex as StdMutex;
+
+  #[tokio::test]
+  async fn prepare_with_probes_earliest_cooled_candidate_when_all_nodes_are_cooled() {
+    let proxies: Vec<Url> = (0..3)
+      .map(|i| Url::parse(&format!("http://127.0.0.1:{}", 23000 + i)).unwrap())
+      .collect();
+    let keys: Vec<String> = (0..3).map(|i| format!("{i:064x}")).collect();
+    let mut route = PoolRouteState::new("acc-auto-cool", "pool-auto-cool", proxies, None, false);
+    route.set_selection(Some(Plan {
+      target: "https://example.test/".to_string(),
+      keys,
+    }));
+    let now = Instant::now();
+    route.pinned_index = 0;
+    route.cooldown_until = vec![
+      Some(now + Duration::from_secs(90)),
+      Some(now + Duration::from_secs(20)),
+      Some(now + Duration::from_secs(60)),
+    ];
+    let state = Arc::new(RwLock::new(route));
+    let probed_ports = Arc::new(StdMutex::new(Vec::new()));
+    let ports_for_probe = Arc::clone(&probed_ports);
+
+    prepare_with(&state, move |_target, url| {
+      let ports_for_probe = Arc::clone(&ports_for_probe);
+      async move {
+        if let Some(port) = url.port() {
+          ports_for_probe.lock().unwrap().push(port);
+        }
+        Some(Outcome::Reachable(12))
+      }
+    })
+    .await;
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+      while state.read().await.selection.as_ref().unwrap().in_flight.is_some() {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+      }
+    })
+    .await
+    .unwrap();
+
+    assert_eq!(*probed_ports.lock().unwrap(), vec![23001]);
+    let guard = state.read().await;
+    assert!(guard.cooldown_until[1].is_none(), "successful recovery probe must clear cooldown");
+    assert_eq!(guard.pinned_index, 1);
   }
 }

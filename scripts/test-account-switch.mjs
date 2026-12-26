@@ -653,3 +653,23 @@ console.log("Update badge and tab-scoped translation controls passed.");
   assert.equal(mobileActivePip.state, "sleeping");
 }
 console.log("Sidebar readiness pip checks passed.");
+
+// Verify English translations exist for background update download, OAuth fallback and slow-switch UX strings.
+{
+  const { english } = await loadModule("src/locales/en.ts");
+  for (const key of [
+    "后台下载",
+    "更新就绪 · 安装",
+    "更新下载 {0}%",
+    "无法自动回跳？粘贴 Cookie 导入",
+    "导入 Cookie 并登录",
+    "已等待 {0} 秒",
+    "正在切换至 {0}…",
+    "切换较慢 · {0}",
+    "切换节点",
+    "重试",
+  ]) {
+    assert.ok(typeof english[key] === "string" && english[key].length > 0, `missing en translation for ${key}`);
+  }
+}
+console.log("UX i18n keys check passed.");

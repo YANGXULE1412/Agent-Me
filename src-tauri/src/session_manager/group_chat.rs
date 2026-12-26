@@ -717,6 +717,7 @@ impl SessionManager {
       return Err(err);
     }
     let mut locked = self.inner.lock().await;
+    self.mark_store_dirty();
 
     #[cfg(desktop)]
     locked
@@ -768,6 +769,7 @@ impl SessionManager {
       return Err(err);
     }
     let mut locked = self.inner.lock().await;
+    self.mark_store_dirty();
 
     #[cfg(desktop)]
     locked

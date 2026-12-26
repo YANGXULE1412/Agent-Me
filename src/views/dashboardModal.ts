@@ -345,7 +345,23 @@ export function renderDashboardModalHtml(
       </div>
     `;
 
-  const tf = dModal.taskForm;
+  const tf = dModal.taskForm as
+    | (NonNullable<Extract<ModalMode, { kind: "dashboard" }>["taskForm"]> & { notifyImChannels?: boolean })
+    | null
+    | undefined;
+  const isMonitorForm = Boolean(
+    tf && ((tf.monitorUrl !== null && tf.monitorUrl !== undefined) || tf.accountUuid === "builtin_monitor")
+  );
+  const formTargetOptions = isMonitorForm && tf
+    ? [
+        {
+          providerId: tf.providerId || ("muse" as ProviderId),
+          uuid: "builtin_monitor",
+          label: t("内置浏览器巡检（自动选可用 AI）"),
+        },
+        ...taskTargetOptions,
+      ]
+    : taskTargetOptions;
   const taskFormHtml = tf
     ? `
         <div class="dash-task-form">
@@ -357,9 +373,9 @@ export function renderDashboardModalHtml(
             <input id="dash-task-title-input" class="modal-input" maxlength="60" placeholder="${tHtml("任务名称（如：每日AI早报巡检）")}" value="${escapeHtml(tf.title)}" />
             <select id="dash-task-account-select" class="modal-input">
               ${
-                taskTargetOptions.length === 0
+                formTargetOptions.length === 0
                   ? `<option value="">${tHtml("暂无可选账号")}</option>`
-                  : taskTargetOptions
+                  : formTargetOptions
                       .map(
                         (opt) =>
                           `<option value="${escapeHtml(`${opt.providerId}::${opt.uuid}`)}" ${opt.providerId === tf.providerId && opt.uuid === tf.accountUuid ? "selected" : ""}>${escapeHtml(opt.label)}</option>`
@@ -368,6 +384,11 @@ export function renderDashboardModalHtml(
               }
             </select>
           </div>
+          ${
+            isMonitorForm
+              ? `<input id="dash-task-monitor-url-input" class="modal-input" type="url" maxlength="2048" style="margin-bottom:8px" placeholder="${tHtml("监控网页地址（如 https://example.com）")}" value="${escapeHtml(tf.monitorUrl ?? "")}" />`
+              : ""
+          }
           <div class="dash-task-form-grid">
             <select id="dash-task-kind-select" class="modal-input">
               <option value="daily" ${tf.scheduleKind === "daily" ? "selected" : ""}>${tHtml("每天定时执行")}</option>
@@ -389,12 +410,12 @@ export function renderDashboardModalHtml(
           </div>
           <textarea id="dash-task-prompt-input" class="modal-textarea" rows="3" placeholder="${tHtml("输入到点自动发给该账号的提示词指令...")}">${escapeHtml(tf.prompt)}</textarea>
           ${
-            tf.monitorUrl
+            isMonitorForm
               ? `<input id="dash-task-condition-input" class="modal-input" maxlength="240" style="margin-top:8px" placeholder="${tHtml("AI 语义过滤条件（可选，如：仅当价格低于 3000 或发布重大更新时提醒）")}" value="${escapeHtml(tf.monitorCondition ?? "")}" />`
               : ""
           }
           <div class="dash-ops-cell" style="justify-content:space-between">
-            <div class="dash-ops-cell" style="gap:14px">
+            <div class="dash-ops-cell" style="gap:14px;flex-wrap:wrap">
               <label style="display:inline-flex;align-items:center;gap:5px;font-size:12px">
                 <input id="dash-task-failover-chk" type="checkbox" ${tf.autoFailoverOnLimit ? "checked" : ""} />
                 <span>${tHtml("限额时自动切备用号")}</span>
@@ -403,6 +424,14 @@ export function renderDashboardModalHtml(
                 <input id="dash-task-notify-chk" type="checkbox" ${tf.notifyOnFinish ? "checked" : ""} />
                 <span>${tHtml("完成后通知提醒")}</span>
               </label>
+              ${
+                isMonitorForm
+                  ? `<label style="display:inline-flex;align-items:center;gap:5px;font-size:12px">
+                       <input id="dash-task-notify-im-chk" type="checkbox" ${tf.notifyImChannels ? "checked" : ""} />
+                       <span>${tHtml("变化时推送至微信 / QQ")}</span>
+                     </label>`
+                  : ""
+              }
             </div>
             <button id="dash-task-save-btn" class="btn primary" type="button">${tHtml("保存任务")}</button>
           </div>
@@ -429,7 +458,9 @@ export function renderDashboardModalHtml(
                       ? t("每天 {0}:{1}", String(task.schedule.hour).padStart(2, "0"), String(task.schedule.minute).padStart(2, "0"))
                       : t("每 {0} 分钟", task.schedule.everyMins);
                   const targetLabel =
-                    targetNameMap.get(`${task.providerId}:${task.accountUuid}`) ?? `${task.providerId}`;
+                    task.accountUuid === "builtin_monitor"
+                      ? t("内置浏览器巡检")
+                      : (targetNameMap.get(`${task.providerId}:${task.accountUuid}`) ?? `${task.providerId}`);
                   const busyRun = dModal.taskBusyId === task.id;
                   const statusBadgeCls =
                     task.lastStatus === "error"

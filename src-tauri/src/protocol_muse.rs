@@ -451,7 +451,10 @@ fn parse_muse_subscription_response(body: &str) -> Option<(Option<String>, Optio
 fn extract_muse_sub_action_id_from_script(js: &str) -> Option<String> {
   let needle = "fetchSubscriptionAction";
   let pos = js.find(needle)?;
-  let window_start = pos.saturating_sub(220);
+  let mut window_start = pos.saturating_sub(220);
+  while window_start < pos && !js.is_char_boundary(window_start) {
+    window_start += 1;
+  }
   let slice = &js[window_start..pos];
   let ref_idx = slice.rfind("createServerReference").unwrap_or(0);
   for part in slice[ref_idx..].split('"').rev() {
@@ -2133,12 +2136,13 @@ fn build_muse_upload_rel_path(filename: &str, idx: usize) -> String {
 async fn upload_muse_attachments(
   conn: &mut MuseNoiseConn,
   attachments: &[DirectUploadAttachment],
-) -> Result<Vec<Value>, String> {
+) -> Result<(Vec<Value>, bool), (String, bool)> {
   let mut items = Vec::with_capacity(attachments.len());
+  let mut wrote_remote_fs = false;
   for (idx, att) in attachments.iter().enumerate() {
     let raw_bytes = base64::engine::general_purpose::STANDARD
       .decode(att.data_base64.trim())
-      .map_err(|e| format!("解码附件「{}」失败: {e}", att.name))?;
+      .map_err(|e| (format!("解码附件「{}」失败: {e}", att.name), wrote_remote_fs))?;
     let mime = if att.mime_type.trim().is_empty() {
       "application/octet-stream"
     } else {
@@ -2173,10 +2177,12 @@ async fn upload_muse_attachments(
           write_body.as_bytes(),
           Duration::from_secs(20),
         )
-        .await?;
+        .await
+        .map_err(|e| (e, wrote_remote_fs))?;
       if !(200..300).contains(&st) {
-        return Err(format!("Muse 写入空文件返回 HTTP {st}"));
+        return Err((format!("Muse 写入空文件返回 HTTP {st}"), wrote_remote_fs));
       }
+      wrote_remote_fs = true;
     } else {
       for (c_idx, chunk) in raw_bytes.chunks(MUSE_FS_CHUNK_BYTES).enumerate() {
         let chunk_b64 = base64::engine::general_purpose::STANDARD.encode(chunk);
@@ -2196,10 +2202,12 @@ async fn upload_muse_attachments(
             write_body.as_bytes(),
             Duration::from_secs(30),
           )
-          .await?;
+          .await
+          .map_err(|e| (e, wrote_remote_fs))?;
         if !(200..300).contains(&st) {
-          return Err(format!("Muse 分片上传「{}」返回 HTTP {st}", att.name));
+          return Err((format!("Muse 分片上传「{}」返回 HTTP {st}", att.name), wrote_remote_fs));
         }
+        wrote_remote_fs = true;
       }
     }
 
@@ -2210,7 +2218,7 @@ async fn upload_muse_attachments(
       "filename": att.name,
     }));
   }
-  Ok(items)
+  Ok((items, wrote_remote_fs))
 }
 
 async fn connect_muse_noise(
@@ -4792,7 +4800,41 @@ async fn drain_muse_queued_sub_lines(
   None
 }
 
+fn should_retry_pooled_muse_stream(
+  from_pool: bool,
+  wrote_remote_fs: bool,
+  saw_any_daemon_frame: bool,
+  saw_read_timeout: bool,
+  fatal_disconnect: bool,
+) -> bool {
+  from_pool && !wrote_remote_fs && !saw_any_daemon_frame && !saw_read_timeout && fatal_disconnect
+}
+
 async fn stream_muse_reply(
+  conn: &mut MuseNoiseConn,
+  client: &reqwest::Client,
+  cookie_header: &str,
+  sent_node_id: String,
+  progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+  ignored_approval_ids: HashSet<String>,
+  chat_stream_id: Option<u64>,
+  auto_approve: Option<&MuseInlineAutoApprove<'_>>,
+) -> ProtocolOutcome<ProtocolReply> {
+  stream_muse_reply_inner(
+    conn,
+    client,
+    cookie_header,
+    sent_node_id,
+    progress_tx,
+    ignored_approval_ids,
+    chat_stream_id,
+    auto_approve,
+  )
+  .await
+  .0
+}
+
+async fn stream_muse_reply_inner(
   conn: &mut MuseNoiseConn,
   client: &reqwest::Client,
   cookie_header: &str,
@@ -4801,12 +4843,15 @@ async fn stream_muse_reply(
   mut ignored_approval_ids: HashSet<String>,
   chat_stream_id: Option<u64>,
   auto_approve: Option<&MuseInlineAutoApprove<'_>>,
-) -> ProtocolOutcome<ProtocolReply> {
+) -> (ProtocolOutcome<ProtocolReply>, bool) {
   let started_at = tokio::time::Instant::now();
   let hard_deadline = started_at + Duration::from_secs(360);
   let mut idle_deadline = started_at + Duration::from_secs(90);
   let mut last_probe_at = Instant::now();
   let mut auto_rounds = 0usize;
+  let mut saw_any_daemon_frame = false;
+  let mut saw_read_timeout = false;
+  let mut fatal_disconnect = false;
   let mut state = MuseStreamState {
     reply_text: String::new(),
     media: Vec::new(),
@@ -4832,6 +4877,9 @@ async fn stream_muse_reply(
   };
 
   while tokio::time::Instant::now() < idle_deadline && tokio::time::Instant::now() < hard_deadline {
+    if !conn.queued_sub_lines.is_empty() {
+      saw_any_daemon_frame = true;
+    }
     if let Some(res) = drain_muse_queued_sub_lines(
       conn,
       client,
@@ -4847,7 +4895,7 @@ async fn stream_muse_reply(
     )
     .await
     {
-      return res;
+      return (res, false);
     }
     if state.had_progress_event {
       idle_deadline = (tokio::time::Instant::now() + Duration::from_secs(75)).min(hard_deadline);
@@ -4870,7 +4918,7 @@ async fn stream_muse_reply(
           )
           .await
           {
-            return res;
+            return (res, false);
           }
           continue;
         }
@@ -4889,7 +4937,7 @@ async fn stream_muse_reply(
         )
         .await
         {
-          return res;
+          return (res, false);
         }
         if !state.reply_text.trim().is_empty() || !state.media.is_empty() {
           finalize_muse_reply_media(conn, client, cookie_header, &mut state).await;
@@ -4899,11 +4947,14 @@ async fn stream_muse_reply(
             state.reply_text.len(),
             state.media.len()
           );
-          return ProtocolOutcome::Ok(ProtocolReply {
-            text: state.reply_text,
-            media: state.media,
-            thread_url: None,
-          });
+          return (
+            ProtocolOutcome::Ok(ProtocolReply {
+              text: state.reply_text,
+              media: state.media,
+              thread_url: None,
+            }),
+            false,
+          );
         }
         state.settle_deadline = None;
       }
@@ -4914,6 +4965,7 @@ async fn stream_muse_reply(
     {
       last_probe_at = Instant::now();
       if let Some(approval) = conn.fetch_pending_approval(&ignored_approval_ids).await {
+        saw_any_daemon_frame = true;
         if let Some(res) = try_handle_muse_approval(
           conn,
           &mut state,
@@ -4926,7 +4978,7 @@ async fn stream_muse_reply(
         )
         .await
         {
-          return res;
+          return (res, false);
         }
         continue;
       }
@@ -4945,7 +4997,7 @@ async fn stream_muse_reply(
       )
       .await
       {
-        return res;
+        return (res, false);
       }
     }
 
@@ -4957,8 +5009,12 @@ async fn stream_muse_reply(
     };
 
     let ev = match conn.read_next_event(read_timeout).await {
-      Ok(ev) => ev,
+      Ok(ev) => {
+        saw_any_daemon_frame = true;
+        ev
+      }
       Err(MuseReadErr::Timeout) => {
+        saw_read_timeout = true;
         if state.last_meaningful_event_at.elapsed() < Duration::from_secs(60)
           && (is_muse_waiting_activity(&state.last_activity_code) || state.active_subagent_count > 0)
         {
@@ -4986,7 +5042,7 @@ async fn stream_muse_reply(
             )
             .await
             {
-              return res;
+              return (res, false);
             }
             continue;
           }
@@ -4998,11 +5054,14 @@ async fn stream_muse_reply(
             state.reply_text.len(),
             state.media.len()
           );
-          return ProtocolOutcome::Ok(ProtocolReply {
-            text: state.reply_text,
-            media: state.media,
-            thread_url: None,
-          });
+          return (
+            ProtocolOutcome::Ok(ProtocolReply {
+              text: state.reply_text,
+              media: state.media,
+              thread_url: None,
+            }),
+            false,
+          );
         }
         if let Some(sd) = state.settle_deadline {
           if tokio::time::Instant::now() >= sd {
@@ -5019,7 +5078,7 @@ async fn stream_muse_reply(
               )
               .await
               {
-                return res;
+                return (res, false);
               }
               continue;
             }
@@ -5031,11 +5090,14 @@ async fn stream_muse_reply(
                 state.reply_text.len(),
                 state.media.len()
               );
-              return ProtocolOutcome::Ok(ProtocolReply {
-                text: state.reply_text,
-                media: state.media,
-                thread_url: None,
-              });
+              return (
+                ProtocolOutcome::Ok(ProtocolReply {
+                  text: state.reply_text,
+                  media: state.media,
+                  thread_url: None,
+                }),
+                false,
+              );
             }
             state.settle_deadline = None;
           }
@@ -5057,14 +5119,17 @@ async fn stream_muse_reply(
             )
             .await
             {
-              return res;
+              return (res, false);
             }
             continue;
           }
         }
         continue;
       }
-      Err(MuseReadErr::Fatal(_)) => break,
+      Err(MuseReadErr::Fatal(_)) => {
+        fatal_disconnect = true;
+        break;
+      }
     };
 
     match ev {
@@ -5135,7 +5200,7 @@ async fn stream_muse_reply(
     )
     .await
     {
-      return res;
+      return (res, false);
     }
     if state.had_progress_event {
       idle_deadline = (tokio::time::Instant::now() + Duration::from_secs(75)).min(hard_deadline);
@@ -5143,20 +5208,26 @@ async fn stream_muse_reply(
     }
   }
 
-  if let Some(approval) = conn.fetch_pending_approval(&ignored_approval_ids).await {
-    if let Some(res) = try_handle_muse_approval(
-      conn,
-      &mut state,
-      &mut ignored_approval_ids,
-      auto_approve,
-      &mut auto_rounds,
-      &mut idle_deadline,
-      hard_deadline,
-      approval,
-    )
-    .await
-    {
-      return res;
+  let stale_disconnect_before_activity =
+    should_retry_pooled_muse_stream(true, false, saw_any_daemon_frame, saw_read_timeout, fatal_disconnect)
+      && started_at.elapsed() < Duration::from_secs(5);
+
+  if !stale_disconnect_before_activity {
+    if let Some(approval) = conn.fetch_pending_approval(&ignored_approval_ids).await {
+      if let Some(res) = try_handle_muse_approval(
+        conn,
+        &mut state,
+        &mut ignored_approval_ids,
+        auto_approve,
+        &mut auto_rounds,
+        &mut idle_deadline,
+        hard_deadline,
+        approval,
+      )
+      .await
+      {
+        return (res, false);
+      }
     }
   }
 
@@ -5169,17 +5240,24 @@ async fn stream_muse_reply(
       state.reply_text.len(),
       state.media.len()
     );
-    ProtocolOutcome::Ok(ProtocolReply {
-      text: state.reply_text,
-      media: state.media,
-      thread_url: None,
-    })
+    (
+      ProtocolOutcome::Ok(ProtocolReply {
+        text: state.reply_text,
+        media: state.media,
+        thread_url: None,
+      }),
+      false,
+    )
   } else {
     crate::applog!(
-      "[muse-stream] exit reason=fallback_empty elapsed={}s",
-      started_at.elapsed().as_secs()
+      "[muse-stream] exit reason=fallback_empty elapsed={}s stale_disconnect={}",
+      started_at.elapsed().as_secs(),
+      stale_disconnect_before_activity
     );
-    ProtocolOutcome::FallbackWebView("Muse Noise 暂未收到完整回复，切换 WebView 兜底".to_string())
+    (
+      ProtocolOutcome::FallbackWebView("Muse Noise 暂未收到完整回复，切换 WebView 兜底".to_string()),
+      stale_disconnect_before_activity,
+    )
   }
 }
 
@@ -5285,13 +5363,13 @@ async fn send_and_stream_impl(
       conn.subscribed = true;
     }
 
-    let mut items = if attachments.is_empty() {
-      Vec::new()
+    let (mut items, wrote_remote_fs) = if attachments.is_empty() {
+      (Vec::new(), false)
     } else {
       match upload_muse_attachments(&mut conn, attachments).await {
         Ok(v) => v,
-        Err(e) => {
-          if from_pool {
+        Err((e, partial_fs_write)) => {
+          if from_pool && !partial_fs_write {
             continue;
           }
           return ProtocolOutcome::FallbackWebView(e);
@@ -5314,13 +5392,13 @@ async fn send_and_stream_impl(
       .send_request_with_id(stream_sid, SERVICE_DAEMON, "POST", "/chat/stream", chat_body.as_bytes())
       .await
     {
-      if from_pool {
+      if from_pool && !wrote_remote_fs {
         continue;
       }
       return ProtocolOutcome::FallbackWebView(format!("Muse chat.stream 发送失败: {e}"));
     }
 
-    let outcome = stream_muse_reply(
+    let (outcome, stale_disconnect_before_activity) = stream_muse_reply_inner(
       &mut conn,
       &client,
       cookie_header,
@@ -5336,7 +5414,11 @@ async fn send_and_stream_impl(
       put_pooled_muse_conn(pool_key.clone(), conn);
       return outcome;
     }
-    if from_pool && matches!(outcome, ProtocolOutcome::FallbackWebView(_)) {
+    if from_pool
+      && !wrote_remote_fs
+      && stale_disconnect_before_activity
+      && matches!(outcome, ProtocolOutcome::FallbackWebView(_))
+    {
       continue;
     }
     return outcome;
@@ -6110,5 +6192,34 @@ mod tests {
     // Newer generation (6 > 5) clears it.
     sync_muse_priority_account_pool_key_gen(&acc_id, 6, None, None);
     assert!(!current_priority_pool_keys().contains(&expected));
+  }
+
+  #[test]
+  fn extract_muse_sub_action_id_handles_multibyte_utf8_at_window_boundary() {
+    let action_id = "0123456789abcdef0123456789abcdef01234567";
+    for pad in 0..3usize {
+      let prefix = format!(
+        "{}{}const r=createServerReference(\"{}\",callServer,undefined,findSourceMapURL,\"",
+        "x".repeat(pad),
+        "中文注释".repeat(30),
+        action_id
+      );
+      let js = format!("{prefix}fetchSubscriptionAction\");");
+      assert_eq!(
+        extract_muse_sub_action_id_from_script(&js).as_deref(),
+        Some(action_id),
+        "pad={pad}"
+      );
+    }
+  }
+
+  #[test]
+  fn pooled_muse_stream_retry_only_triggers_on_immediate_stale_disconnect_without_activity() {
+    assert!(should_retry_pooled_muse_stream(true, false, false, false, true));
+    assert!(!should_retry_pooled_muse_stream(false, false, false, false, true));
+    assert!(!should_retry_pooled_muse_stream(true, true, false, false, true));
+    assert!(!should_retry_pooled_muse_stream(true, false, true, false, true));
+    assert!(!should_retry_pooled_muse_stream(true, false, false, true, true));
+    assert!(!should_retry_pooled_muse_stream(true, false, false, false, false));
   }
 }

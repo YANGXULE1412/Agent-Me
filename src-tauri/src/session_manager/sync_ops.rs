@@ -452,7 +452,6 @@ impl SessionManager {
     let mut pending_cookie_writes: Vec<(
       AccountKey,
       ProviderSpec,
-      String,
       PathBuf,
       Vec<platform::ImportedCookieSpec>,
     )> = Vec::new();
@@ -1099,16 +1098,9 @@ impl SessionManager {
           provider_id: acc.provider_id.clone(),
           uuid: acc.uuid.clone(),
         };
-        let proxy_raw = Self::resolve_account_effective_proxy(&locked.store, acc)
-          .ok()
-          .flatten()
-          .map(|u| platform::format_account_proxy(&u))
-          .or_else(|| acc.proxy_url.clone())
-          .unwrap_or_default();
         pending_cookie_writes.push((
           key,
           spec,
-          proxy_raw,
           app_data_dir.join("profiles").join(&acc.uuid),
           merged_specs,
         ));
@@ -1226,7 +1218,22 @@ impl SessionManager {
             relayout_lightweight = true;
           }
         }
-        for key in &proxy_changed_keys {
+        let mut affected_proxy_keys: HashSet<AccountKey> =
+          proxy_changed_keys.iter().cloned().collect();
+        if merged_proxy_pools > 0 || relay_proxy_imported {
+          for acc in &locked.store.accounts {
+            let uses_pool = merged_proxy_pools > 0 && acc.proxy_pool_id.is_some();
+            let uses_relay =
+              relay_proxy_imported && (acc.proxy_via_relay || acc.proxy_pool_id.is_some());
+            if uses_pool || uses_relay {
+              affected_proxy_keys.insert(AccountKey {
+                provider_id: acc.provider_id.clone(),
+                uuid: acc.uuid.clone(),
+              });
+            }
+          }
+        }
+        for key in &affected_proxy_keys {
           locked.prewarm_failed.remove(key);
           locked.keep_ready_errors.remove(key);
           locked.muse_vm_keep_alive_state.remove(key);
@@ -1235,6 +1242,7 @@ impl SessionManager {
             .as_ref()
             .is_some_and(|s| &s.account_key == key)
             && !lightweight_changed_keys.contains(key)
+            && !proxy_reload_keys.contains(key)
           {
             proxy_reload_keys.push(key.clone());
           }
@@ -1256,13 +1264,53 @@ impl SessionManager {
       self.persist_store_serialized(save_rev).await?;
     }
 
+    if merged_proxy_pools > 0 || !proxy_changed_keys.is_empty() || relay_proxy_imported {
+      let _ = self.sync_singbox_runtime(app).await;
+    }
+
+    #[cfg(desktop)]
+    {
+      if merged_proxy_pools > 0 || relay_proxy_imported {
+        self.close_all_muse_network_windows(app);
+      } else {
+        for key in &proxy_changed_keys {
+          self.close_muse_network_windows_for_account(app, key);
+        }
+      }
+    }
+
+    let resolved_cookie_writes: Vec<_> = if pending_cookie_writes.is_empty() {
+      Vec::new()
+    } else {
+      let locked = self.inner.lock().await;
+      pending_cookie_writes
+        .into_iter()
+        .map(|(key, spec, profile_dir, specs)| {
+          let proxy_raw = locked
+            .store
+            .accounts
+            .iter()
+            .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
+            .and_then(|acc| {
+              Self::resolve_account_effective_proxy(&locked.store, acc)
+                .ok()
+                .flatten()
+                .map(|u| platform::format_account_proxy(&u))
+                .or_else(|| acc.proxy_url.clone())
+            })
+            .unwrap_or_default();
+          (key, spec, proxy_raw, profile_dir, specs)
+        })
+        .collect()
+    };
+
     let mut skipped_cookie_accounts = 0usize;
     let mut first_cookie_err: Option<String> = None;
     let mut refreshed_keys: Vec<AccountKey> = Vec::new();
 
     let mut cookie_ok_keys: HashSet<AccountKey> = HashSet::new();
 
-    for (key, spec, proxy_raw, profile_dir, specs) in pending_cookie_writes {
+    for (key, spec, proxy_raw, profile_dir, specs) in resolved_cookie_writes {
       let Ok(url) = Url::parse(&spec.info.entry_url) else {
         skipped_cookie_accounts += 1;
         continue;
@@ -1391,9 +1439,6 @@ impl SessionManager {
     };
     drop(profile_guard);
     self.emit_snapshot(app, &snap);
-    if merged_proxy_pools > 0 || !proxy_changed_keys.is_empty() || relay_proxy_imported {
-      let _ = self.sync_singbox_runtime(app).await;
-    }
 
     for key in &refreshed_keys {
       if key.provider_id.is_cue() {

@@ -260,6 +260,23 @@ impl PoolRouteState {
     self.manual_pinned = next_manual;
   }
 
+  pub(super) fn earliest_cooldown_index(&self) -> Option<usize> {
+    if self.proxies.is_empty() {
+      return None;
+    }
+    (0..self.proxies.len())
+      .filter_map(|i| {
+        self
+          .cooldown_until
+          .get(i)
+          .copied()
+          .flatten()
+          .map(|until| (i, until))
+      })
+      .min_by_key(|&(i, until)| (until, i != self.pinned_index, i))
+      .map(|(i, _)| i)
+  }
+
   fn candidate_indices(&mut self) -> Vec<usize> {
     let now = Instant::now();
     for i in 0..self.proxies.len() {
@@ -271,27 +288,43 @@ impl PoolRouteState {
       }
     }
     let len = self.proxies.len();
+    if len == 0 {
+      return Vec::new();
+    }
     if self.manual_pinned && self.pinned_index < len {
       return vec![self.pinned_index];
     }
-    if let Some(selection) = &self.selection {
-      return std::iter::once(self.pinned_index)
+    let out: Vec<usize> = if let Some(selection) = &self.selection {
+      std::iter::once(self.pinned_index)
         .chain(selection.order.iter().copied().filter(|&idx| idx != self.pinned_index))
-        .filter(|&idx| self.cooldown_until[idx].is_none()).collect();
-    }
-    let start = if self.dynamic_rotating && !self.manual_pinned && len > 1 {
-      let cur = self.rr_cursor % len;
-      self.rr_cursor = self.rr_cursor.wrapping_add(1);
-      cur
+        .filter(|&idx| self.cooldown_until[idx].is_none())
+        .collect()
     } else {
-      self.pinned_index
-    };
-    let mut out = Vec::with_capacity(len);
-    for offset in 0..len {
-      let idx = (start + offset) % len;
-      if self.cooldown_until[idx].is_none() {
-        out.push(idx);
+      let start = if self.dynamic_rotating && !self.manual_pinned && len > 1 {
+        let cur = self.rr_cursor % len;
+        self.rr_cursor = self.rr_cursor.wrapping_add(1);
+        cur
+      } else {
+        self.pinned_index
+      };
+      let mut out = Vec::with_capacity(len);
+      for offset in 0..len {
+        let idx = (start + offset) % len;
+        if self.cooldown_until[idx].is_none() {
+          out.push(idx);
+        }
       }
+      out
+    };
+    out
+  }
+
+  fn candidate_indices_or_recovery(&mut self) -> Vec<usize> {
+    let out = self.candidate_indices();
+    if out.is_empty() {
+      // Every node is in cooldown: probe the soonest-expiring node instead of blacking out
+      // (an empty pool still yields an empty Vec and fails closed).
+      return self.earliest_cooldown_index().into_iter().collect();
     }
     out
   }
@@ -1482,7 +1515,7 @@ async fn handle_pool_client(mut client: TcpStream, state: Arc<RwLock<PoolRouteSt
   let (mut revision, candidates, deadline) = {
     let mut guard = state.write().await;
     guard.selection_started();
-    let candidates = guard.candidate_indices().into_iter()
+    let candidates = guard.candidate_indices_or_recovery().into_iter()
       .map(|idx| (idx, guard.proxies[idx].clone()))
       .collect::<Vec<_>>();
     let deadline = guard.selection.as_ref().map(|_| Instant::now() + CONNECT_TIMEOUT);
@@ -2070,6 +2103,42 @@ mod tests {
     assert!(st.manual_pinned);
     assert!(st.candidate_indices().is_empty());
     assert!(st.last_active_url.is_none());
+  }
+
+  #[test]
+  fn all_cooled_pool_returns_earliest_expiring_recovery_candidate_and_empty_fails_closed() {
+    let u0 = url::Url::parse("http://127.0.0.1:22100").unwrap();
+    let u1 = url::Url::parse("http://127.0.0.1:22101").unwrap();
+    let u2 = url::Url::parse("http://127.0.0.1:22102").unwrap();
+    let mut st = PoolRouteState::new(
+      "acc-all-cool",
+      "pool-all-cool",
+      vec![u0, u1, u2],
+      None,
+      false,
+    );
+    let now = Instant::now();
+    st.pinned_index = 2;
+    st.cooldown_until = vec![
+      Some(now + Duration::from_secs(90)),
+      Some(now + Duration::from_secs(30)),
+      Some(now + Duration::from_secs(60)),
+    ];
+    assert!(st.candidate_indices().is_empty());
+    assert_eq!(st.candidate_indices_or_recovery(), vec![1]);
+
+    // Tie on expiry prefers pinned_index first.
+    let same = now + Duration::from_secs(45);
+    st.cooldown_until = vec![Some(same), Some(same), Some(same)];
+    assert_eq!(st.candidate_indices_or_recovery(), vec![2]);
+
+    // Tie among non-pinned nodes prefers lowest index.
+    st.cooldown_until = vec![Some(same), Some(same), Some(now + Duration::from_secs(90))];
+    assert_eq!(st.candidate_indices_or_recovery(), vec![0]);
+
+    // Empty pool must remain fail-closed (never direct).
+    st.update_proxies(Some("acc-all-cool"), "pool-all-cool", Vec::new(), None, false);
+    assert!(st.candidate_indices_or_recovery().is_empty());
   }
 
   #[tokio::test]
