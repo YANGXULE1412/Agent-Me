@@ -720,9 +720,13 @@ pub async fn connect_proxied_tcp(
 
   let effective = resolve_local_http_proxy(upstream)?;
   let mut stream = connect_upstream_tcp(&effective).await?;
-  let connect_req = format!(
-    "CONNECT {target_authority} HTTP/1.1\r\nHost: {target_authority}\r\n\r\n"
+  let mut connect_req = format!(
+    "CONNECT {target_authority} HTTP/1.1\r\nHost: {target_authority}\r\n"
   );
+  if let Some(auth) = build_basic_auth_header(&effective) {
+    connect_req.push_str(&format!("Proxy-Authorization: {auth}\r\n"));
+  }
+  connect_req.push_str("\r\n");
   let (resp_buf, resp_end) = tokio::time::timeout(CONNECT_TIMEOUT, async {
     stream
       .write_all(connect_req.as_bytes())
@@ -876,7 +880,9 @@ fn needs_local_bridge(proxy: &url::Url) -> bool {
 }
 
 pub fn resolve_ephemeral_local_http_proxy(upstream: &url::Url) -> Result<EphemeralProxyBridge, String> {
-  if !needs_local_bridge(upstream) {
+  // All callers here can supply Basic auth. A second listener would give
+  // unauthenticated local access to a route and defeat the port reduction.
+  if is_pool_endpoint(upstream) || !needs_local_bridge(upstream) {
     return Ok(EphemeralProxyBridge {
       local_url: upstream.clone(),
       shutdown_tx: None,
@@ -928,7 +934,9 @@ pub(crate) fn open_ephemeral_http_bridge(upstream: &url::Url) -> Result<Ephemera
 /// 用完即弃的调用方（协议请求、建连、客户端缓存）用这个：每次都会重新查一遍地址，
 /// 所以它们拿到的本地端口在缓存满时可以被回收。
 pub fn resolve_local_http_proxy(upstream: &url::Url) -> Result<url::Url, String> {
-  if !needs_local_bridge(upstream) {
+  // All callers here can supply Basic auth. A second listener would give
+  // unauthenticated local access to a route and defeat the port reduction.
+  if is_pool_endpoint(upstream) || !needs_local_bridge(upstream) {
     return Ok(upstream.clone());
   }
   resolve_cached_local_http_proxy(upstream, false)
@@ -1266,6 +1274,100 @@ fn expand_per_connection_rand_placeholder(upstream: &url::Url) -> Cow<'_, url::U
   }
 }
 
+// AgentMe's own Mihomo upstream uses one authenticated loopback socket per
+// DNS group. The URL is an in-memory routing capability, never a saved node.
+#[cfg(desktop)]
+pub(crate) fn local_pool_url(port: u16) -> Result<url::Url, String> {
+  let user = uuid::Uuid::new_v4().simple();
+  let password = uuid::Uuid::new_v4().simple();
+  url::Url::parse(&format!("http://am-pool-{user}:{password}@127.0.0.1:{port}"))
+    .map_err(|_| "创建临时本机线路失败".to_owned())
+}
+
+pub(crate) fn is_pool_endpoint(proxy: &url::Url) -> bool {
+  fn token(s: &str) -> bool {
+    s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit())
+  }
+  proxy.scheme() == "http"
+    && proxy.host_str() == Some("127.0.0.1")
+    && proxy.username().strip_prefix("am-pool-").is_some_and(token)
+    && proxy.password().is_some_and(token)
+}
+
+// Validate client input separately from node health and authentication.
+fn managed_http_options(head: &str) -> Result<(std::collections::HashSet<String>, bool), String> {
+  let mut options = std::collections::HashSet::new();
+  let mut upgrade_header = false;
+  for line in head.split("\r\n").skip(1).take_while(|line| !line.is_empty()) {
+    let Some((key, value)) = line.split_once(':') else {
+      return Err("本地代理请求头格式不正确".into());
+    };
+    let key = key.trim();
+    if key.eq_ignore_ascii_case("connection") || key.eq_ignore_ascii_case("proxy-connection") {
+      for token in value.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        if ["host", "content-length", "transfer-encoding"].iter().any(|v| token.eq_ignore_ascii_case(v)) {
+          return Err("不允许将请求目标或正文长度标为逐跳字段".into());
+        }
+        options.insert(token.to_ascii_lowercase());
+      }
+    } else if key.eq_ignore_ascii_case("upgrade") && !value.trim().is_empty() {
+      upgrade_header = true;
+    }
+  }
+  let upgrade = upgrade_header && options.contains("upgrade");
+  Ok((options, upgrade))
+}
+
+// The bridge streams bytes after the first HTTP request. For a shared
+// listener a second plaintext request needs fresh auth. Close each ordinary
+// request, keeping CONNECT and genuine protocol upgrades bidirectional.
+fn rebuild_proxy_request(
+  proxy: &url::Url,
+  head: &str,
+  method: &str,
+  target: &str,
+  version: &str,
+) -> Result<String, String> {
+  let managed = is_pool_endpoint(proxy);
+  let lines = head.split("\r\n").skip(1).take_while(|line| !line.is_empty());
+  let (options, upgrade) = if managed { managed_http_options(head)? } else { Default::default() };
+  let mut rebuilt = format!("{method} {target} {version}\r\n");
+  for line in lines {
+    let key = line.split_once(':').map_or(line, |(name, _)| name.trim());
+    if key.eq_ignore_ascii_case("proxy-authorization") {
+      continue;
+    }
+    if managed {
+      if key.eq_ignore_ascii_case("connection") || key.eq_ignore_ascii_case("proxy-connection")
+        || key.eq_ignore_ascii_case("keep-alive")
+      {
+        continue;
+      }
+      if key.eq_ignore_ascii_case("upgrade") {
+        if !upgrade {
+          continue;
+        }
+      } else if options.contains(&key.to_ascii_lowercase()) {
+        continue;
+      }
+    }
+    rebuilt.push_str(line);
+    rebuilt.push_str("\r\n");
+  }
+  if managed {
+    rebuilt.push_str(if upgrade {
+      "Connection: upgrade\r\n"
+    } else {
+      "Connection: close\r\nProxy-Connection: close\r\n"
+    });
+  }
+  if let Some(auth) = build_basic_auth_header(proxy) {
+    rebuilt.push_str(&format!("Proxy-Authorization: {auth}\r\n"));
+  }
+  rebuilt.push_str("\r\n");
+  Ok(rebuilt)
+}
+
 async fn connect_upstream_for_request(
   upstream: &url::Url,
   head_str: &str,
@@ -1329,28 +1431,12 @@ async fn connect_upstream_for_request_with_timeout(
       .to_string();
     let target_port = parsed_target.port_or_known_default().unwrap_or(80);
     let mut remote = connect_upstream_tcp_with_timeout(upstream, connect_timeout).await?;
-    let mut lines = head_str.split("\r\n");
-    let _ = lines.next();
-
     if upstream.scheme() == "http" {
-      let mut rebuilt = format!("{method} {target} {version}\r\n");
-      for line in lines {
-        if line.is_empty() {
-          break;
-        }
-        if line.to_ascii_lowercase().starts_with("proxy-authorization:") {
-          continue;
-        }
-        rebuilt.push_str(line);
-        rebuilt.push_str("\r\n");
-      }
-      if let Some(auth) = build_basic_auth_header(upstream) {
-        rebuilt.push_str(&format!("Proxy-Authorization: {auth}\r\n"));
-      }
-      rebuilt.push_str("\r\n");
+      let rebuilt = rebuild_proxy_request(upstream, head_str, method, target, version)?;
       remote.write_all(rebuilt.as_bytes()).await.map_err(|e| e.to_string())?;
     } else {
       socks5_handshake_connect(&mut remote, upstream, &target_host, target_port).await?;
+      let lines = head_str.split("\r\n").skip(1);
       let path_and_query = match parsed_target.query() {
         Some(q) => format!("{}?{q}", parsed_target.path()),
         None => parsed_target.path().to_string(),
@@ -1478,6 +1564,15 @@ async fn handle_pool_client(mut client: TcpStream, state: Arc<RwLock<PoolRouteSt
   let version = parts.next().unwrap_or("HTTP/1.1");
   let extra_bytes = &buf[head_end..];
 
+  // Keep bad requests out of health checks, cooldowns and round-robin state.
+  if !method.eq_ignore_ascii_case("CONNECT") {
+    if let Err(reason) = managed_http_options(head_str) {
+      if state.read().await.proxies.iter().any(is_pool_endpoint) {
+        let _ = client.write_all(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n").await;
+        return Err(reason);
+      }
+    }
+  }
   automatic::prepare(&state).await;
   let (mut revision, candidates, deadline) = {
     let mut guard = state.write().await;
@@ -1645,6 +1740,72 @@ async fn handle_pool_client(mut client: TcpStream, state: Arc<RwLock<PoolRouteSt
 mod tests {
   use super::*;
   use std::net::SocketAddr;
+
+  #[cfg(desktop)]
+  #[test]
+  fn managed_proxy_plain_http_does_not_reuse_a_stream_without_fresh_auth() {
+    let managed = local_pool_url(10000).unwrap();
+    let generic = url::Url::parse("http://demo:example@127.0.0.1:10001").unwrap();
+    let request = "GET http://fixture.invalid/ HTTP/1.1\r\nHost: fixture.invalid\r\nCONNECTION: keep-alive\r\nProxy-Connection: keep-alive\r\nProxy-Authorization: Basic discarded\r\n\r\n";
+    let rebuilt = rebuild_proxy_request(&managed, request, "GET", "http://fixture.invalid/", "HTTP/1.1").unwrap();
+    let lower = rebuilt.to_ascii_lowercase();
+    assert_eq!(lower.matches("proxy-authorization:").count(), 1);
+    assert!(!lower.contains("discarded"));
+    assert!(!lower.contains("keep-alive"));
+    assert!(lower.contains("\r\nconnection: close\r\n"));
+    assert!(lower.contains("\r\nproxy-connection: close\r\n"));
+    let old = rebuild_proxy_request(&generic, request, "GET", "http://fixture.invalid/", "HTTP/1.1").unwrap();
+    assert!(old.contains("CONNECTION: keep-alive"));
+    assert!(!old.contains("discarded"));
+    let upgrade = "GET http://fixture.invalid/ws HTTP/1.1\r\nHost: fixture.invalid\r\nConnection: upgrade\r\nUpgrade: websocket\r\n\r\n";
+    let websocket = rebuild_proxy_request(&managed, upgrade, "GET", "http://fixture.invalid/ws", "HTTP/1.1").unwrap();
+    assert!(websocket.contains("Connection: upgrade\r\n"));
+    assert!(!websocket.contains("Connection: close"));
+    let ordinary = request.replace("CONNECTION: keep-alive", "CONNECTION: keep-alive, X-Private\r\nX-Private: marker\r\nUpgrade: websocket");
+    let head = rebuild_proxy_request(&managed, &ordinary, "GET", "http://fixture.invalid/", "HTTP/1.1").unwrap();
+    assert!(head.contains("Connection: close"));
+    assert!(!head.contains("marker") && !head.contains("Upgrade:"));
+    let ambiguous = ordinary.replace("X-Private", "Content-Length");
+    assert!(rebuild_proxy_request(&managed, &ambiguous, "GET", "http://fixture.invalid/", "HTTP/1.1").is_err());
+  }
+
+  #[cfg(desktop)]
+  #[test]
+  fn managed_proxy_probe_and_protocol_clients_avoid_unnecessary_listeners() {
+    let managed = local_pool_url(10000).unwrap();
+    let ordinary = url::Url::parse("http://alice:demo@127.0.0.1:10001").unwrap();
+    assert!(needs_local_bridge(&managed));
+    assert!(needs_local_bridge(&ordinary));
+    assert!(!is_pool_endpoint(&ordinary));
+    let ephemeral = resolve_ephemeral_local_http_proxy(&managed).unwrap();
+    assert!(ephemeral.url() == &managed);
+    assert!(ephemeral.shutdown_tx.is_none());
+    assert!(resolve_local_http_proxy(&managed).unwrap() == managed);
+  }
+
+  #[cfg(desktop)]
+  #[tokio::test]
+  async fn invalid_hop_header_is_a_client_error_and_does_not_cool_down_nodes() {
+    let unused = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = unused.local_addr().unwrap().port();
+    let routes = vec![local_pool_url(port).unwrap(), local_pool_url(port).unwrap()];
+    let state = Arc::new(RwLock::new(PoolRouteState::new("bad-client", "pool", routes, None, true)));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    for _ in 0..2 {
+      let mut client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+      let (stream, _) = listener.accept().await.unwrap();
+      client.write_all(b"GET http://fixture.invalid/ HTTP/1.1\r\nHost: fixture.invalid\r\nConnection: content-length\r\n\r\n").await.unwrap();
+      assert!(handle_pool_client(stream, state.clone()).await.is_err());
+      let (buf, _) = read_http_head(&mut client).await.unwrap();
+      assert!(buf.starts_with(b"HTTP/1.1 400 "));
+    }
+    assert!(tokio::time::timeout(Duration::from_millis(40), unused.accept()).await.is_err());
+    let guard = state.read().await;
+    assert_eq!(guard.rr_cursor, guard.pinned_index);
+    assert_eq!(guard.pinned_index, hash_pool_node_index("bad-client", 2));
+    assert_eq!(guard.fail_counts, [0, 0]);
+    assert!(guard.cooldown_until.iter().all(Option::is_none));
+  }
 
   fn cached_bridge_for_test(last_seq: u64, active: usize, pinned: bool) -> CachedBridge {
     let (shutdown_tx, _shutdown_rx) = watch::channel(false);

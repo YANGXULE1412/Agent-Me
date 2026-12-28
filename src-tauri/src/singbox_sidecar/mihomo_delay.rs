@@ -13,7 +13,7 @@ struct WorkDir(PathBuf);
 
 impl Drop for WorkDir {
   fn drop(&mut self) {
-    for file in ["delay.sock", "config.yaml", "cache.db"] {
+    for file in ["delay.sock", "config.yaml", "cache.db", "agentme.ready"] {
       let _ = std::fs::remove_file(self.0.join(file));
     }
     let _ = std::fs::remove_dir(&self.0);
@@ -119,8 +119,22 @@ impl Batch {
       "CLASH_OVERRIDE_EXTERNAL_UI",
       "CLASH_OVERRIDE_SECRET",
       "CLASH_CONFIG_STRING",
+      "CLASH_POST_UP",
+      "CLASH_POST_DOWN",
     ] {
       cmd.env_remove(var);
+    }
+    if !listeners.is_empty() {
+      // The packaged core binds its sockets earlier than tunnel.OnRunning().
+      // Its post-up hook runs only after hub.Parse has finished. No input from
+      // a subscription, account, path or credential is used in this command.
+      #[cfg(unix)]
+      cmd.args(["-post-up", ": > agentme.ready"])
+        .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+        .env_remove("ENV")
+        .env_remove("BASH_ENV");
+      #[cfg(windows)]
+      cmd.args(["-post-up", "type nul > agentme.ready"]);
     }
     let client = Client::builder()
       .no_proxy()
@@ -158,6 +172,21 @@ impl Batch {
       .map_err(|_| "Mihomo 配置任务中止")?
       .map_err(|_| "无法传送 Mihomo 配置")?;
     if !listeners.is_empty() {
+      // A CONNECT can be acknowledged and immediately dropped during startup.
+      // Never publish the replacement in that state. The previous batch remains
+      // live if the marker, process or final TCP listener check fails.
+      let ready = dir.0.join("agentme.ready");
+      let started = Instant::now();
+      while !ready.is_file() {
+        if process.child_mut().try_wait().map_err(|_| "检查 Mihomo 失败")?.is_some() {
+          return Err("Mihomo 未完成初始化就已退出".into());
+        }
+        if started.elapsed() >= Duration::from_secs(5) {
+          return Err("等待 Mihomo 转发就绪超时".into());
+        }
+        tokio::time::sleep(Duration::from_millis(8)).await;
+      }
+      let _ = std::fs::remove_file(ready);
       let stderr = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
       super::desktop_runtime::wait_ports_ready(listeners, process.child_mut(), &stderr, "Mihomo").await?;
       return Ok(Self {
