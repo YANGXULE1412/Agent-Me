@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-muse-widget-status"
+description = "Enables the muse_widget_status command without any pre-configured scope."
+commands.allow = ["muse_widget_status"]
+
+[[permission]]
+identifier = "deny-muse-widget-status"
+description = "Denies the muse_widget_status command without any pre-configured scope."
+commands.deny = ["muse_widget_status"]

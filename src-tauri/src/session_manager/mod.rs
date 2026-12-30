@@ -113,6 +113,8 @@ static BUILTIN_BROWSER_PROXY_MODE_CACHE: std::sync::OnceLock<std::sync::RwLock<S
 
 mod auth_flows;
 mod direct_chat;
+#[cfg(any(target_os = "macos", windows))]
+mod muse_card_history;
 mod group_chat;
 pub(crate) mod teamwork;
 mod integrations;
@@ -1253,6 +1255,7 @@ const INITIAL_SWITCH_SEQ: u64 = 1;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum PrewarmMode {
   Background,
+  MuseCard,
   KeepReady,
   GroupChat,
 }
@@ -1933,7 +1936,15 @@ impl SessionManager {
             s.notify_only_when_background,
           )
         };
-        if !notify_enabled {
+        #[cfg(any(target_os = "macos", windows))]
+        let watch_cards = crate::muse_card::is_live();
+        #[cfg(not(any(target_os = "macos", windows)))]
+        let watch_cards = false;
+        #[cfg(target_os = "macos")]
+        let widget = crate::muse_card::widget::watching();
+        #[cfg(not(target_os = "macos"))]
+        let widget: Option<String> = None;
+        if !notify_enabled && !watch_cards && widget.is_none() {
           idle_rounds = 0;
           tokio::time::sleep(std::time::Duration::from_secs(3)).await;
           continue;
@@ -1945,6 +1956,10 @@ impl SessionManager {
           let active_key = locked.active_slot.as_ref().map(|s| &s.account_key);
           let mut out = Vec::new();
           for (key, entry) in &locked.warm_pool {
+            if !notify_enabled && (!key.provider_id.is_muse()
+              || (!watch_cards && widget.as_ref() != Some(&key.uuid))) {
+              continue;
+            }
             if !entry.paint_ready {
               continue;
             }
@@ -1987,9 +2002,21 @@ impl SessionManager {
               continue;
             };
             let seq = val.get("seq").and_then(|v| v.as_u64()).unwrap_or(0);
-            if seq == 0 || suppress_notify {
-              continue;
+            if seq == 0 { continue; }
+            // A focused conversation can suppress notifications. Refresh the
+            // selected card independently, without forwarding the snippet.
+            #[cfg(any(target_os = "macos", windows))]
+            if key.provider_id.is_muse() {
+              crate::muse_card::history_changed(&app, Some(&key.uuid));
             }
+            // Even when notifications are suppressed, a completed web reply
+            // should reach the selected widget. Never forward notification text.
+            #[cfg(target_os = "macos")]
+            if (suppress_notify || (!notify_enabled && !watch_cards))
+              && key.provider_id.is_muse() && widget.as_ref() == Some(&key.uuid) {
+              Self::emit_to_shell(&app, "muse-widget-request", &());
+            }
+            if suppress_notify || (!notify_enabled && !watch_cards) { continue; }
             got_reply = true;
             let snippet = val
               .get("snippet")
@@ -2096,6 +2123,13 @@ impl SessionManager {
     account_uuid: Option<String>,
     group_id: Option<String>,
   ) {
+    // This completion wakes the native preview even if WebKit has suspended
+    // renderer timers or the user has disabled notification sounds and banners.
+    #[cfg(target_os = "macos")]
+    if kind == "direct" && provider_id.as_deref() == Some("muse") && account_uuid.is_some()
+      && crate::muse_card::widget::watching() == account_uuid {
+      Self::emit_to_shell(app, "muse-widget-request", &());
+    }
     let (show_popup, play_sound, only_when_background, is_same_chat) = {
       let locked = self.inner.lock().await;
       let settings = &locked.store.settings;
@@ -2122,6 +2156,13 @@ impl SessionManager {
     };
 
     if !show_popup && !play_sound {
+      // The floating card still needs the existing per-account unread event
+      // when notification banners and sound are both disabled.
+      #[cfg(any(target_os = "macos", windows))]
+      if kind != "direct" || provider_id.as_deref() != Some("muse") || !crate::muse_card::is_live() {
+        return;
+      }
+      #[cfg(not(any(target_os = "macos", windows)))]
       return;
     }
     if only_when_background
@@ -3602,10 +3643,18 @@ impl SessionManager {
         crate::refresh_tray_menu(app, snap);
       }
     }
+    #[cfg(any(target_os = "macos", windows))]
+    if event.cue_direct_chats.is_some() {
+      crate::muse_card::history_changed(app, None);
+    }
     Self::emit_to_shell(app, "manager-state-changed", &event);
   }
 
   fn emit_stream_delta(&self, app: &AppHandle, delta: &ChatStreamDeltaEvent) {
+    #[cfg(any(target_os = "macos", windows))]
+    if delta.kind == "direct" && delta.provider_id.as_deref() == Some("muse") {
+      crate::muse_card::history_changed(app, delta.account_uuid.as_deref());
+    }
     Self::emit_to_shell(app, "chat-stream-delta", delta);
   }
 

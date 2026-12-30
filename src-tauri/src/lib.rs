@@ -9,6 +9,8 @@ mod group_transport;
 mod im_channel;
 #[cfg(desktop)]
 mod memory_pressure;
+#[cfg(any(target_os = "macos", windows))]
+mod muse_card;
 #[cfg(desktop)]
 mod muse_native_bridge;
 mod note_agent;
@@ -419,6 +421,10 @@ fn build_tray_menu(
     MenuItem::with_id(app, "tray_toggle", toggle_lbl, true, None::<&str>).map_err(|e| e.to_string())?;
   let palette_item = MenuItem::with_id(app, "tray_cmd_palette", palette_lbl, true, None::<&str>)
     .map_err(|e| e.to_string())?;
+  #[cfg(any(target_os = "macos", windows))]
+  let card_item = MenuItem::with_id(app, "tray_muse_card",
+    if english { "Muse Desktop Card" } else { "Muse 桌面卡片" }, true, None::<&str>)
+    .map_err(|e| e.to_string())?;
   let sep1 = PredefinedMenuItem::separator(app).map_err(|e| e.to_string())?;
 
   let mut acc_items: Vec<MenuItem<tauri::Wry>> = Vec::with_capacity(picked.len());
@@ -469,6 +475,8 @@ fn build_tray_menu(
 
   let mut refs: Vec<&dyn tauri::menu::IsMenuItem<tauri::Wry>> = Vec::new();
   refs.push(&toggle_item);
+  #[cfg(any(target_os = "macos", windows))]
+  refs.push(&card_item);
   refs.push(&palette_item);
   refs.push(&sep1);
   for item in &acc_items {
@@ -524,6 +532,17 @@ pub(crate) fn refresh_tray_menu(app: &AppHandle, snap: &ManagerSnapshot) {
 fn handle_menu_action(app_handle: &AppHandle, raw_id: &str) {
   match raw_id {
     "tray_toggle" => SessionManager::toggle_main_window(app_handle),
+    #[cfg(any(target_os = "macos", windows))]
+    "tray_muse_card" | "menu_muse_card" => {
+      // Creating a WebView2 window synchronously in the menu callback can deadlock.
+      let app = app_handle.clone();
+      tauri::async_runtime::spawn(async move {
+        if let Err(err) = muse_card::show(&app).await {
+          crate::applog!("[muse_card] {err}");
+          show_and_focus_main_window(&app);
+        }
+      });
+    }
     "tray_stop_desktop" => session_manager::local_controls::emergency_stop(app_handle),
     "tray_cmd_palette" | "menu_cmd_palette" => {
       show_and_focus_main_window(app_handle);
@@ -3723,11 +3742,18 @@ pub fn run() {
             true,
             Some("CmdOrCtrl+\\"),
           )?;
+          let card_item = MenuItem::with_id(
+            app,
+            "menu_muse_card",
+            "Muse 桌面卡片",
+            true,
+            None::<&str>,
+          )?;
           let quick_sub = Submenu::with_items(
             app,
             "快捷导航",
             true,
-            &[&cmd_palette_item, &refresh_item, &toggle_bb_item],
+            &[&cmd_palette_item, &card_item, &refresh_item, &toggle_bb_item],
           )?;
           app_menu.append(&quick_sub)?;
           app.set_menu(app_menu)?;
@@ -3745,6 +3771,7 @@ pub fn run() {
           .min_inner_size(760.0, 520.0);
         #[cfg(target_os = "macos")]
         let main_window_builder = main_window_builder
+          .visible(!std::env::args_os().any(|arg| arg == "--muse-widget-background"))
           .title_bar_style(tauri::TitleBarStyle::Overlay)
           .hidden_title(true);
         #[cfg(windows)]
@@ -3829,6 +3856,11 @@ pub fn run() {
             } else {
               mark_quit_requested();
               cleanup_tray_before_exit(&app_for_resize);
+              // The standalone card must not keep AgentMe alive after main closes.
+              #[cfg(any(target_os = "macos", windows))]
+              if app_for_resize.get_webview_window(muse_card::CARD).is_some() {
+                app_for_resize.exit(0);
+              }
             }
           }
           _ => {}
@@ -4030,6 +4062,26 @@ pub fn run() {
       check_for_updates,
       download_and_install_update,
       window_control,
+      #[cfg(any(target_os = "macos", windows))]
+      muse_card::show_muse_card,
+      #[cfg(target_os = "macos")]
+      muse_card::widget::muse_widget_status,
+      #[cfg(target_os = "macos")]
+      muse_card::widget::publish_muse_widget,
+      #[cfg(any(target_os = "macos", windows))]
+      muse_card::publish_muse_card,
+      #[cfg(any(target_os = "macos", windows))]
+      muse_card::muse_card_action,
+      #[cfg(any(target_os = "macos", windows))]
+      muse_card::prewarm_muse_card,
+      #[cfg(any(target_os = "macos", windows))]
+      muse_card::cancel_muse_card_dictation,
+      #[cfg(any(target_os = "macos", windows))]
+      muse_card::dictate_muse_card,
+      #[cfg(any(target_os = "macos", windows))]
+      muse_card::send_muse_card_reply,
+      #[cfg(any(target_os = "macos", windows))]
+      muse_card::read_muse_card_history,
       open_external_url,
       export_sync_bundle,
       import_sync_bundle,
@@ -4101,15 +4153,14 @@ pub fn run() {
         singbox_sidecar::shutdown_all();
       }
       #[cfg(target_os = "macos")]
-      if let tauri::RunEvent::Reopen {
-        has_visible_windows: false,
-        ..
-      } = event
-      {
-        if let Some(win) = app_handle.get_window("main") {
-          let _ = win.unminimize();
-          let _ = win.show();
-          let _ = win.set_focus();
+      if let tauri::RunEvent::Opened { ref urls } = event {
+        muse_card::widget::opened(app_handle, urls);
+      }
+      #[cfg(target_os = "macos")]
+      if let tauri::RunEvent::Reopen { has_visible_windows, .. } = event {
+        // A visible Muse card must not block Dock activation of the main window.
+        if !has_visible_windows || app_handle.get_webview_window(muse_card::CARD).is_some() {
+          show_and_focus_main_window(app_handle);
         }
       }
       #[cfg(mobile)]

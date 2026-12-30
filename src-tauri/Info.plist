@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>点桌面卡片上的「语音」后，AgentMe 会用麦克风听取你给所选 Muse 的任务。</string>
+  <key>NSSpeechRecognitionUsageDescription</key>
+  <string>AgentMe 在本机把语音转成文字。选「立即发」会自动发送给当前 Muse，选「先确认」则等你点「发送」。</string>
+</dict>
+</plist>

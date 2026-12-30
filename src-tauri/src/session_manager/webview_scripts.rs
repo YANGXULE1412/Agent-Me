@@ -807,8 +807,15 @@ pub(super) const LOGIN_CAPTURE_INIT_JS: &str = r#"(() => {
         || (typeof s.usageRowFooter === 'string' && s.usageRowFooter.trim())
         || (typeof s.usage_row_footer === 'string' && s.usage_row_footer.trim())
         || null;
+      const rawReset = u.resetsAt ?? u.resets_at;
+      // Preserve the provider instant independently of the localized subtitle.
+      // Accept the same Unix seconds/milliseconds as muse_reset_epoch_ms.
+      let planResetAtMs;
+      if ((initHost === 'muse.ai' || initHost.endsWith('.muse.ai')) && Number.isFinite(rawReset)) {
+        const ms = rawReset < 10000000000 ? rawReset * 1000 : rawReset;
+        if (ms > 1000000000000 && ms < 10000000000000) planResetAtMs = Math.round(ms);
+      }
       if (!planSubtext) {
-        const rawReset = u.resetsAt ?? u.resets_at;
         if (typeof rawReset === 'number' && rawReset > 1000000000) {
           const ms = rawReset > 100000000000 ? rawReset : rawReset * 1000;
           const d = new Date(ms);
@@ -840,6 +847,7 @@ pub(super) const LOGIN_CAPTURE_INIT_JS: &str = r#"(() => {
         planLabel,
         planValue,
         planSubtext,
+        ...(planResetAtMs !== undefined ? {planResetAtMs} : {}),
         planUsedPercent,
         extraLabel,
         extraValue,
@@ -1798,6 +1806,44 @@ __MAAM_AUTO_APPROVE_WATCHER__
       };
       let replyObs = null;
       let replyTimer = null;
+      // Muse's standalone chat log has no main landmark or author labels.
+      // Keep DOM identity local: a repeated answer is still a new turn, and
+      // neither the user's draft nor the answer belongs in its wake-up event.
+      let hatchWatch = null;
+      const museVisible = el => !el.closest('[hidden],[inert],[aria-hidden="true"]') && isVisibleBox(el, 1, 1);
+      // Keep the watcher on the same chat as the reader. Muse wraps both
+      // the chat and the sidebar in a div named group/sidebar-wrapper.
+      const museNonMessage = [
+        'nav,aside,header,footer,dialog,form,button,a,textarea,input,select,script,style,template,svg,iframe,time,details:not([open])',
+        '[role="button"],[role="status"],[role="alert"],[role="textbox"],[role="navigation"],[role="complementary"]',
+        '[role="dialog"],[role="menu"],[role="menuitem"],[role="toolbar"],[role="link"],[role="search"],[aria-modal="true"]',
+        '[contenteditable]:not([contenteditable="false"]),.sr-only,.visually-hidden,[data-testid*="sidebar" i]',
+        'blockquote,pre,code,.hatch-chat-reply-context-bubble,.hatch-chat-reply-context-bubble-user',
+        '.hatch-chat-reply-context-bubble-agent,[data-hatch-chat-idea-row],[data-hatch-media-owner],[data-hatch-avatar-host]',
+        ...['side-panel','settings','login','composer','draft','password','sensitive','attachment','tool-call',
+          'reasoning','message-actions','message-preview'].flatMap(name =>
+          ['[data-testid*="' + name + '" i]', '[class*="' + name + '" i]']),
+      ].join(',');
+      const museChatNode = el => {
+        if (el.closest(museNonMessage) || !museVisible(el)) return false;
+        const selector = '[class*="sidebar" i]';
+        for (let p = el.closest(selector); p; p = p.parentElement?.closest(selector)) {
+          if (!p.matches('div') || Array.from(p.classList).some(c => /sidebar/i.test(c) && c !== 'group/sidebar-wrapper')) return false;
+        }
+        return true;
+      };
+      const watchMuseLog = () => {
+        if ((initHost !== 'muse.ai' && initHost !== 'www.muse.ai') ||
+            !/^\/(?:(?:chat(?:\/[^/]+)?|thread\/(?!new\/?$)[^/]+)\/?)?$/.test(location.pathname)) return null;
+        const logs = Array.from(document.querySelectorAll(
+          '.hatch-chat-scrollbar [role="log"], .hatch-chat-scrollbar[role="log"]'
+        )).filter(museChatNode);
+        if (logs.length !== 1) return null;
+        const log = logs[0];
+        if (!log.querySelector('.whitespace-pre-line,.bg-chat-user-bubble,.text-chat-user-text') &&
+            log.querySelector('[data-message-author-role],[data-role="assistant"]')) return null;
+        return { log, path: location.pathname, prior: new WeakSet(log.querySelectorAll('.whitespace-pre-line')) };
+      };
       const stopReplyWatch = () => {
         if (replyObs) {
           try { replyObs.disconnect(); } catch (_) {}
@@ -1810,13 +1856,53 @@ __MAAM_AUTO_APPROVE_WATCHER__
       };
       const disarmPending = () => {
         state.pending = false;
+        hatchWatch = null;
         stopReplyWatch();
+      };
+      const museBusy = '[data-streaming="true"],[aria-busy="true"],[data-hatch-approval-surface],[data-testid*="streaming" i]';
+      const museUnfinished = ['streaming','generating','sending','queued','waiting_approval','waiting-approval']
+        .flatMap(value => ['[data-state="' + value + '" i]', '[data-status="' + value + '" i]']).join(',');
+      const checkMuseLog = () => {
+        const { log, path, prior } = hatchWatch;
+        const now = Date.now();
+        if (!log.isConnected || location.pathname !== path || hasActiveGroupJobs() || now - state.sentAt > 300000) {
+          disarmPending();
+          return;
+        }
+        if (now - state.sentAt < 2000 || now - state.lastMutAt < 1600) return;
+        // A parallel progress indicator can outlive a pause between tokens.
+        // Do not consume our one notification before the preview is ready.
+        if (!museChatNode(log) || Array.from(document.querySelectorAll(museBusy)).some(museVisible) ||
+            log.closest(museUnfinished) || Array.from(log.querySelectorAll(museUnfinished)).some(museVisible)) return;
+        const rows = log.querySelectorAll('.whitespace-pre-line,.bg-chat-user-bubble,.text-chat-user-text');
+        for (let i = rows.length - 1; i >= 0; i--) {
+          const el = rows[i];
+          if (!museChatNode(el)) continue;
+          if (prior.has(el) || !el.matches('.whitespace-pre-line') ||
+              el.closest('.bg-chat-user-bubble,.text-chat-user-text,[data-private],[data-sensitive],[data-testid="user" i],[data-testid="user-message" i]')) return;
+          const bubble = el.closest('.hatch-chat-groupable-bubble,[data-hatch-message-id],[data-message-id],[data-message-author-role],[data-role],[data-sender],[data-testid="assistant" i],[data-testid="assistant-message" i]') ||
+            el.parentElement?.closest('.flex.flex-col');
+          if (!bubble || bubble === log || !log.contains(bubble)) continue;
+          for (let p = el; p && p !== log; p = p.parentElement) {
+            for (const attr of ['data-message-author-role', 'data-role', 'data-sender', 'data-hatch-message']) {
+              const role = p.getAttribute(attr);
+              if (role !== null && !/^(assistant|model|bot|ai|muse)$/i.test(role)) return;
+            }
+          }
+          if (isPageBusy()) return;
+          state.seq += 1;
+          state.snippet = '网页会话收到新回复';
+          disarmPending();
+          return;
+        }
       };
       const startReplyWatch = () => {
         if (!replyObs && document.documentElement) {
           try {
-            replyObs = new MutationObserver(() => {
-              if (state.pending) state.lastMutAt = Date.now();
+            replyObs = new MutationObserver((changes) => {
+              if (state.pending && (!hatchWatch || changes.some(change => hatchWatch.log.contains(change.target)))) {
+                state.lastMutAt = Date.now();
+              }
             });
             replyObs.observe(document.documentElement, { childList: true, subtree: true, characterData: true });
           } catch (_) {}
@@ -1828,6 +1914,7 @@ __MAAM_AUTO_APPROVE_WATCHER__
                 stopReplyWatch();
                 return;
               }
+              if (hatchWatch) return checkMuseLog();
               if (hasActiveGroupJobs()) {
                 disarmPending();
                 return;
@@ -1874,8 +1961,9 @@ __MAAM_AUTO_APPROVE_WATCHER__
         const now = Date.now();
         state.pending = true;
         state.sentAt = now;
-        state.sentNorm = normText(rawSent).slice(0, 80);
-        state.baselineSnap = extractLastAssistantSnippet();
+        hatchWatch = watchMuseLog();
+        state.sentNorm = hatchWatch ? '' : normText(rawSent).slice(0, 80);
+        state.baselineSnap = hatchWatch ? '' : extractLastAssistantSnippet();
         state.sawBusy = false;
         state.busyGoneAt = 0;
         state.lastMutAt = now;
@@ -1913,6 +2001,10 @@ __MAAM_AUTO_APPROVE_WATCHER__
       }, true);
 
       window.__maamPopWebReply = () => {
+        // Native polling is still active when a background WebView's JS
+        // intervals have been suspended.
+        if (hatchWatch) checkMuseLog();
+        else if (state.pending && Date.now() - state.sentAt > 300000) disarmPending();
         if (state.seq > state.poppedSeq) {
           state.poppedSeq = state.seq;
           return { seq: state.seq, snippet: state.snippet || '网页会话收到新回复' };
@@ -2587,31 +2679,37 @@ pub(super) const IDENTITY_PROBE_JS: &str = concat!(r#"(() => {
         const sw = target.tagName === 'VIDEO' ? target.videoWidth : target.naturalWidth;
         const sh = target.tagName === 'VIDEO' ? target.videoHeight : target.naturalHeight;
         if (!sw || !sh) return window.__maamAvatarData || window.__maamApiAvatar || '';
-        const size = 72;
-        const canvas = document.createElement('canvas');
-        canvas.width = size;
-        canvas.height = size;
-        const ctx = canvas.getContext('2d');
-        if (!ctx) return window.__maamAvatarData || window.__maamApiAvatar || '';
         const side = Math.min(sw, sh);
         const sx = (sw - side) / 2;
         const sy = (sh - side) / 2;
-        ctx.drawImage(target, sx, sy, side, side, 0, 0, size, size);
-        const px = ctx.getImageData(0, 0, size, size).data;
-        let visible = 0;
-        for (let i = 3; i < px.length; i += 64) {
-          if (px[i] > 12) { visible++; if (visible >= 4) break; }
-        }
-        if (visible < 4) return window.__maamAvatarData || window.__maamApiAvatar || '';
-        let dataUrl = canvas.toDataURL('image/webp', 0.86);
-        if (!dataUrl || dataUrl.length < 32) {
-          dataUrl = canvas.toDataURL('image/png');
-        }
-        if (dataUrl && dataUrl.startsWith('data:image/') && dataUrl.length < 60000) {
-          window.__maamAvatarKey = srcKey;
-          window.__maamAvatarData = dataUrl;
-          window.__maamAvatarTier = matchedTier;
-          return dataUrl;
+        // WebKit may return PNG for WebP. Retry from the original frame
+        // at smaller sizes without raising the data URL limit.
+        const sizes = isMuseHost
+          ? [Math.min(side, 192), ...[128, 96, 72].filter(size => size < side)]
+          : [72];
+        const canvas = document.createElement('canvas');
+        for (const size of sizes) {
+          canvas.width = size;
+          canvas.height = size;
+          const ctx = canvas.getContext('2d');
+          if (!ctx) return window.__maamAvatarData || window.__maamApiAvatar || '';
+          ctx.drawImage(target, sx, sy, side, side, 0, 0, size, size);
+          const px = ctx.getImageData(0, 0, size, size).data;
+          let visible = 0;
+          for (let i = 3; i < px.length; i += 64) {
+            if (px[i] > 12) { visible++; if (visible >= 4) break; }
+          }
+          if (visible < 4) return window.__maamAvatarData || window.__maamApiAvatar || '';
+          let dataUrl = canvas.toDataURL('image/webp', 0.86);
+          if (!dataUrl || dataUrl.length < 32) {
+            dataUrl = canvas.toDataURL('image/png');
+          }
+          if (dataUrl && dataUrl.startsWith('data:image/') && dataUrl.length < 60000) {
+            window.__maamAvatarKey = srcKey;
+            window.__maamAvatarData = dataUrl;
+            window.__maamAvatarTier = matchedTier;
+            return dataUrl;
+          }
         }
       } catch (_) {}
       return window.__maamAvatarData || window.__maamApiAvatar || '';
@@ -2647,18 +2745,36 @@ pub(super) const IDENTITY_PROBE_JS: &str = concat!(r#"(() => {
         const section = /(?:使用情况|使用情況|用量|(?:^|\s)Usage\b)(.{1,240})/i.exec(text);
         if (!section) continue;
         const [plan, extra = ''] = section[1].split(/额外|額外|\b(?:extra|additional|top[- ]?up)\b/i, 2);
-        const reset = /(?:周限额重置时间|每周限額重設時間|週限額重設時間|weekly (?:limit|quota) resets?)\s*[:：]?\s*(?:(\d{1,2}月\s*\d{1,2}日)|(?:on\s+)?(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\.?\s+\d{1,2}(?:,\s*\d{4})?)?/i.exec(plan);
+        const reset = /(?:周限额重置时间|每周限額重設時間|週限額重設時間|weekly (?:limit|quota) resets?)\s*[:：]?\s*(?:(\d{1,2}月\s*\d{1,2}日)|(?:on\s+)?(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\.?\s+(\d{1,2})(?:,\s*(\d{4}))?)?/i.exec(plan);
         if (!reset) continue;
         const used = readUsedPercent(plan);
         if (used === null) continue;
         const extraUsed = readUsedPercent(extra);
         const label = /免费版|免費版|\bFree\b/i.exec(plan);
+        // Some accounts include a local clock directly after the reset date.
+        // Preserve it when available. A date alone never means midnight.
+        const clock = (reset[1] || reset[2])
+          ? /^\s*(?:at\s+)?((?:[01]?\d|2[0-3]):[0-5]\d(?:\s*(?:AM|PM))?)(?!\d)/i.exec(plan.slice(reset.index + reset[0].length))
+          : null;
+        const stamp = cached?.planResetAtMs;
+        const now = Date.now();
+        let planResetAtMs;
+        if (!clock && Number.isSafeInteger(stamp) && stamp > now && stamp - now <= 8 * 86400000) {
+          const d = new Date(stamp);
+          const months = ['jan','feb','mar','apr','may','jun','jul','aug','sep','oct','nov','dec'];
+          const [month, day] = reset[1] ? reset[1].match(/\d+/g).map(Number)
+            : [months.indexOf(reset[2]?.toLowerCase()) + 1, Number(reset[3])];
+          if (month === d.getMonth() + 1 && day === d.getDate() &&
+              (!reset[4] || Number(reset[4]) === d.getFullYear())) planResetAtMs = stamp;
+        }
         const detail = {
           ...cached,
           planLabel: label ? label[0] : cached?.planLabel || '基础额度',
           planValue: '已使用 ' + used + '%',
           planUsedPercent: used,
-          planSubtext: reset[1] ? '周限额重置时间：' + reset[1] : /\d/.test(reset[0]) ? reset[0].trim() : null,
+          planSubtext: /\d/.test(reset[0])
+            ? (reset[1] ? '周限额重置时间：' + reset[1] : reset[0].trim()) + (clock ? ' ' + clock[1] : '') : null,
+          planResetAtMs,
         };
         if (extraUsed !== null) {
           const balance = /[（(][^()（）]{1,80}[）)]/.exec(extra);
@@ -2693,6 +2809,9 @@ pub(super) const IDENTITY_PROBE_JS: &str = concat!(r#"(() => {
         if (!visible) detail = window.__maamQuotaDetail || detail;
       }
       if (detail?.planLabel) {
+        if (detail.planResetAtMs != null && (!Number.isSafeInteger(detail.planResetAtMs) || detail.planResetAtMs <= Date.now())) {
+          detail = {...detail, planResetAtMs: undefined};
+        }
         const rem = typeof detail.planUsedPercent === 'number' ? Math.max(0, 100 - detail.planUsedPercent) : null;
         return { text: detail.planValue || detail.planLabel, pct: rem, detail };
       }

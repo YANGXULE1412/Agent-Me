@@ -347,6 +347,7 @@ export interface ProxyTestResult {
 }
 
 export interface QuotaDetail {
+  planResetAtMs?: number | null;
   observedAtMs?: number | null;
   planLabel: string;
   planValue: string;

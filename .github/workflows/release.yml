@@ -164,8 +164,21 @@ jobs:
             fi
           done
 
-          codesign --force --deep --sign - "$uni_app"
+          # The widget and its windowless host are already universal. Keep
+          # their signatures intact when replacing the top-level binaries.
+          helper="$uni_app/Contents/Helpers/AgentMe Muse.app"
+          widget="$helper/Contents/PlugIns/MuseWidget.appex"
+          lipo "$helper/Contents/MacOS/MuseWidgetHost" -verify_arch arm64 x86_64
+          lipo "$widget/Contents/MacOS/MuseWidget" -verify_arch arm64 x86_64
+          for sidecar in mihomo xray; do
+            codesign --force --sign - "$uni_app/Contents/MacOS/$sidecar"
+          done
+          codesign --force --sign - "$uni_app"
           codesign --verify --deep --strict "$uni_app"
+          for arch in arm64 x86_64; do
+            codesign --display --architecture "$arch" --entitlements - --xml "$widget" > "$RUNNER_TEMP/widget-$arch.plist"
+            test "$(/usr/libexec/PlistBuddy -c 'Print :com.apple.security.app-sandbox' "$RUNNER_TEMP/widget-$arch.plist")" = true
+          done
 
           COPYFILE_DISABLE=1 tar -czf "$out_dir/agent-me-macos-universal.app.tar.gz" -C "$uni_root" "$app_name"
 

@@ -296,6 +296,7 @@ pub fn parse_quota_summary(
     plan_label: plan_name,
     plan_value,
     plan_subtext: end_date,
+    plan_reset_at_ms: None,
     plan_used_percent: primary_pct.or(computed_pct),
     extra_label: if extra_value.is_some() { extra_title } else { None },
     extra_value,

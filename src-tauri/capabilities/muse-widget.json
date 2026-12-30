@@ -1,0 +1,8 @@
+{
+  "identifier": "muse-widget",
+  "description": "Only the local account manager can publish to the macOS WidgetKit extension.",
+  "platforms": ["macOS"],
+  "local": true,
+  "webviews": ["manager"],
+  "permissions": ["allow-muse-widget-status", "allow-publish-muse-widget"]
+}

@@ -219,6 +219,7 @@ fn parse_hark_billing_summary(node: &Value) -> Option<(Option<String>, Option<u8
           plan_label,
           plan_value: plan_value.clone(),
           plan_subtext: format_hark_reset_iso(m.get("dailyResetsAt").and_then(|v| v.as_str())),
+          plan_reset_at_ms: None,
           plan_used_percent: Some(dp),
           extra_label: monthly_pct.map(|_| "每月上限".to_string()),
           extra_value: monthly_pct.map(|mp| format!("已使用 {mp}%")),
@@ -241,6 +242,7 @@ fn parse_hark_billing_summary(node: &Value) -> Option<(Option<String>, Option<u8
           plan_label,
           plan_value: plan_value.clone(),
           plan_subtext: format_hark_reset_iso(m.get("poolResetsAt").and_then(|v| v.as_str())),
+          plan_reset_at_ms: None,
           plan_used_percent: Some(mp),
           extra_label: None,
           extra_value: None,
@@ -315,6 +317,7 @@ fn parse_hark_billing_summary(node: &Value) -> Option<(Option<String>, Option<u8
           .or_else(|| u.get("resetsAt"))
           .and_then(|v| v.as_str()),
       ),
+      plan_reset_at_ms: None,
       plan_used_percent: used_pct,
       extra_label: None,
       extra_value: None,

@@ -2,6 +2,7 @@ import { escapeHtml, t, tHtml } from "../i18n";
 import {
   ICON_CHAT_BUBBLE,
   ICON_CONTACTS_RAIL,
+  ICON_MUSE_CARD,
   ICON_NOTEBOOK,
   ICON_PLUS,
   ICON_POOL_RAIL,
@@ -26,6 +27,7 @@ import {
   sidebarAccountName,
   localizeProviderShortName,
   resolveAccountAvatarUrl,
+  supportsMuseCard,
 } from "../utils/accountHelpers";
 import {
   buildSidebarQuotaSummary,
@@ -211,6 +213,11 @@ export function renderRailPanel(params: RailRenderParams): string {
         </button>
       </div>
       <div class="wx-rail-footer">
+        ${supportsMuseCard(state.platform) ? `
+          <button id="muse-card-btn" data-open-muse-card class="wx-rail-util-btn" type="button" title="${tHtml("Muse 桌面卡片")}" aria-label="${tHtml("Muse 桌面卡片")}">
+            ${ICON_MUSE_CARD}
+            <span>${tHtml("卡片")}</span>
+          </button>` : ""}
         <button id="sync-btn" class="wx-rail-util-btn" title="${escapeHtml(syncInd ? syncInd.tooltip : t("跨设备多端加密同步"))}" type="button">
           ${ICON_SYNC}
           <span>${tHtml("同步")}</span>

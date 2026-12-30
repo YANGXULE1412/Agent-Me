@@ -11,6 +11,7 @@
   },
   "dependencies": {
     "@tauri-apps/api": "2.12.5",
+    "country-flag-icons": "1.6.20",
     "pdfjs-dist": "^6.5.438"
   },
   "devDependencies": {

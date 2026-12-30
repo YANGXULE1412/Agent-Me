@@ -792,6 +792,32 @@ impl SessionManager {
     raw_content: &str,
     attachments: Option<Vec<crate::protocol_client::DirectUploadAttachment>>,
   ) -> Result<ManagerSnapshot, String> {
+    self.send_direct_message_inner(app, raw_provider, raw_uuid, raw_content, attachments, None).await
+  }
+
+  #[cfg(any(target_os = "macos", windows))]
+  pub(crate) async fn send_muse_card_direct(
+    self: &Arc<Self>,
+    app: AppHandle,
+    uuid: String,
+    revision: String,
+    text: String,
+  ) -> Result<(), String> {
+    if text.trim().is_empty() || text.chars().count() > 20_000 {
+      return Err("卡片消息为空或过长".into());
+    }
+    self.send_direct_message_inner(&app, "muse", &uuid, &text, None, Some(&revision)).await.map(|_| ())
+  }
+
+  async fn send_direct_message_inner(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    raw_provider: &str,
+    raw_uuid: &str,
+    raw_content: &str,
+    attachments: Option<Vec<crate::protocol_client::DirectUploadAttachment>>,
+    _card_revision: Option<&str>,
+  ) -> Result<ManagerSnapshot, String> {
     let provider_id = ProviderId::parse(raw_provider).ok_or_else(|| "无效的服务标识".to_string())?;
     if !provider_id.is_cue()
       && !provider_id.is_hark()
@@ -848,6 +874,14 @@ impl SessionManager {
     };
     let (proxy_url, timezone, external_agent, bound_thread_url, last_remote_event_id, context_prompt, user_msg_id, assistant_msg_id, snap) = {
       let mut locked = self.inner.lock().await;
+      // Keep this check in the same critical section as the two pushes below. The
+      // queued assistant reply makes a duplicate tap stale before network I/O.
+      #[cfg(any(target_os = "macos", windows))]
+      if let Some(expected) = _card_revision {
+        if self.muse_card_revision_locked(&locked, &key).as_deref() != Some(expected) {
+          return Err("会话已变化、正在处理消息或等待确认，请刷新后再试".into());
+        }
+      }
       let (alias, proxy_url, timezone, external_agent, active_cue_agent) = if provider_id.is_external() {
         let ext = locked
           .store

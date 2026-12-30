@@ -1,0 +1,943 @@
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; overflow: hidden; }
+body {
+  font: 13px/1.35 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei UI", sans-serif;
+  -webkit-font-smoothing: antialiased;
+  user-select: none;
+  -webkit-user-select: none;
+}
+[hidden] { display: none !important; }
+.muse-card {
+  --ink: #191a1d;
+  --text: #292a2e;
+  --label: #56585e;
+  --accent: #155cb9;
+  --action: #2a2b30;
+  --action-text: #fff;
+  --weak: #17191f1a;
+  --paper: #f4f4f6;
+  --veil: #f7f8fb70;
+  --wash: #10121c0c;
+  --group: #ffffff85;
+  --key: #e8e9ec;
+  --shine: #ffffff8c;
+  --hover: #10121c13;
+  --warning: #a74a05;
+  --danger: #b93741;
+  --pearl: #ffffff70;
+  --portrait-tint: #94b8e5;
+  --rail: 96px;
+  --info: 56px;
+  position: relative;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  display: grid;
+  grid-template-columns: calc(var(--rail) + var(--info)) minmax(0,1fr);
+  grid-template-rows: 46px minmax(0,1fr);
+  color: var(--ink);
+  background: var(--paper);
+  color-scheme: light;
+  font-variant-numeric: tabular-nums;
+}
+.muse-card[data-theme="dark"] {
+  --ink: #fcfcfd;
+  --text: #f4f4f6;
+  --label: #c0c0c6;
+  --accent: #9fcfff;
+  --action: #eeeeef;
+  --action-text: #19191c;
+  --weak: #ffffff1d;
+  --paper: #242427;
+  --veil: #24273170;
+  --wash: #00000025;
+  --group: #ffffff12;
+  --key: #46464b;
+  --shine: #ffffff19;
+  --hover: #ffffff16;
+  --warning: #ffb568;
+  --danger: #ff8b94;
+  --pearl: #ffffff28;
+  color-scheme: dark;
+}
+/* One AppKit surface, not a separate blur behind each control. The browser
+   demo supplies its own backdrop. Other platforms keep an opaque base. */
+.muse-card[data-material] {
+  border-radius: 20px;
+  background: var(--veil);
+  box-shadow: inset 0 0 0 1px var(--pearl);
+}
+/* Keep small labels legible even over the opposite desktop appearance. */
+.muse-card[data-material][data-theme="light"] { --label: #45484e; }
+.muse-card[data-material][data-theme="dark"] { --label: #d7d8dc; }
+.muse-card[data-material="preview"] {
+  background: color-mix(in srgb, var(--paper) 76%, transparent);
+  -webkit-backdrop-filter: blur(26px) saturate(1.2);
+  backdrop-filter: blur(26px) saturate(1.2);
+}
+@media (prefers-reduced-transparency: reduce), (prefers-contrast: more), (forced-colors: active) {
+  .muse-card[data-material] {
+    background: var(--paper);
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+    --label: var(--text);
+  }
+}
+/* Restrict the selected Muse's color to the portrait and primary balance. */
+.muse-card[data-portrait] .quota { --balance: var(--portrait-ink); }
+.muse-card[data-material][data-portrait][data-theme="light"] .quota {
+  --balance: color-mix(in srgb, var(--portrait-ink) 80%, #16171b);
+}
+.muse-card[data-portrait][data-theme="dark"] .quota {
+  --balance: color-mix(in srgb, var(--portrait-tint) 60%, white);
+}
+.muse-card button {
+  font: inherit;
+  background: transparent;
+  border: none;
+  padding: 0;
+  margin: 0;
+  color: inherit;
+  cursor: pointer;
+  -webkit-appearance: none;
+  appearance: none;
+  -webkit-tap-highlight-color: transparent;
+}
+.muse-card button:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.muse-card svg { flex-shrink: 0; width: 16px; height: 16px; }
+.muse-card header {
+  grid-column: 2;
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  padding: 0 11px 0 0;
+  color: var(--text);
+  border-bottom: 1px solid var(--weak);
+}
+.muse-card .drag {
+  align-self: stretch;
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding-left: 21px;
+  font-size: 14px;
+  font-weight: 650;
+  cursor: grab;
+}
+.muse-card .drag:active { cursor: grabbing; }
+.muse-card .drag img { width: 19px; height: 19px; border-radius: 5px; }
+.muse-card .drag > * { pointer-events: none; }
+.muse-card .subject {
+  margin-left: 7px;
+  border-left: 1px solid var(--weak);
+  padding-left: 14px;
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 500;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  overflow: hidden;
+}
+.muse-card .subject:empty { display: none; }
+.muse-card header button {
+  width: 31px;
+  height: 30px;
+  border-radius: 8px;
+  display: grid;
+  place-items: center;
+  color: var(--label);
+}
+.muse-card header button:hover { background: var(--wash); color: var(--ink); }
+.muse-card .pin svg { transform: rotate(35deg); transition: transform .18s ease; }
+.muse-card .pin[aria-pressed="true"] { color: var(--ink); background: var(--hover); }
+.muse-card .pin[aria-pressed="true"] svg { transform: none; fill: currentColor; }
+.muse-card .close:hover { color: var(--danger); }
+.muse-card .content {
+  display: grid;
+  min-width: 0;
+  grid-template-columns: minmax(0,1fr);
+  grid-area: 1 / 1 / 3 / 2;
+  grid-template-rows: clamp(128px, 29%, 158px) minmax(0,1fr);
+  position: relative;
+  z-index: 1;
+}
+.muse-card .content::after { content: ""; position: absolute; right: 0; top: 12px; bottom: 12px; width: 1px; background: var(--weak); pointer-events: none; }
+.muse-card .hero {
+  position: relative;
+  display: flex;
+  width: 100%;
+  min-width: 0;
+  align-items: center;
+  justify-content: center;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 0 9px;
+  cursor: pointer;
+  border-bottom: 1px solid transparent;
+}
+.muse-card .sky { position: absolute; inset: 0; pointer-events: none; }
+.muse-card .sky::before {
+  position: absolute;
+  content: "";
+  inset: 0;
+  background: radial-gradient(closest-side at 50% 50%, color-mix(in srgb, var(--portrait-tint) 35%, transparent), transparent);
+}
+.muse-card .sky i { position: absolute; width: 13px; aspect-ratio: 1; background: var(--accent); opacity: .33;
+  clip-path: polygon(50% 0%, 62% 35%, 100% 50%, 62% 63%, 50% 100%, 37% 63%, 0% 50%, 37% 35%); }
+.muse-card .sky i:nth-child(1) { left: 16%; top: 21%; }
+.muse-card .sky i:nth-child(2) { right: 16%; top: 45%; width: 17px; }
+.muse-card .sky i:nth-child(3) { right: 14%; top: 39%; width: 8px; }
+.face {
+  display: grid;
+  place-items: center;
+  border-radius: 50%;
+  aspect-ratio: 1;
+  flex-shrink: 0;
+  color: var(--text, #282a2d);
+  font-weight: 650;
+  background: var(--face-bg, #fff);
+  position: relative;
+}
+.face img { width: 100%; height: 100%; min-width: 0; min-height: 0; object-fit: cover; border-radius: inherit; }
+.flying-face { position: fixed; z-index: 8; transform-origin: top left; pointer-events: none; }
+.muse-card .hero .face {
+  --face-bg: #ffffff8a;
+  height: calc(100% - 28px);
+  font-size: 39px;
+  box-shadow: 0 3px 12px color-mix(in srgb, var(--portrait-tint) 30%, transparent),
+    0 0 0 1px var(--pearl);
+  transition: transform .21s ease;
+}
+.muse-card .hero:hover .face { transform: translateY(-2px) scale(1.025); }
+.muse-card .hero:active .face { transform: scale(.96); }
+.muse-card .caption { display: flex; align-items: center; gap: 4px; max-width: 90%; line-height: 22px; }
+.muse-card .caption b { font-size: 16px; font-weight: 680; }
+.muse-card .caption svg { color: var(--label); width: 14px; height: 14px; stroke-width: 2.2; }
+.muse-card .hero:hover .caption { color: var(--accent); }
+.muse-card .hero:hover .caption svg { color: currentColor; }
+/* The main avatar and its details share a continuous surface. Only the
+   alternate avatars sit in the inset scrolling list. */
+.muse-card .body {
+  display: grid;
+  grid-template-columns: var(--rail) var(--info);
+  min-height: 0;
+  overflow: hidden;
+}
+.muse-card.single .body { display: flex; justify-content: center; }
+.muse-card.single .details { width: var(--info); }
+.muse-card nav {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 6px 5px;
+  background: var(--wash);
+  border-radius: 18px;
+  margin: 0 2px 6px 6px;
+  box-shadow: inset 0 0 0 1px #00000004;
+  scrollbar-width: thin;
+  scrollbar-color: var(--weak) transparent;
+}
+.muse-card nav::-webkit-scrollbar { width: 3px; }
+.muse-card nav::-webkit-scrollbar-thumb { border-radius: 6px; background: var(--weak); }
+.muse-card nav button {
+  min-height: 66px;
+  flex: 0 0 min(100px, 25%);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  border-radius: 13px;
+  transition: background .15s ease;
+}
+.muse-card nav button:hover { background: var(--hover); }
+.muse-card nav .face { width: clamp(40px, 9.7vh, 48px); height: clamp(40px, 9.7vh, 48px); font-size: 17px; box-shadow: 0 1px 3px #1b437515; transition: transform .16s ease; }
+.muse-card nav button:hover .face { transform: scale(1.06); }
+.muse-card nav button:active .face { transform: scale(.95); }
+.muse-card .mini {
+  width: clamp(40px, 9.7vh, 48px);
+  height: 4px;
+  border-radius: 5px;
+  background: color-mix(in srgb, var(--text) 14%, transparent);
+}
+.muse-card .mini i {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--number, var(--label));
+}
+.muse-card .mini.unknown { background: none; border-bottom: 2px dashed var(--label); border-radius: 0; opacity: .44; }
+.muse-card .mini.unlimited { background: none; height: auto; font-size: 14px; line-height: 8px; color: var(--text); }
+.muse-card .mini.unlimited i { display: none; }
+.muse-card .mini.unlimited::after { content: "∞"; }
+.muse-card[data-portrait] .sky i { background: var(--portrait-tint); opacity: .8; }
+.muse-card nav .stale .mini i { opacity: .58; }
+.muse-card .caption b, .muse-card .amount { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.muse-card [data-tone="low"] { --number: var(--warning); }
+.muse-card [data-tone="empty"] { --number: var(--danger); }
+.muse-card [data-tone="muted"] { --number: var(--label); }
+.muse-card .details {
+  min-width: 0;
+  display: grid;
+  grid-template-rows: 1.12fr 1fr 1fr;
+  max-height: 402px;
+  padding: 5px 3px;
+  text-align: center;
+}
+.muse-card .details > div { min-width: 0; display: flex; flex-direction: column; align-items: stretch; justify-content: center; gap: 7px; }
+.muse-card .label { display: flex; align-items: center; justify-content:center; gap: 3px; font-size: 10.5px; line-height: 14px; flex-wrap: wrap; color: var(--label); font-weight: 500; }
+.muse-card .label svg { width: 12px; height: 12px; }
+.muse-card .cached { font-size: 10px; background: var(--weak); padding: 0 4px; border-radius: 4px; }
+.muse-card .amount { color: var(--number, var(--balance, var(--accent))); font-size: 22px; font-weight: 680; line-height: 1.1; letter-spacing: -.7px; }
+.muse-card .amount.wide-value { font-size: 16px; line-height: 22px; }
+.muse-card .amount.is-text { font-size: 13px; line-height: 1.3; letter-spacing: -.2px; }
+.muse-card .track { background: var(--weak); height: 4px; border-radius: 6px; }
+.muse-card .track i { display: block; height: 100%; border-radius: inherit; background: var(--number, var(--balance, var(--accent))); transition: width .27s ease; }
+.muse-card:not(.compact) :is(.track svg, .region-flag, .detail-tip) { display: none; }
+.muse-card .reset, .muse-card .node { border-top: 1px solid var(--weak); }
+.muse-card .reset strong, .muse-card .node strong {
+  color: var(--ink); line-height: 17px; font-size: 12px; font-weight: 560; white-space: pre-line;
+  overflow: hidden; overflow-wrap: anywhere; text-overflow: ellipsis;
+  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2;
+}
+.muse-card .empty { grid-area:2 / 1 / 3 / -1; margin: auto; text-align: center; }
+.muse-card:has(.content[hidden]) header { grid-column: 1 / -1; }
+.muse-card .empty strong { display: block; font-size: 15px; margin: 15px 0; }
+.muse-card .empty button { background: var(--accent); color: var(--paper); padding: 7px 16px; border-radius: 12px; }
+.muse-card .feedback {
+  position: absolute; z-index: 4; bottom: 66px; left: calc(50% + (var(--rail) + var(--info)) / 2); transform: translateX(-50%); max-width: 65%; width: max-content; overflow-wrap:anywhere; pointer-events:none;
+  padding: 8px 12px; border-radius: 10px; background: var(--ink); color: var(--paper); font-size: 12px;
+}
+@media (prefers-reduced-motion: reduce) {
+  .muse-card *, .muse-card *::before { transition: none !important; }
+}
+@media (forced-colors: active) {
+  .muse-card .track, .muse-card .mini { border: 1px solid CanvasText; }
+  .muse-card .track i, .muse-card .mini i { background: Highlight; forced-color-adjust: none; }
+}
+
+.muse-card .chat {
+  grid-area: 2 / 2 / 3 / 3;
+  min-height: 0;
+  position: relative;
+  display: flex;
+  flex-direction: column;
+}
+.muse-card .feed {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 18px 24px;
+  scrollbar-width: thin;
+  scrollbar-color: var(--weak) transparent;
+}
+.muse-card .feed::-webkit-scrollbar { width: 5px; }
+.muse-card .feed::-webkit-scrollbar-thumb { background: var(--weak); border-radius: 6px; }
+.muse-card .feed:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.muse-card .no-messages { height: 100%; display: grid; place-items: center; color: var(--label); }
+.muse-card .earlier { text-align: center; color: var(--label); font-size: 11px; margin-bottom: 13px; }
+.muse-card .turn { display: flex; gap: 10px; align-items: flex-start; }
+.muse-card .turn + .turn { margin-top: 15px; }
+.muse-card .turn .face { width: 35px; height: 35px; background: var(--wash); }
+.muse-card .turn.user { justify-content: flex-end; }
+.muse-card .message { min-width: 0; max-width: min(88%, 55em); display: flex; align-items: flex-start; flex-direction: column; gap: 5px; }
+.muse-card .user .message { align-items: flex-end; }
+.muse-card .meta { display: flex; align-items: baseline; gap: 8px; max-width: 100%; }
+.muse-card .user .meta { flex-direction: row-reverse; }
+.muse-card .sender { font-size: 12px; font-weight: 600; color: var(--text); text-overflow: ellipsis; overflow: hidden; white-space: nowrap; }
+.muse-card .time, .muse-card .progress { font-size: 11px; color: var(--label); white-space: nowrap; }
+.muse-card .bubble {
+  -webkit-user-select: text;
+  user-select: text;
+  width: fit-content;
+  max-width: 100%;
+  font-size: 14px;
+  line-height: 1.65;
+  background: var(--wash);
+  padding: 9px 14px;
+  border-radius: 4px 15px 15px;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+.muse-card .user .bubble { border-radius: 15px 4px 15px 15px; background: var(--hover); }
+.muse-card .choices { display: flex; flex-wrap: wrap; gap: 8px; padding-top: 6px; }
+.muse-card .choice {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  padding: 7px 12px 7px 8px;
+  border: 1px solid color-mix(in srgb, var(--accent) 28%, var(--paper));
+  border-radius: 11px;
+  font-size: 13px;
+  font-weight: 530;
+  color: var(--accent);
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+.muse-card .choice-key {
+  display: grid;
+  flex: none;
+  place-items: center;
+  min-width: 20px;
+  height: 20px;
+  background: var(--hover);
+  border-radius: 6px;
+  font-size: 11px;
+  font-weight: 700;
+}
+.muse-card .choice:enabled:hover { background: var(--shine); border-color: var(--accent); }
+.muse-card .quick {
+  min-height: 62px;
+  border-top: 1px solid var(--weak);
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 24px;
+}
+.muse-card .mic {
+  background: var(--action);
+  color: var(--action-text);
+  display: flex;
+  flex: none;
+  gap: 7px;
+  align-items: center;
+  justify-content: center;
+  font-weight: 570;
+  min-height: 36px;
+  padding: 0 16px;
+  border-radius: 20px;
+}
+.muse-card .mic:enabled:hover { filter: brightness(1.1); }
+.muse-card .mic:enabled:active { transform: scale(.98); }
+.muse-card .mic-on, .muse-card .mic[aria-pressed="true"] .mic-off { display: flex; }
+.muse-card .mic[aria-pressed="true"] { background: #b52e49; color: white; }
+.muse-card .mic-off, .muse-card .mic[aria-pressed="true"] .mic-on { display: none; }
+.muse-card button:disabled { cursor: default; opacity: .5; }
+.muse-card .voice-hint {
+  min-width: 0;
+  font-size: 12px;
+  color: var(--label);
+  text-overflow: ellipsis;
+  overflow: hidden;
+  white-space: nowrap;
+}
+.muse-card .send-mode {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  padding: 2px;
+  border-radius: 20px;
+  background: var(--wash);
+  color: var(--label);
+}
+.muse-card .send-mode button {
+  border-radius: inherit;
+  font-size: 12px;
+  min-height: 26px;
+  padding: 0 10px;
+  white-space: nowrap;
+}
+.muse-card .send-mode button:hover { color: var(--ink); background: var(--hover); }
+.muse-card .send-mode [aria-pressed="true"] {
+  font-weight: 600;
+  color: var(--ink);
+  background: #ffffffed;
+  box-shadow: 0 1px 3px #0002, 0 0 0 .5px var(--weak);
+}
+.muse-card[data-theme="dark"] .send-mode [aria-pressed="true"] { background: #ffffff29; }
+/* Keep the reading position underneath the temporary transcript review. */
+.chat:has(.review:not([hidden])) > :not(.review) { visibility: hidden; }
+.muse-card .review {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  padding: 12px 20px;
+  gap: 8px;
+}
+.muse-card .review-body {
+  overflow-y: auto;
+  min-height: 0;
+  flex: 1;
+  overflow-wrap: anywhere;
+  scrollbar-width: thin;
+  font-size: 14px;
+  line-height: 1.5;
+  color: var(--text);
+}
+.muse-card .review-body:focus-visible { outline: 1px solid var(--accent); outline-offset: -1px; border-radius: 6px; }
+.muse-card .recipient { font-size: 12px; color: var(--label); margin-bottom: 5px; }
+.muse-card .review-actions { display: flex; justify-content: flex-end; gap: 8px; }
+.muse-card .review-actions button {
+  padding: 0 16px;
+  min-height: 32px;
+  border-radius: 20px;
+  background: var(--wash);
+  font-weight: 550;
+}
+.muse-card .review-actions .send { background: var(--action); color: var(--action-text); }
+.muse-card .review-actions .discard:hover { background: var(--hover); }
+.muse-card .review-actions .send:hover { filter: brightness(1.1); }
+@media (forced-colors: active) {
+  .muse-card .send-mode [aria-pressed="true"], .muse-card .review-actions button {
+    outline: 1px solid Highlight;
+    outline-offset: -2px;
+  }
+}
+.muse-card .jump {
+  position: absolute;
+  right: 20px;
+  bottom: 76px;
+  padding: 7px 12px;
+  border-radius: 15px;
+  border: 1px solid var(--weak);
+  box-shadow: 0 3px 9px #24457512;
+  background: var(--paper);
+  color: var(--accent);
+  font-size: 12px;
+}
+@media (max-height: 446px) {
+  .muse-card .hero { padding: 8px 0; }
+  .muse-card nav { padding-block: 3px; }
+  .muse-card .quick { min-height: 52px; padding-block: 8px; }
+  .muse-card .turn + .turn { margin-top: 10px; }
+}
+
+/* At desktop-widget size, only the latest turn is on the card. The text
+   remains at reading size. A longer reply or more avatars scroll in place. */
+.muse-card:not(.compact) :is(.selected-name,.last-time) { display: none; }
+.muse-card.compact {
+  --rail: 37px;
+  --info: 21px;
+  grid-template-rows: 32px minmax(0,1fr);
+}
+.compact .content { grid-template-rows: 62px minmax(0,1fr); }
+.compact .content::after { background: linear-gradient(transparent, var(--weak) 18%, var(--weak) 76%, transparent); }
+.compact .hero { padding: 0; gap: 0; }
+.compact .hero .face { height: 44px; width: 44px; font-size: 21px; }
+.compact .sky i:first-child { width: 6px; top: 21%; left: 6%; }
+.compact .sky i:nth-child(2) { width: 5px; top: 67%; right: 5%; }
+.compact .sky i:last-child { display: none; }
+.compact .hero .caption { position: absolute; top: 5px; right: 3px; }
+.compact .hero .caption svg { width: 10px; height: 10px; }
+.compact .hero .caption b, .compact .drag img, .compact .brand, .compact .label span, .compact .quota .label,
+.compact .track i, .compact .details strong, .compact .cached { display: none; }
+.compact nav { border-radius: 14px; margin: 0 1px 5px 3px; padding: 2px 0; scrollbar-width: none; scroll-snap-type: y proximity; scroll-padding-top: 2px; }
+.compact nav::-webkit-scrollbar { display: none; }
+.compact nav button {
+  min-height: 54px;
+  flex: 0 0 clamp(54px, 50%, 68px);
+  scroll-snap-align: start;
+  border-radius: 13px;
+  gap: 5px;
+}
+.compact nav .face { width: 26px; height: 26px; font-size: 13px; }
+.compact .mini { width: 20px; height: 2.5px; }
+/* Compact mode reserves a fixed hit target per symbol. Detail text floats
+   above the chat on hover or keyboard focus and never shifts a reply. */
+.compact .body { overflow: visible; }
+.compact .details {
+  grid-template-rows: repeat(3, minmax(0, 1fr));
+  padding: 1px 0 7px;
+  max-height: 156px;
+  --ample: #13724b;
+  --half: #a15c00;
+  --scarce: #c33238;
+}
+.compact[data-theme="dark"] .details {
+  --ample: #72dda8;
+  --half: #ffc467;
+  --scarce: #ff8585;
+}
+.compact .details > div {
+  position: relative;
+  align-items: center;
+  border: 0;
+  border-radius: 8px;
+  gap: 0;
+}
+.compact .details > div:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.compact .details > div:has(.detail-tip:not([hidden])) { background: var(--hover); }
+.compact .details .label svg { width: 16px; height: 16px; }
+.compact .region-flag {
+  width: 15px;
+  height: auto;
+  aspect-ratio: 3 / 2;
+  border-radius: 2.5px;
+  box-shadow: 0 0 0 .5px var(--weak), 0 1px 2px #0001;
+}
+.compact .node:has(.region-flag:not([hidden])) .globe { display: none; }
+.compact .track {
+  width: 16px;
+  height: 16px;
+  border: 0;
+  background: transparent;
+  color: var(--label);
+}
+.compact .track .gauge { display: block; width: 100%; height: 100%; stroke-width: 3.2; }
+.compact [data-level="high"] .track { color: var(--ample); }
+.compact [data-level="medium"] .track { color: var(--half); }
+.compact :is([data-level="low"],[data-level="empty"]) .track { color: var(--scarce); }
+.compact .gauge .rim { opacity: .25; }
+.compact .gauge .remaining { stroke-linecap: butt; }
+.compact .gauge path, .compact [data-level="unlimited"] circle,
+.compact [data-level="unknown"] .remaining { display: none; }
+.compact [data-level="unlimited"] .infinity,
+.compact [data-level="empty"] .zero-mark { display: block; stroke-width: 2.5; }
+.compact [data-level="empty"] .rim { opacity: .72; }
+.compact [data-level="unknown"] .rim { opacity: .8; stroke-width: 2.5; stroke-dasharray: 1 5.1; }
+.compact .quota.stale .track { opacity: .78; }
+.compact .quota.stale .rim { stroke-dasharray: 1 4; opacity: .56; }
+
+.compact .detail-tip {
+  position: absolute;
+  z-index: 2;
+  left: calc(100% + 5px);
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: baseline;
+  gap: 3px 9px;
+  width: max-content;
+  max-width: 264px;
+  padding: 7px 10px;
+  text-align: left;
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--ink);
+  background: var(--paper);
+  border: 1px solid var(--weak);
+  border-radius: 10px;
+  box-shadow: 0 3px 14px #0002;
+}
+.compact .detail-tip::before { content: ""; position: absolute; inset: 0 auto 0 -6px; width: 6px; }
+.compact .node .detail-tip { bottom: 0; }
+.compact .detail-tip span { color: var(--label); white-space: nowrap; font-size: 11.5px; }
+.compact .detail-tip b { font-weight: 600; overflow-wrap: anywhere; }
+.compact .detail-tip small { grid-column: 1 / -1; font-size: 11px; color: var(--label); overflow-wrap: anywhere; }
+.compact .detail-tip small, .compact .detail-tip b { max-height: 80px; overflow-y: auto; }
+.compact .detail-tip small:empty { display: none; }
+@media (forced-colors: active) {
+  .compact .detail-tip { border-color: CanvasText; }
+}
+.compact header { padding-right: 8px; gap: 0; border-bottom: 0; }
+.compact .drag { padding-left: 12px; gap: 7px; font-size: 13px; color: var(--ink); }
+.compact .selected-name { max-width: 44%; white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }
+.compact .subject { font-size: 11px; padding: 0; margin: 0; border: 0; color: var(--label); }
+.compact .last-time { margin-left: auto; font-size: 10.5px; color: var(--label); font-weight: 400; white-space: nowrap; padding-right: 4px; }
+.compact header button { width: 23px; height: 24px; border-radius: 6px; }
+.compact header button svg { width: 14px; height: 14px; }
+.compact .feed { padding: 3px 12px 6px; }
+.compact .turn.user { justify-content: flex-start; }
+.compact .turn .message { max-width: 100%; width: 100%; align-items: flex-start; gap: 3px; }
+.compact .turn .bubble { font-size: 13.5px; padding: 0; background: none; line-height: 1.52; }
+.compact .choices {
+  width: 100%;
+  margin-top: 3px;
+  padding: 0;
+  gap: 0;
+  flex-direction: column;
+  background: var(--group);
+  border-radius: 12px;
+  overflow: hidden;
+  box-shadow: inset 0 0 0 1px var(--weak);
+}
+.compact .choice {
+  font-size: 12px;
+  line-height: 17px;
+  gap: 8px;
+  min-height: 27px;
+  color: var(--text);
+  border: 0;
+  border-radius: 0;
+  padding: 4px 9px;
+  position: relative;
+}
+.compact .choice + .choice::before {
+  content: "";
+  position: absolute;
+  height: 1px;
+  left: 32px;
+  right: 10px;
+  top: 0;
+  background: var(--weak);
+}
+.compact .choice-key {
+  width: 16px;
+  height: 16px;
+  min-width: 0;
+  color: var(--text);
+  background: var(--key);
+  font-size: 10px;
+  font-weight: 600;
+  border-radius: 50%;
+}
+.compact .choice:enabled:hover { color: var(--ink); background: var(--hover); }
+.compact .choice:active { background: var(--weak); }
+.compact .choice::after {
+  content: "";
+  width: 5px;
+  height: 5px;
+  border-top: 1px solid currentColor;
+  border-right: 1px solid currentColor;
+  opacity: .58;
+  flex: none;
+  transform: rotate(45deg);
+  margin: 0 3px 0 auto;
+}
+.compact .quick { min-height: 36px; padding: 4px 12px 6px; gap: 8px; border-top: 0; flex-direction: row-reverse; }
+.compact .mic { padding: 0 10px; min-height: 26px; gap: 4px; font-size: 11.5px; }
+.compact .mic svg { width: 14px; height: 14px; }
+.compact .send-mode button { min-height: 20px; font-size: 11px; padding: 0 7px; }
+.compact .quick:has(.read-more:not([hidden])), .compact:lang(en) .quick { gap: 5px; }
+.compact .quick:has(.read-more:not([hidden])) .send-mode button,
+.compact:lang(en) .send-mode button { padding: 0 5px; }
+.compact:lang(en) .mic { padding: 0 7px; }
+.compact:lang(en) .quick .read-nav button { padding: 0 5px; }
+.compact .review { padding: 3px 12px 6px; gap: 4px; }
+.compact .review-body { font-size: 13.5px; }
+.compact .recipient { font-size: 11.5px; }
+.compact .review-actions button { min-height: 26px; font-size: 11.5px; }
+/* Keep Cancel under the pointer when speech ends during a cancellation. */
+.compact .review-actions { flex-direction: row-reverse; justify-content: flex-start; }
+.compact .review-actions .discard { min-width: 62px; }
+.compact:lang(en) .review-actions .discard { min-width: 78px; }
+.compact.short .review { padding-bottom: 4px; }
+.compact .voice-hint {
+  font-size: 11px; line-height: 14px; white-space: normal; overflow-wrap: anywhere;
+  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2;
+}
+.compact .no-messages { font-size: 12px; padding: 0 8px; text-align: center; line-height: 1.6; }
+.compact .feedback { font-size: 11.5px; bottom: 38px; padding: 6px 10px; }
+.compact .empty strong { font-size: 13px; }
+
+.muse-card[data-theme="dark"] .face { --face-bg: #ffffff14; }
+.compact .choice:focus-visible { outline-offset: -1px; }
+/* Match the smaller, medium-size macOS widgets when resized down. */
+.muse-card.compact.short:not(.collapsed) { grid-template-rows: 28px minmax(0,1fr); }
+.compact.short .content { grid-template-rows: 54px minmax(0,1fr); }
+.compact.short .hero .face { width: 39px; height: 39px; }
+.compact.short nav button { min-height: 48px; flex-basis: 50%; gap: 3px; }
+.compact.short nav .face { width: 24px; height: 24px; }
+.compact.short .quick { min-height: 31px; padding: 1px 12px 4px; }
+.compact.short .feed { padding-block: 1px 3px; }
+.compact.short .choices { margin-top: 1px; }
+.compact.short .choice { min-height: 24px; padding-block: 3px; }
+
+/* With three or more peers, align the first three rows with the status
+   icons at 344 × 164. Snap to whole rows so no avatar is cut in half. */
+.compact nav.packed {
+  padding-block: 1px 2px;
+  scroll-padding-top: 1px;
+  scroll-snap-type: y mandatory;
+  --rows: min(var(--peers), var(--capacity, 3));
+}
+/* The main portrait grows at 184pt. Do not briefly add a fourth row just
+   before that transition and lose it again as the user drags taller. */
+.compact.short nav.packed { --rows: 3; }
+.compact nav.packed button {
+  min-height: 30px;
+  flex-basis: min(46px, 100% / var(--rows));
+  gap: 2px;
+  overflow: clip;
+}
+.compact nav.packed .face {
+  width: auto;
+  height: clamp(21px, 100% - 9px, 25px);
+  font-size: 12px;
+}
+.compact nav.packed .mini { height: 2px; flex-shrink: 0; }
+/* Keep the same two-point footprint as the bar when swapping an ∞ row. */
+.compact nav.packed .mini.unlimited { height: 5px; margin-block: -2px -1px; font-size: 11px; line-height: 5px; }
+
+/* Within the compact card the message and its choices scroll together.
+   The footer stays available while reading, including on a two-line reply. */
+.compact .feed { overflow-anchor: none; overflow-x: hidden; }
+/* WebKit's native thin scrollbar can still take 11pt on macOS. Reset the
+   standard overrides so the compact thumb keeps its transparent track. */
+@supports selector(::-webkit-scrollbar) {
+  @media (prefers-contrast: no-preference) {
+    .compact .feed { scrollbar-width: auto; scrollbar-color: auto; }
+    .compact .feed::-webkit-scrollbar { width: 4px; background: transparent; }
+    .compact .feed::-webkit-scrollbar-thumb {
+      min-height: 22px;
+      background: color-mix(in srgb, var(--text) 26%, transparent);
+    }
+    .compact .feed::-webkit-scrollbar-thumb:hover { background: var(--label); }
+  }
+}
+.compact .bubble .paragraph + .paragraph { margin-top: 6px; }
+.compact.short .bubble.prose { line-height: 19px; }
+.compact .feed.above { --fade-top: 8px; }
+.compact .feed.below { --fade-bottom: 6px; }
+.compact .feed.at-list { --fade-top: 2px; --fade-bottom: 1px; }
+.compact .feed.trim-first-line { --cut: var(--fragment); --fade-top: calc(var(--fragment) + 2px); }
+.compact .feed:is(.above,.below) {
+  -webkit-mask-image: linear-gradient(to bottom, transparent var(--cut,0px), black var(--fade-top,0px),
+    black calc(100% - var(--fade-bottom,0px)), transparent);
+  mask-image: linear-gradient(to bottom, transparent var(--cut,0px), black var(--fade-top,0px),
+    black calc(100% - var(--fade-bottom,0px)), transparent);
+}
+.muse-card .choice-text { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
+.compact .choice-text { text-wrap: balance; }
+.compact .choice-text > span { display: inline-block; max-width: 100%; vertical-align: top; }
+.muse-card .choice { max-width: 100%; min-width: 0; }
+.compact .choices .choice { flex: none; width: 100%; }
+.compact .choices.snug .choice { line-height: 15px; padding-block: 2px; }
+.compact .read-nav {
+  flex: none;
+  display: flex;
+  align-items: center;
+  margin-right: auto;
+  padding: 0;
+  background: var(--wash);
+  border-radius: 13px;
+  color: var(--text);
+}
+.compact .read-nav button {
+  font-size: 11.5px;
+  line-height: 1;
+  font-weight: 530;
+  min-height: 23px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 10px;
+  border-radius: inherit;
+  white-space: nowrap;
+}
+.compact .read-nav button:hover { background: var(--hover); }
+.compact .read-nav button:active { background: var(--weak); }
+.compact .read-nav button::after {
+  content: "";
+  display: block;
+  width: 5px;
+  height: 5px;
+  border-bottom: 1.25px solid currentColor;
+  border-right: 1.25px solid currentColor;
+  transform: translateY(-1px) rotate(45deg);
+}
+.compact .read-nav .return::after { transform: translateY(1px) rotate(225deg); }
+.compact .read-nav .read-more { position: relative; }
+.compact .read-nav .read-more::before {
+  content: "";
+  position: absolute;
+  height: 11px;
+  width: 1px;
+  background: var(--weak);
+  left: 0;
+}
+.compact .voice-hint { line-height: 13px; }
+@media (forced-colors: active) {
+  .compact .feed:is(.above,.below) { -webkit-mask-image: none; mask-image: none; }
+  .compact .read-nav button { border: 1px solid ButtonText; }
+}
+
+/* Folded window, 60 × 184 logical pixels. Reuse the selected portrait and
+   its scrollable peers. Leave room above each face for the unread count. */
+.muse-card:not(.collapsed) .unread,
+.muse-card.collapsed :is(.drag > *, header button, .details, .mini, .caption, .sky),
+.muse-card.collapsed .content::after { display: none; }
+.muse-card.collapsed {
+  --badge: #d83146;
+  grid-template: 15px minmax(0, 1fr) / minmax(0, 1fr);
+}
+.muse-card.collapsed header {
+  grid-column: 1;
+  padding: 0;
+  border: 0;
+}
+.muse-card.collapsed .drag {
+  padding: 0;
+  justify-content: center;
+}
+.muse-card.collapsed .drag::before {
+  content: "";
+  width: 19px;
+  height: 3px;
+  border-radius: 3px;
+  background: var(--label);
+  opacity: .33;
+}
+.muse-card.collapsed .drag:hover::before { opacity: .7; }
+.muse-card.collapsed .content {
+  grid-area: 2 / 1;
+  grid-template-rows: 46px auto 18px;
+  align-content: center;
+  cursor: pointer;
+}
+.muse-card.collapsed .hero {
+  padding: 0;
+  border: 0;
+  border-radius: 16px;
+}
+.muse-card.collapsed .hero .face { width: 40px; height: 40px; font-size: 20px; }
+.muse-card.collapsed .hero:hover .face { transform: scale(1.04); }
+.muse-card.collapsed .body { display: block; }
+.muse-card.collapsed nav {
+  height: calc(min(3, var(--peers)) * 35px);
+  padding: 0;
+  margin: 0;
+  background: transparent;
+  border-radius: 0;
+  box-shadow: none;
+  overflow-x: hidden;
+  scroll-snap-type: y mandatory;
+  scroll-padding: 0;
+  scrollbar-width: none;
+}
+.muse-card.collapsed nav::-webkit-scrollbar { display: none; }
+.muse-card.collapsed nav button {
+  position: relative;
+  min-height: 0;
+  flex: 0 0 35px;
+  scroll-snap-align: start;
+  border-radius: 12px;
+}
+.muse-card.collapsed nav button .face { width: 28px; height: 28px; font-size: 14px; }
+.muse-card.collapsed .unread {
+  position: absolute;
+  right: 3px;
+  top: 1px;
+  min-width: 13px;
+  padding: 0 2px;
+  border-radius: 9px;
+  background: var(--badge);
+  box-shadow: 0 0 0 1px var(--paper);
+  color: white;
+  text-align: center;
+  font-size: 9px;
+  line-height: 13px;
+  font-weight: 680;
+  pointer-events: none;
+}
+.muse-card.collapsed .hero .unread { font-size: 10px; min-width: 16px; line-height: 16px; }
+.muse-card.collapsed .more {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  color: var(--label);
+  border-radius: 9px;
+}
+.muse-card.collapsed .more:hover { background: var(--hover); }
+.muse-card.collapsed .more.above svg { transform: rotate(180deg); }
+.muse-card.collapsed .more.has-unread::after {
+  content: "";
+  width: 6px;
+  height: 6px;
+  background: var(--badge);
+  border-radius: 50%;
+}
+.muse-card.collapsed .feedback {
+  left: 50%;
+  bottom: 10px;
+  max-width: calc(100% - 6px);
+  padding: 5px;
+  text-align: center;
+}

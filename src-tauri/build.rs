@@ -118,6 +118,16 @@ const APP_COMMANDS: &[&str] = &[
   "check_for_updates",
   "download_and_install_update",
   "window_control",
+  "muse_widget_status",
+  "publish_muse_widget",
+  "show_muse_card",
+  "publish_muse_card",
+  "muse_card_action",
+  "prewarm_muse_card",
+  "cancel_muse_card_dictation",
+  "dictate_muse_card",
+  "send_muse_card_reply",
+  "read_muse_card_history",
   "open_external_url",
   "export_sync_bundle",
   "import_sync_bundle",
@@ -174,6 +184,18 @@ const APP_COMMANDS: &[&str] = &[
 ];
 
 fn main() {
+  if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+    println!("cargo:rerun-if-changed=native/muse_card_speech.m");
+    println!("cargo:rerun-if-changed=Info.plist");
+    cc::Build::new()
+      .file("native/muse_card_speech.m")
+      .flag("-fobjc-arc").flag("-fblocks").flag("-mmacosx-version-min=14.0")
+      .compile("muse_card_speech");
+    for framework in ["AVFoundation", "AVFAudio", "Foundation", "Speech"] {
+      println!("cargo:rustc-link-lib=framework={framework}");
+    }
+    println!("cargo:rustc-link-lib=objc");
+  }
   let attributes = tauri_build::Attributes::new()
     .app_manifest(tauri_build::AppManifest::new().commands(APP_COMMANDS));
   tauri_build::try_build(attributes).expect("failed to run tauri-build");

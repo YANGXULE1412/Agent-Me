@@ -76,6 +76,10 @@ export function isMobilePlatform(platform: ManagerSnapshot["platform"] | undefin
   return platform === "android" || platform === "ios";
 }
 
+export function supportsMuseCard(platform: ManagerSnapshot["platform"]): boolean {
+  return platform === "macos" || platform === "windows";
+}
+
 export function parseCueRoleUuid(rawUuid: string): { baseUuid: string; roleUid: string | null } {
   const trimmed = (rawUuid ?? "").trim();
   const idx = trimmed.indexOf("#");

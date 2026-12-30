@@ -14,6 +14,16 @@ Cross-platform (macOS / Windows / Android / iOS) multi-account AI isolation cock
 
 ## Key Features
 
+- **Muse widget for macOS 14 or later**. Quit the old version and open the updated app. Remove any previous **Muse · AgentMe** widget. Right-click the desktop, choose **Edit Widgets**, search for `AgentMe`, and add the medium **Muse Messages · AgentMe** widget.
+  - Select a small portrait to switch the summary or click the page number to cycle through sessions. Click the message or **Quick reply** to expand the floating card for that Muse. The large portrait opens the conversation in AgentMe. A widget click never sends a message or starts recording.
+  - Once added, the widget uses a private local cache of names, portraits, quotas, resets and regions for the visible page, plus up to 120 characters from the featured session’s latest completed reply. Some previews are withheld. Only an explicit selection can request a background load of a reclaimed web session.
+  - macOS schedules refreshes. The last snapshot may stay visible after you quit, including during screen sharing. When AgentMe next detects removal of the last widget it deletes the cache.
+- **Muse desktop card for macOS and Windows**. In **Messages**, select **Muse card** below the search box. With the sidebar hidden, press `⌘K` or `Ctrl+K` and search for “Muse card”, or right-click the tray icon and choose **Muse Desktop Card**.
+  - Select a small avatar to switch the card. Select the large avatar to open the conversation in the main window. Hover over the icons to see quota, reset time and route. The pin keeps the card on top.
+  - Collapse the card with the button next to the pin. The always-on-top strip shows the main portrait, up to three others and unread badges. Drag the top grip to move it. Scroll or click the bottom arrow for other sessions. Select a portrait to expand that session and restore the previous size and pin setting.
+  - For web sessions the expanded card shows text from the loaded conversation. It refreshes on reply events and checks periodically while visible. The widget shows a preview of the latest identifiable completed reply. If the web composer cannot be verified, select the large avatar to reply in AgentMe.
+  - Scroll to read long replies. Jumping to the choices only moves the view. Selecting an answer sends it immediately. Dictation defaults to **Auto**. Select **Review** to check the recipient and transcript before sending. Dictation requires microphone access and system speech recognition.
+  - The card displays conversation content on your desktop. Close it before sharing your screen. You can reopen it from the same controls while AgentMe is running.
 - **Modern Cockpit UI & Left-Rail Collector** supports light and dark themes, collapsible sidebar and list columns, and SVG rings showing remaining quota. The **Platform Collector** lets you choose which AI platforms stay pinned on the left rail.
 - **Native Account Isolation & Multi-Provider Support**: Dedicated `WKWebsiteDataStore` / WebView2 `UserDataFolder` / Android `MULTI_PROFILE` isolation for **Muse**, **Hark**, **Hey Momo**, **Cue**, **Xiaodou**, **ChatGPT Dot**, plus OpenAI-compatible APIs, local CLI agents, and custom websites.
 - **Zero-Wait Live Deck Keep-Alive**:
@@ -64,6 +74,8 @@ npm run tauri -- build --config src-tauri/tauri.desktop.conf.json
 See the [local regression checks](README.md#本地性能回归) for the synthetic routing, collaboration, permission and WebKit tests. Run `node scripts/benchmark-storage.mjs` with Node 22.13+ to compare whole-file JSON, paged JSON and SQLite with synthetic accounts and messages. The app retains its JSON store.
 
 ---
+
+The macOS build needs `xcrun`, Swift and a macOS 14 or newer SDK. Packaging embeds the universal WidgetKit extension in `Contents/Helpers/AgentMe Muse.app/Contents/PlugIns`. A windowless helper handles widget links and reload requests. Launch the packaged app to register it. Run `node scripts/test-muse-card-collapse.mjs`, `node scripts/test-muse-widget.mjs` and `node scripts/check-muse-widget.mjs /path/to/AgentMe.app` to check the projection and bundle. Append `--universal` to verify a universal host. When combining architectures sign the changed sidecars and then the app. Recursive forced signing removes the extension’s sandbox entitlements.
 
 ## Acknowledgements & License
 

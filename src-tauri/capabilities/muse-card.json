@@ -1,0 +1,17 @@
+{
+  "identifier": "muse-card",
+  "description": "The local Muse card receives display updates and controls its own window.",
+  "platforms": ["macOS", "windows"],
+  "local": true,
+  "webviews": ["muse-card"],
+  "permissions": [
+    "core:event:allow-listen",
+    "core:event:allow-unlisten",
+    "allow-muse-card-action",
+    "allow-prewarm-muse-card",
+    "allow-cancel-muse-card-dictation",
+    "allow-dictate-muse-card",
+    "allow-send-muse-card-reply",
+    "allow-read-muse-card-history"
+  ]
+}

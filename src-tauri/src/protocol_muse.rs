@@ -225,6 +225,12 @@ pub async fn auth_check(
   ProtocolOutcome::FallbackWebView("Muse 鉴权响应解析失败".to_string())
 }
 
+fn muse_reset_epoch_ms(raw_ts: f64) -> Option<u64> {
+  // Muse supplies Unix seconds or milliseconds, never a duration in this field.
+  let ms = if raw_ts < 10_000_000_000.0 { raw_ts * 1000.0 } else { raw_ts };
+  (ms > 1_000_000_000_000.0 && ms < 10_000_000_000_000.0).then(|| ms.round() as u64)
+}
+
 fn format_muse_reset_epoch(raw_ts: f64) -> Option<String> {
   if raw_ts <= 1_000_000_000.0 {
     return None;
@@ -345,14 +351,10 @@ fn map_muse_subscription_value(node: &Value) -> Option<(Option<String>, Option<u
     .map(str::trim)
     .filter(|t| !t.is_empty())
     .map(ToString::to_string);
+  let raw_reset = u.get("resetsAt").and_then(Value::as_f64)
+    .or_else(|| u.get("resets_at").and_then(Value::as_f64));
   if plan_subtext.is_none() {
-    if let Some(ts) = u
-      .get("resetsAt")
-      .or_else(|| u.get("resets_at"))
-      .and_then(|v| v.as_f64())
-    {
-      plan_subtext = format_muse_reset_epoch(ts);
-    }
+    plan_subtext = raw_reset.and_then(format_muse_reset_epoch);
   }
 
   let topup_val = s
@@ -397,6 +399,7 @@ fn map_muse_subscription_value(node: &Value) -> Option<(Option<String>, Option<u
     plan_label,
     plan_value: plan_value.clone(),
     plan_subtext,
+    plan_reset_at_ms: raw_reset.and_then(muse_reset_epoch_ms),
     plan_used_percent,
     extra_label,
     extra_value,
@@ -5611,6 +5614,27 @@ mod tests {
     assert_eq!(resolve_noise_ws_url("vm-123.internal").as_str(), DEFAULT_MUSE_NOISE_WS);
     assert_eq!(resolve_noise_ws_url("10.0.0.5:8080").as_str(), DEFAULT_MUSE_NOISE_WS);
     assert_eq!(resolve_noise_ws_url("").as_str(), DEFAULT_MUSE_NOISE_WS);
+  }
+
+  #[test]
+  fn muse_subscription_preserves_reset_timestamp_with_subtitle_and_legacy_quota() {
+    for usage in [
+      serde_json::json!({"state":"ACTIVE", "resetsAt":1_800_000_000.125}),
+      serde_json::json!({"state":"ACTIVE", "resets_at":1_800_000_000_125_u64}),
+    ] {
+      let subscription = serde_json::json!({"usage":usage, "statusSubtitle":"Weekly limit resets Jan 15"});
+      let (_, _, detail) = map_muse_subscription_value(&subscription).unwrap();
+      assert_eq!(detail.plan_subtext.as_deref(), Some("Weekly limit resets Jan 15"));
+      assert_eq!(detail.plan_reset_at_ms, Some(1_800_000_000_125));
+      let encoded = serde_json::to_value(&detail).unwrap();
+      assert_eq!(encoded["planResetAtMs"], 1_800_000_000_125_u64);
+    }
+    let old: QuotaDetail = serde_json::from_str(r#"{"planSubtext":"周限额重置时间：1月15日"}"#).unwrap();
+    assert!(old.plan_reset_at_ms.is_none());
+    assert!(serde_json::to_value(old).unwrap().get("planResetAtMs").is_none());
+    for bad in [-1.0, 1_000.0, 18_000_000_000.0, 1.8e15, f64::NAN, f64::INFINITY] {
+      assert_eq!(muse_reset_epoch_ms(bad), None);
+    }
   }
 
   #[test]

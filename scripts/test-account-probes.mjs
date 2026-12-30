@@ -170,6 +170,67 @@ for (const [platform, source] of Object.entries(probes)) {
   console.log(platform + " identity probe passed");
 }
 
+// Exercise the desktop probe's real selection, crop and cache logic. Simulate
+// engines that silently encode PNG instead of WebP, including large image data.
+{
+  const probe = new Script(probes["macOS/Windows"]);
+  const encoded = (type, size) => ("data:image/" + type + ";base64,").padEnd(size, "A");
+  function capture({ hostname = "muse.ai", width = 480, height = 320, video = false,
+    encode = () => encoded("webp", 800), alpha = 255, cache = {}, header = false } = {}) {
+    const draws = [];
+    const source = {
+      tagName: video ? "VIDEO" : "IMG", currentSrc: "blob:synthetic-portrait",
+      ...(video ? { readyState: 2, videoWidth: width, videoHeight: height }
+        : { complete: true, naturalWidth: width, naturalHeight: height }),
+      closest: () => null, getBoundingClientRect: () => ({ width: 54, height: 54 }),
+    };
+    const selector = header ? 'header [class*="avatar" i] img' : '[data-hatch-media-owner="avatar-layer"]';
+    const document = {
+      body: { innerText: "" }, readyState: "complete", images: [],
+      querySelector: () => null, querySelectorAll: s => s === selector ? [source] : [],
+      addEventListener() {},
+      createElement: () => ({
+        getContext: () => ({
+          drawImage: (_source, ...rect) => draws.push(rect),
+          getImageData: (_x, _y, w, h) => ({ data: new Uint8ClampedArray(w * h * 4).fill(alpha) }),
+        }),
+        toDataURL(type) { return encode(this.width, type); },
+      }),
+    };
+    const location = { hostname, pathname: "/chat" };
+    const window = { document, location, __maamAuthCheck: { status: "ok", checkedAt: Date.now() }, ...cache };
+    window.top = window;
+    const storage = { length: 0, getItem: () => null };
+    const result = JSON.parse(probe.runInNewContext({
+      document, window, self: window, location, localStorage: storage, sessionStorage: storage,
+      URL, getComputedStyle: () => ({}),
+    }, { timeout: 1200 }));
+    assert.ok(result.auth);
+    return { avatar: result.avatar, draws, sizes: draws.map(rect => rect[6]), window };
+  }
+  const portrait = capture();
+  assert.deepEqual(portrait.draws, [[80, 0, 320, 320, 0, 0, 192, 192]]);
+  assert.equal(portrait.avatar, encoded("webp", 800));
+  assert.equal(portrait.window.__maamAvatarTier, 3);
+  assert.deepEqual(capture({ hostname: "app.muse.ai", video: true, width: 140 }).sizes, [140]);
+  assert.deepEqual(capture({ height: 48 }).sizes, [48]);
+  assert.deepEqual(capture({ hostname: "app.hark.com" }).sizes, [72]);
+  const explicitPng = capture({ encode: (_size, type) => type === "image/png" ? encoded("png", 512) : "data:," });
+  assert.equal(explicitPng.avatar, encoded("png", 512));
+  const png = capture({ encode: size => encoded("png", size > 96 ? 60_000 : 45_000) });
+  assert.deepEqual(png.sizes, [192, 128, 96]);
+  assert.equal(png.avatar.length, 45_000);
+  const last = capture({ width: 128, encode: size => encoded("png", size > 72 ? 64_000 : 25_000) });
+  assert.deepEqual(last.sizes, [128, 96, 72]);
+  assert.equal(last.avatar.length, 25_000);
+  const cache = { __maamAvatarTier: 3, __maamAvatarKey: "old", __maamAvatarData: encoded("png", 500) };
+  assert.equal(capture({ cache, alpha: 0 }).avatar, cache.__maamAvatarData);
+  assert.equal(capture({ cache, encode: () => encoded("png", 60_000) }).avatar, cache.__maamAvatarData);
+  assert.deepEqual(capture({ cache, header: true }).sizes, []);
+  assert.deepEqual(capture({ cache: { ...cache, __maamAvatarKey: "blob:synthetic-portrait" } }).sizes, []);
+  console.log("Desktop Muse portrait size, PNG fallback, cache and transparency checks passed");
+}
+
 // The same chat swaps its floating avatar for a large portrait and status
 // when the right rail opens. Its label can be text directly inside a button.
 for (const [platform, source] of Object.entries(probes)) {

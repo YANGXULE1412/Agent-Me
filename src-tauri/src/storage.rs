@@ -566,6 +566,9 @@ pub struct QuotaDetail {
   pub plan_value: String,
   #[serde(default)]
   pub plan_subtext: Option<String>,
+  /// Exact provider reset instant when available. A calendar label alone is insufficient.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub plan_reset_at_ms: Option<u64>,
   #[serde(default)]
   pub plan_used_percent: Option<u8>,
   #[serde(default)]

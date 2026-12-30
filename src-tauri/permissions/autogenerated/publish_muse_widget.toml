@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-publish-muse-widget"
+description = "Enables the publish_muse_widget command without any pre-configured scope."
+commands.allow = ["publish_muse_widget"]
+
+[[permission]]
+identifier = "deny-publish-muse-widget"
+description = "Denies the publish_muse_widget command without any pre-configured scope."
+commands.deny = ["publish_muse_widget"]

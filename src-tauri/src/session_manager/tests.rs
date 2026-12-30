@@ -1105,6 +1105,35 @@
 
   #[cfg(desktop)]
   #[test]
+  fn muse_subscription_webview_preserves_reset_timestamp_with_subtitle() {
+    run_desktop_webview_script(r#"
+      const assert = require('node:assert/strict');
+      const capture = new (require('node:vm').Script)(require('node:fs').readFileSync(0, 'utf8'));
+      const map = (hostname, usage, text) => {
+        const location = {hostname, protocol:'https:', pathname:'/chat'};
+        const window = {location};
+        window.top = window;
+        capture.runInNewContext({window, location});
+        return window.__maamMapSub({subscription:{statusSubtitle:text, usage:{state:'ACTIVE', ...usage}}});
+      };
+      const subtitle = 'Weekly limit resets Jan 15';
+      for (const usage of [{resetsAt:1800000000.125}, {resets_at:1800000000125}]) {
+        const result = map('muse.ai', usage, subtitle);
+        assert.equal(result.planResetAtMs, 1800000000125);
+        assert.equal(result.planSubtext, subtitle);
+      }
+      const withoutSubtitle = map('www.muse.ai', {resetsAt:1800000000});
+      assert.equal(withoutSubtitle.planResetAtMs, 1800000000000);
+      assert.match(withoutSubtitle.planSubtext, /^将在 \d+月\d+日重置$/);
+      for (const resetsAt of [undefined, null, 0, -4, Infinity, NaN, 1234, '1800000000', 1800000000000000]) {
+        assert.equal(map('muse.ai', {resetsAt}, subtitle).planResetAtMs, undefined);
+      }
+      assert.equal(map('app.hark.com', {resetsAt:1800000000}, subtitle).planResetAtMs, undefined);
+    "#, LOGIN_CAPTURE_INIT_JS);
+  }
+
+  #[cfg(desktop)]
+  #[test]
   fn visible_muse_weekly_usage_supersedes_cached_quota_without_reading_chat_or_topup() {
     let test = r#"
       const assert = require('node:assert/strict');
@@ -1124,7 +1153,8 @@
         querySelectorAll: s => s.startsWith('h2, [role="heading"]') ? [heading] : [],
       };
       const window = {document, location, __maamAuthCheck:{status:'ok'}};
-      const env = {window, document, location, localStorage:storage, sessionStorage:storage, getComputedStyle:()=>({}), URL};
+      const clock = class extends Date { static now() { return new Date(2026, 11, 12, 8).getTime(); } };
+      const env = {window, document, location, localStorage:storage, sessionStorage:storage, getComputedStyle:()=>({}), URL, Date:clock};
       const read = () => JSON.parse(probe.runInNewContext(env));
       const result = read();
       assert.equal(result.auth, true);
@@ -1132,20 +1162,40 @@
       assert.equal(result.quotaDetail.planUsedPercent, 3);
       assert.ok(result.quotaDetail.observedAtMs > 0);
       assert.equal(result.quotaDetail.extraUsedPercent, 0);
+      assert.equal(result.quotaDetail.planResetAtMs, undefined);
       panel.isConnected = false;
       assert.equal(read().quotaDetail.observedAtMs, result.quotaDetail.observedAtMs);
       assert.equal(read().quotaPct, 97);
       panel.isConnected = true;
+      const resetAt = new Date(2026, 11, 13, 17, 45).getTime();
+      window.__maamQuotaDetail = {...old, planResetAtMs: resetAt};
+      assert.equal(read().quotaDetail.planResetAtMs, resetAt);
+      panel.innerText = '使用情況\n免費版 已使用 3%\n週限額重設時間：12月13日';
+      assert.equal(read().quotaDetail.planResetAtMs, resetAt);
+      panel.innerText = 'Usage\nFree\n3% used\nWeekly limit resets on December 13, 2026';
+      assert.equal(read().quotaDetail.planResetAtMs, resetAt);
+      panel.innerText = 'Usage\nFree\n3% used\nWeekly limit resets on December 13, 2027';
+      assert.equal(read().quotaDetail.planResetAtMs, undefined);
+      window.__maamQuotaDetail = {...old, planResetAtMs:new Date(2026, 11, 12, 7).getTime()};
+      panel.innerText = '使用情况\n免费版 已使用 3%\n周限额重置时间：12月12日';
+      assert.equal(read().quotaDetail.planResetAtMs, undefined);
+      window.__maamQuotaDetail = {...old, planResetAtMs:resetAt, planUsedPercent:3};
       panel.innerText = '使用情况\n周限额重置时间：12月13日\n额外的使用额度\n已使用 55%';
       assert.equal(read().quotaPct, 97);
       panel.innerText = '使用情况\n免费版 已使用 0%\n周限额重置时间：12月20日';
       assert.equal(read().quotaPct, 100);
+      assert.equal(read().quotaDetail.planResetAtMs, undefined);
       panel.innerText = 'Usage\nFree\n5% used\nWeekly limit resets Dec 20\nExtra usage 70% used';
       assert.equal(read().quotaPct, 95);
       assert.equal(read().quotaDetail.planSubtext, 'Weekly limit resets Dec 20');
       assert.equal(read().quotaDetail.extraUsedPercent, 70);
       panel.innerText = 'Usage\nFree\n5% used\nWeekly limit resets Dec 20\nExtra usage 80% used';
       assert.equal(read().quotaDetail.extraUsedPercent, 80);
+      panel.innerText = '使用情况\n免费版 已使用 3%\n周限额重置时间：12月13日 08:00';
+      assert.equal(read().quotaDetail.planSubtext, '周限额重置时间：12月13日 08:00');
+      assert.equal(read().quotaDetail.planResetAtMs, undefined);
+      panel.innerText = 'Usage\nFree\n5% used\nWeekly limit resets on December 20 at 8:00 AM';
+      assert.equal(read().quotaDetail.planSubtext, 'Weekly limit resets on December 20 8:00 AM');
       panel.innerText = '使用情况\n免费版 已使用 100%\n周限额重置时间：12月20日\n额外的使用额度\n已使用 100%（剩余 0 个词元）';
       assert.equal(read().quotaDetail.extraUsedPercent, 100);
       window.__maamQuotaDetail = null;
@@ -1178,6 +1228,11 @@
 
   #[cfg(desktop)]
   fn run_desktop_identity_probe(test: &str) {
+    run_desktop_webview_script(test, IDENTITY_PROBE_JS);
+  }
+
+  #[cfg(desktop)]
+  fn run_desktop_webview_script(test: &str, script: &str) {
     use std::io::Write;
     use std::process::{Command, Stdio};
     // Pass the full probe on stdin to stay within Windows command-line limits.
@@ -1187,7 +1242,7 @@
       .stderr(Stdio::piped())
       .spawn()
       .expect("Node.js is required to check the WebView script");
-    child.stdin.take().unwrap().write_all(IDENTITY_PROBE_JS.as_bytes()).unwrap();
+    child.stdin.take().unwrap().write_all(script.as_bytes()).unwrap();
     let output = child.wait_with_output().expect("run identity probe");
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
   }
@@ -1402,6 +1457,7 @@
       plan_label: "5小时".to_string(),
       plan_value: "剩余 80%".to_string(),
       plan_subtext: None,
+      plan_reset_at_ms: None,
       plan_used_percent: Some(20),
       extra_label: None,
       extra_value: None,
@@ -1424,6 +1480,7 @@
       plan_label: "5小时".to_string(),
       plan_value: "用尽".to_string(),
       plan_subtext: None,
+      plan_reset_at_ms: None,
       plan_used_percent: Some(100),
       extra_label: Some("额外".to_string()),
       extra_value: Some("剩余 70%".to_string()),
@@ -1445,6 +1502,7 @@
       plan_label: "每日".to_string(),
       plan_value: "剩余 90%".to_string(),
       plan_subtext: None,
+      plan_reset_at_ms: None,
       plan_used_percent: Some(10),
       extra_label: Some("月上限".to_string()),
       extra_value: Some("已满".to_string()),

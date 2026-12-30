@@ -1,0 +1,8 @@
+{
+  "identifier": "muse-card-manager",
+  "description": "Only the local account manager can open and update the Muse card.",
+  "platforms": ["macOS", "windows"],
+  "local": true,
+  "webviews": ["manager"],
+  "permissions": ["allow-show-muse-card", "allow-publish-muse-card"]
+}

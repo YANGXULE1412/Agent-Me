@@ -15,6 +15,16 @@
 ## 核心特性
 
 ### 1. 现代桌面工作台与左侧平台收纳
+- **Muse 原生小组件（macOS 14 及以上）** 退出旧版并启动新版 AgentMe。在桌面空白处右击，选择「编辑小组件」，搜索 `AgentMe`，添加中号的「Muse 消息 · AgentMe」。如果曾添加「Muse · AgentMe」，请先移除旧组件。
+  - 左侧显示主头像和最多三个副头像，点副头像切换摘要，点下方页码循环翻页。点消息或「快捷回复」展开所选会话的浮窗，点大头像进入主客户端。点组件不会发送消息或录音。
+  - 添加后，AgentMe 在本机专用缓存中保存当前页的头像、名称、额度、重置时间、地区和主会话最近一条已完成回复的摘要（最多 120 字）。部分内容会隐藏。只有主动选中已回收的网页会话时，才会尝试在后台加载该会话。
+  - 刷新时机由 macOS 安排，退出客户端后仍可能看到上次的内容。分享屏幕时请注意保护隐私。移除最后一个组件后，AgentMe 下次检测到时会清除专用缓存。
+- **Muse 桌面卡片（macOS、Windows）** 打开「消息」，点击搜索框下方的「桌面卡片」。侧栏收起时，按 `⌘K` 或 `Ctrl+K` 搜索「卡片」，也可以右击菜单栏或托盘图标选择「Muse 桌面卡片」。
+  - 点击小头像只切换卡片里的会话，点击大头像进入主窗口。悬停查看剩余额度、重置时间和节点。卡片默认不置顶，可点图钉置顶。
+  - 点图钉旁的收起按钮，卡片变成置顶头像栏，显示主头像、最多三个副头像和未读角标。拖动顶部短横条移动，滚动或点底部箭头找其他会话，点任意头像展开该会话，并恢复原来的大小和置顶状态。
+  - 网页会话会显示当前话题已加载的文字。展开的卡片在收到回复时更新，也会在可见时定期检查。系统小组件只展示已完成且可识别的回复摘要。网页输入框无法确认时，点大头像进入主窗口回复。
+  - 长消息可滚动阅读。点「3 个选项」只跳转，点具体选项直接回复。语音默认「立即发」，可切到「先确认」核对收件人和文字。需要系统语音识别支持和麦克风权限。
+  - 卡片会在桌面显示会话内容。共享屏幕前可以点 × 关闭，重新点击入口即可打开。退出 AgentMe 时卡片一起关闭。
 - **轻量简洁双主题 UI** 支持亮色和暗色主题。可在顶部独立折叠 **「导航」** 和 **「列表」** 边栏，也可拖拽调整宽度。
 - **左侧平台收纳器**：支持在左侧导航栏点击 **「平台」** 弹出勾选面板，自由决定哪些 AI 平台（Muse、Hark、Hey Momo、Cue、小豆、ChatGPT Dot 及自定义站点）固定在左侧栏，未固定的平台也可在面板中点击直达。
 - **球形剩余额度进度条**：账号卡片、顶部标题栏与右侧详情抽屉均采用 SVG 环形进度条直观展示剩余额度与重置倒计时；悬浮弹出完整额度、额外额度与 Credits 详情卡。
@@ -97,6 +107,24 @@ node scripts/fetch-xray.mjs
 npm run tauri -- dev
 npm run tauri -- build --config src-tauri/tauri.desktop.conf.json
 ```
+
+### Muse 桌面卡片回归
+
+在项目根目录运行 `node scripts/test-muse-card-entry.mjs`，用模拟数据验证主窗口的开启按钮、窄栏布局和命令面板。运行 `node scripts/test-muse-card-interactions.mjs`、`node scripts/test-muse-card-send-mode.mjs` 和 `node scripts/test-muse-card-web.mjs` 检查会话切换、长选项、发送边界、网页多段回复、生成状态和后台刷新。可用 `CHROME_BIN` 指定本机 Chrome 或 Chromium。这些测试不会使用真实账号、录音或发送消息。macOS 的语音权限需在打包后的应用中验证。
+
+### 验证 macOS 小组件
+
+macOS 构建需要 `xcrun`、Swift 编译器和 macOS 14 或更新的 SDK。打包会把扩展放在 `Contents/Helpers/AgentMe Muse.app/Contents/PlugIns/MuseWidget.appex` 下。无窗口的辅助程序负责转发点击和请求系统刷新。开发服务器不会向系统注册扩展。可用以下命令检查数据投影、时间线和安装包。
+
+```bash
+node scripts/test-muse-widget.mjs
+node scripts/test-muse-card-collapse.mjs
+xcrun swiftc -parse-as-library -target "$(uname -m)-apple-macosx14.0" src-tauri/native/muse-widget/Presentation.swift scripts/test-muse-widget.swift -o /tmp/agentme-widget-test
+/tmp/agentme-widget-test
+node scripts/check-muse-widget.mjs "src-tauri/target/release/bundle/macos/AgentMe.app"
+```
+
+通用包检查时在最后一条命令末尾加 `--universal` 并传入对应的应用路径。手工合并架构时分别签名 `mihomo`、`xray`，最后签名外层应用。递归强制重签会清除扩展沙盒权限。可用 `codesign --verify --deep --strict` 递归验证签名。首次试用时从系统组件库添加，分别检查未登录、消息、额度、切换和移除后的行为。
 
 ### 本地性能回归
 

@@ -2672,6 +2672,7 @@ dependencies = [
  "arboard",
  "base64 0.22.1",
  "block2",
+ "cc",
  "futures-util",
  "hmac",
  "if-addrs",

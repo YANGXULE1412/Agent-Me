@@ -21,6 +21,7 @@ import {
   ICON_HISTORY,
   ICON_ME,
   ICON_MORE_DOTS,
+  ICON_MUSE_CARD,
   ICON_NOTEBOOK_SM,
   ICON_PIN,
   ICON_PLUS,
@@ -44,6 +45,8 @@ import {
   renderAppLogoSvg,
 } from "./constants/ui";
 import { renderRailPanel } from "./views/railPanel";
+import { cardPublisher, projectCard } from "./museCard/model";
+import { widgetPublisher } from "./museCard/widget";
 import { bindLocalControls, hasLocalReview, refreshLocalControls } from "./views/localControls";
 import { renderGroupsPanel } from "./views/groupsPanel";
 import { directTeamOrigin, makeTeamDraft, teamChannelIssue, type TeamDraft, type TeamOrigin } from "./utils/teamwork";
@@ -133,6 +136,7 @@ import {
   sanitizeProxyDisplay,
   shouldShowChatTimeDivider,
   supportsAccountProxy,
+  supportsMuseCard,
 } from "./utils/accountHelpers";
 import {
   extractComposerAtMentions,
@@ -189,6 +193,7 @@ import {
   clearUnreadForActiveSelection as clearUnreadForActiveSelectionBase,
   clearUnreadForTarget,
   getUnreadCount,
+  getUnreadVersion,
   incrementUnreadForTarget,
   renderUnreadBadgeHtml,
   totalUnreadCount,
@@ -993,6 +998,33 @@ systemDarkQuery.addEventListener("change", () => {
 });
 
 let snapshot: ManagerSnapshot | null = null;
+let widgetTarget: string | undefined;
+const museCard = cardPublisher(
+  () => snapshot ? projectCard(snapshot, effectiveTheme(),
+    uuid => getUnreadCount(unreadKeyForAccount("muse", uuid)),
+    uuid => getUnreadVersion(unreadKeyForAccount("muse", uuid))) : null,
+  (snapshot) => {
+    const target = widgetTarget;
+    widgetTarget = undefined;
+    return invoke("publish_muse_card", { snapshot: target ? { ...snapshot, widgetTarget: target } : snapshot });
+  },
+);
+const museWidget = widgetPublisher(
+  () => snapshot, invoke, openFromMuseCard, async uuid => {
+    // Pause routine snapshot sends until the native window has expanded and
+    // requested its first snapshot. Otherwise a quota refresh can consume the
+    // target while the folded window is still rejecting history requests.
+    museCard.closed();
+    widgetTarget = uuid;
+    try {
+      await invoke("show_muse_card", { fromWidget: true });
+    } catch {
+      widgetTarget = undefined;
+      museCard.ready();
+      showInlineNotice(t("无法打开 Muse 桌面卡片"));
+    }
+  },
+);
 setSoundSettingsProvider(() => snapshot?.settings ?? null);
 let hoverPrewarmTimer: number | null = null;
 
@@ -3495,6 +3527,10 @@ function renderDesktopMiddleColumn(state: ManagerSnapshot, _provider: ProviderIn
             <div class="wx-quick-action-bar">
               <button id="sync-all-btn" class="wx-quick-action-btn" title="${tHtml("刷新全平台可用额度")}" type="button">${ICON_REFRESH}<span>${tHtml("刷新")}</span></button>
               <button id="open-dashboard-btn" data-alert-count="${alertCount}" class="wx-quick-action-btn ${alertCount > 0 ? "has-alert" : ""}" title="${tHtml("额度与登录态总览看板")}" type="button">${ICON_DASHBOARD}<span>${tHtml("总览")}</span>${alertCount > 0 ? `<span class="wx-icon-alert-dot"></span>` : ""}</button>
+              ${supportsMuseCard(state.platform) ? `
+                <button data-open-muse-card class="wx-quick-action-btn" title="${tHtml("打开 Muse 桌面卡片")}" type="button">
+                  ${ICON_MUSE_CARD}<span>${tHtml("桌面卡片")}</span>
+                </button>` : ""}
             </div>
           `
           : ""
@@ -5263,6 +5299,19 @@ function buildCommandPaletteItems(state: ManagerSnapshot, query: string): Comman
       },
     },
   ];
+  if (supportsMuseCard(state.platform)) {
+    quickActions.unshift({
+      id: "act:muse-card",
+      group: t("快捷操作"),
+      label: t("打开 Muse 桌面卡片"),
+      sub: t("查看消息、额度和重置时间"),
+      searchText: "打开 muse 桌面卡片 小卡片 小组件 open desktop card widget",
+      run: async () => {
+        await setModal({ kind: "none" });
+        await showMuseCard();
+      },
+    });
+  }
   items.push(...quickActions);
 
   const tokens = query
@@ -8994,6 +9043,8 @@ const PRESERVED_INPUT_IDS = new Set([
 function render(): void {
   const root = document.querySelector<HTMLElement>("#app");
   if (!root || !snapshot) return;
+  museCard.refresh();
+  museWidget.refresh();
   if (chatScrollbarDrag?.isConnected && modal.kind === lastRenderedModalKind) {
     const activeKey = snapshot.activeGroupId
       ? `group:${snapshot.activeGroupId}`
@@ -9255,7 +9306,87 @@ function refreshActiveQuotaHover(): void {
   }
 }
 
+async function openAccountSession(targetPid: ProviderId, uuid: string): Promise<void> {
+  const state = snapshot;
+  if (!state) return;
+  if (modal.kind !== "none" || state.conflicts.length > 0) return;
+  clearUnreadForTarget(unreadKeyForAccount(targetPid, uuid));
+  directTopicsOpen = false;
+  if (
+    viewMode === "provider" &&
+    !state.activeGroupId &&
+    state.activeAccount?.providerId === targetPid &&
+    state.activeAccount?.uuid === uuid &&
+    !isMobilePlatform(state.platform)
+  ) {
+    rerenderPreservingScroll();
+    return;
+  }
+  const targetAccount = state.accounts.find(
+    (a) => a.providerId === targetPid && a.uuid === uuid
+  );
+  const alreadyWarm = state.warmAccounts.some(
+    (k) => k.providerId === targetPid && k.uuid === uuid
+  );
+  if (usesNativeDirectStage(targetAccount)) {
+    cueStageError = "";
+  }
+  const ok = await callCommand(
+    "switch_account",
+    { providerId: targetPid, uuid },
+    alreadyWarm || usesNativeDirectStage(targetAccount)
+      ? null
+      : { providerId: targetPid, uuid }
+  );
+  if (ok && isMobilePlatform(state.platform)) {
+    const refreshed = snapshot?.accounts.find(
+      (a) => a.providerId === targetPid && a.uuid === uuid
+    );
+    if (usesNativeDirectStage(refreshed)) {
+      await setModal({ kind: "cue-auth", providerId: targetPid, uuid });
+    }
+  }
+}
+
+async function showMuseCard(): Promise<void> {
+  if (!snapshot || !supportsMuseCard(snapshot.platform)) return;
+  try {
+    await invoke("show_muse_card");
+  } catch {
+    showInlineNotice(t("无法打开 Muse 桌面卡片"));
+  }
+}
+
+async function openFromMuseCard(uuid: string): Promise<void> {
+  if (!snapshot || !supportsMuseCard(snapshot.platform)) return;
+  if (modal.kind !== "none" || snapshot.conflicts.length || busy) {
+    showInlineNotice(t("请先完成主窗口中的操作，再打开会话"));
+    return;
+  }
+  if (railAppsPickerOpen) await setRailAppsPickerOpen(false);
+  if (activeRoutePicker) closeRoutePicker();
+  if (!snapshot.providers.some(p => p.id === "muse" && p.enabled) ||
+      !snapshot.accounts.some(a => a.providerId === "muse" && a.uuid === uuid)) {
+    showInlineNotice(t("这个 Muse 会话已不可用"));
+    museCard.refresh();
+    return;
+  }
+  clearHoverPrewarmTimer();
+  cancelDebouncedSearchRender();
+  directSearchOpen = false;
+  directSearchQuery = "";
+  desktopSearchQuery = "";
+  if (builtinBrowserOpen && !builtinBrowserRunning && !builtinBrowserPaused) closeBuiltinBrowserWorkspace(false);
+  desktopTab = "chats";
+  desktopQuickMenuOpen = false;
+  if (chatPlatformFilter !== "all" && chatPlatformFilter !== "muse") setChatPlatformFilter("muse");
+  await openAccountSession("muse", uuid);
+}
+
 function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
+  document.querySelectorAll("[data-open-muse-card]").forEach(button => {
+    button.addEventListener("click", showMuseCard);
+  });
   document.querySelectorAll<HTMLElement>("[data-muse-network]").forEach(button => {
     button.onclick = event => {
       event.stopPropagation();
@@ -9407,46 +9538,6 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       fileImportPassDraft: "",
       importSummary: null,
     });
-  };
-
-  const openAccountSession = async (targetPid: ProviderId, uuid: string) => {
-    if (modal.kind !== "none" || state.conflicts.length > 0) return;
-    clearUnreadForTarget(unreadKeyForAccount(targetPid, uuid));
-    directTopicsOpen = false;
-    if (
-      viewMode === "provider" &&
-      !state.activeGroupId &&
-      state.activeAccount?.providerId === targetPid &&
-      state.activeAccount?.uuid === uuid &&
-      !isMobilePlatform(state.platform)
-    ) {
-      rerenderPreservingScroll();
-      return;
-    }
-    const targetAccount = state.accounts.find(
-      (a) => a.providerId === targetPid && a.uuid === uuid
-    );
-    const alreadyWarm = state.warmAccounts.some(
-      (k) => k.providerId === targetPid && k.uuid === uuid
-    );
-    if (usesNativeDirectStage(targetAccount)) {
-      cueStageError = "";
-    }
-    const ok = await callCommand(
-      "switch_account",
-      { providerId: targetPid, uuid },
-      alreadyWarm || usesNativeDirectStage(targetAccount)
-        ? null
-        : { providerId: targetPid, uuid }
-    );
-    if (ok && isMobilePlatform(state.platform)) {
-      const refreshed = snapshot?.accounts.find(
-        (a) => a.providerId === targetPid && a.uuid === uuid
-      );
-      if (usesNativeDirectStage(refreshed)) {
-        await setModal({ kind: "cue-auth", providerId: targetPid, uuid });
-      }
-    }
   };
 
   const openExternalDirectSession = async (ext: ExternalAgentRecord) => {
@@ -18933,9 +19024,22 @@ async function bootstrap(): Promise<void> {
   function subscribe<T>(name: string, handler: EventCallback<T>): void {
     subscriptions.push(listen<T>(name, handler));
   }
+  subscribe("muse-card-ready", () => museCard.ready());
+  subscribe("muse-card-closed", () => { widgetTarget = undefined; museCard.closed(); });
+  subscribe("muse-widget-request", () => museWidget.wake());
+  subscribe<{uuid: string; unreadVersion: string}>("muse-card-viewed", ({ payload }) => {
+    if (!payload?.unreadVersion || !snapshot?.accounts.some(a => a.providerId === "muse" && a.uuid === payload.uuid)) return;
+    const key = unreadKeyForAccount("muse", payload.uuid);
+    if (getUnreadVersion(key) === payload.unreadVersion && clearUnreadForTarget(key)) {
+      museCard.refresh();
+      rerenderPreservingScroll();
+    }
+  });
+  subscribe<string>("muse-card-open", ({ payload }) => { void openFromMuseCard(payload); });
   subscribe<ChatStreamDeltaEvent>("chat-stream-delta", (event) => {
     const evt = event.payload;
     if (!snapshot || !applyChatStreamDelta(snapshot, evt)) return;
+    if (evt.kind === "direct" && evt.providerId === "muse") museWidget.refresh();
     if (evt.kind === "direct" && evt.providerId && evt.accountUuid) {
       activeStreamingAccountKeys.set(`${evt.providerId}:${evt.accountUuid}`, Date.now() + 3000);
     }
@@ -18973,6 +19077,10 @@ async function bootstrap(): Promise<void> {
       });
     }
     snapshot.accountErrors = restErrors;
+    if (acc.providerId === "muse") {
+      museCard.refresh();
+      museWidget.refresh();
+    }
     patchRouteStates();
     scheduleMetaPatch(patch);
     if (renamedMuse && (desktopSearchQuery.trim() || musePluginPanelOpen)) scheduleCoalescedRender();
@@ -18996,6 +19104,9 @@ async function bootstrap(): Promise<void> {
       }
     }
     const nextSnapshot = restored;
+    // Also update the card when an editing modal suppresses the main render.
+    museCard.refresh();
+    museWidget.refresh();
     const prevSnapshot = snapshot;
     syncRouteChecks(nextSnapshot);
     if (
@@ -19189,6 +19300,7 @@ async function bootstrap(): Promise<void> {
           rerenderPreservingScroll();
         } else if (p.kind === "direct" && p.providerId && p.accountUuid) {
           incrementUnreadForTarget(unreadKeyForAccount(p.providerId, p.accountUuid));
+          if (p.providerId === "muse") museCard.refresh();
           rerenderPreservingScroll();
         }
       }
@@ -19699,6 +19811,7 @@ async function bootstrap(): Promise<void> {
     }
   }
   document.documentElement.dataset.platform = snapshot.platform;
+  museWidget.start();
   syncAndroidDocumentZoom(clampUiZoomPercent(snapshot.settings.uiZoomPercent));
   applyTheme();
   syncViewModeFromSnapshot(snapshot);

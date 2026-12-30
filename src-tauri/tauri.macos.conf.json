@@ -1,0 +1,13 @@
+{
+  "build": {
+    "beforeBundleCommand": "node scripts/build-muse-widget.mjs"
+  },
+  "bundle": {
+    "macOS": {
+      "signingIdentity": "-",
+      "files": {
+        "Helpers/AgentMe Muse.app": "target/widget/MuseWidgetHost.app"
+      }
+    }
+  }
+}

@@ -5,12 +5,18 @@ use super::*;
 pub(super) struct InitialProxyLoad {
   deadline: Option<std::time::Instant>,
   foreground: bool,
+  // A targeted card load must not cascade into predictive prewarming.
+  card_requested: bool,
   rendering_grace: bool,
   navigation_renewed: bool,
 }
 
 #[cfg(desktop)]
 impl InitialProxyLoad {
+  fn card_background(&self) -> bool {
+    self.card_requested && !self.foreground
+  }
+
   fn arm(&mut self, now: std::time::Instant) {
     self.deadline = Some(now + std::time::Duration::from_secs(30));
   }
@@ -48,6 +54,18 @@ impl InitialProxyLoad {
 mod initial_proxy_load_tests {
   use super::InitialProxyLoad;
   use std::time::{Duration, Instant};
+
+  #[test]
+  fn muse_card_background_ends_only_on_foreground_promotion() {
+    assert!(!InitialProxyLoad::default().card_background());
+    let mut card = InitialProxyLoad { card_requested: true, ..Default::default() };
+    let start = Instant::now();
+    card.arm(start);
+    card.redirected(start);
+    assert!(card.card_background());
+    card.promote(start);
+    assert!(!card.card_background());
+  }
 
   #[test]
   fn first_promotion_restores_budget_once() {
@@ -2064,7 +2082,11 @@ impl SessionManager {
     let main_win = app.get_window("main").ok_or_else(|| "主窗口不存在".to_string())?;
     let (init_pos, init_size, attached_stage_rect) = {
       let locked = self.inner.lock().await;
-      if let Some((lx, ty, rw, wh, scale)) = Self::desktop_stage_rect_locked(&main_win, &locked) {
+      if locked.warm_pool.get(key).is_some_and(|e| e.initial_proxy_load.card_background()) {
+        // Avoid briefly covering the main window before the new native child can be hidden.
+        let (p, s) = Self::initial_hidden_child_rect(&main_win);
+        (p, s, None)
+      } else if let Some((lx, ty, rw, wh, scale)) = Self::desktop_stage_rect_locked(&main_win, &locked) {
         if rw > 1 && wh > 1 {
           (
             Self::initial_account_child_position(lx, ty, rw, scale, cfg!(windows)),
@@ -2311,7 +2333,11 @@ impl SessionManager {
       }
       let spec = resolve_provider(&key.provider_id)
         .ok_or_else(|| "未找到对应的服务配置".to_string())?;
-      let pending_url = locked.pending_open_urls.remove(key);
+      let pending_url = if locked.warm_pool.get(key).is_some_and(|e| e.initial_proxy_load.card_background()) {
+        None
+      } else {
+        locked.pending_open_urls.remove(key)
+      };
       let account = locked
         .store
         .accounts
@@ -3081,6 +3107,7 @@ impl SessionManager {
     }
 
     let current_seq_snap = self.current_seq.load(Ordering::SeqCst);
+    let card_background;
     let (snap_opt, start_watcher, probe_notify_opt, wake_params, need_bg_probe) = {
       let mut locked = self.inner.lock().await;
       if !locked.conflicts.is_empty() || locked.store.profile_cleanup_pending(&key) {
@@ -3132,6 +3159,8 @@ impl SessionManager {
           return;
         }
         wv_label = entry.webview_label.clone();
+        card_background = entry.initial_proxy_load.card_background() && !is_foreground_waiting
+          && entry.last_used_ms == 0;
         entry.paint_ready = paint_ok;
         entry.input_ready = input_ok;
         entry.paint_ready_flag.store(paint_ok, Ordering::SeqCst);
@@ -3235,6 +3264,7 @@ impl SessionManager {
       self.emit_snapshot(app, &snap);
     }
 
+    if card_background { return; }
     let mgr_next = Arc::clone(self);
     let app_next = app.clone();
     tauri::async_runtime::spawn(async move {
@@ -3347,17 +3377,23 @@ impl SessionManager {
     account: AccountRecord,
     mode: PrewarmMode,
   ) -> Result<(), String> {
-    let allow_evict_for_group = mode != PrewarmMode::Background;
+    let card_requested = mode == PrewarmMode::MuseCard;
+    let allow_evict_for_group = matches!(mode, PrewarmMode::KeepReady | PrewarmMode::GroupChat);
     let ignore_memory_pressure = mode == PrewarmMode::GroupChat;
     let key = AccountKey {
-      provider_id: account.provider_id,
+      provider_id: account.provider_id.clone(),
       uuid: account.uuid.clone(),
     };
     let (app_data_dir, initial_keep_ready_gen, was_keep_ready) = {
       let mut locked = self.inner.lock().await;
       if locked.warm_pool.contains_key(&key) {
+        if card_requested { return Ok(()); }
         locked.keep_ready_waiting_reasons.remove(&key);
         locked.keep_ready_errors.remove(&key);
+        return Ok(());
+      }
+      #[cfg(any(target_os = "macos", windows))]
+      if card_requested && !self.can_prewarm_muse_card_locked(&locked, &key, &account) {
         return Ok(());
       }
       if locked.store.profile_cleanup_pending(&key) {
@@ -3445,6 +3481,10 @@ impl SessionManager {
 
     {
       let mut locked = self.inner.lock().await;
+      #[cfg(any(target_os = "macos", windows))]
+      if card_requested && !self.can_prewarm_muse_card_locked(&locked, &key, &account) {
+        return Ok(());
+      }
       let max_warm = if ignore_memory_pressure {
         Self::effective_max_warm_views(&locked.store.settings)
       } else {
@@ -3486,7 +3526,7 @@ impl SessionManager {
           input_ready_flag: Arc::new(AtomicBool::new(false)),
           staged_painted: false,
           navigation_reached: false,
-          initial_proxy_load: Default::default(),
+          initial_proxy_load: InitialProxyLoad { card_requested, ..Default::default() },
           load_gen: Arc::clone(&load_gen),
           last_url: None,
           captured_identity_hint: None,
@@ -3540,7 +3580,7 @@ impl SessionManager {
       };
       if let Some((discarded, snap)) = snap_opt {
         self.emit_snapshot(app, &snap);
-        self.schedule_retry_waiting_keep_ready_accounts(app);
+        if !card_requested { self.schedule_retry_waiting_keep_ready_accounts(app); }
         if discarded {
           return Err(err);
         }

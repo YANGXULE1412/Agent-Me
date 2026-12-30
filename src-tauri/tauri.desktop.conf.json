@@ -1,6 +1,9 @@
 {
   "bundle": {
     "externalBin": ["binaries/mihomo", "binaries/xray"],
-    "resources": ["notices/mihomo.txt"]
+    "resources": {
+      "notices/mihomo.txt": "notices/mihomo.txt",
+      "../public/notices/country-flag-icons.txt": "notices/country-flag-icons.txt"
+    }
   }
 }
