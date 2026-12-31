@@ -31,8 +31,8 @@ mod updater;
 
 use platform::ProxyTestResult;
 use session_manager::{
-  CachedMediaPayload, ImportSyncBundleResponse, ManagerSnapshot, ScanQrResult, SessionManager,
-  APP_TITLE,
+  AccountHealthCheckReport, CachedMediaPayload, DesktopMemorySummary, ImportSyncBundleResponse,
+  ManagerSnapshot, ScanQrResult, SessionManager, APP_TITLE,
 };
 use singbox_sidecar::{LocalClashControllerInfo, LocalClashDiscoveryResult};
 use site_adapters::SiteAdaptersSnapshot;
@@ -1758,6 +1758,61 @@ async fn clear_account_data(
     return Err("仅账号管理页可以清理账号缓存".to_string());
   }
   mgr.clear_account_data(&app, &provider_id, &uuid).await
+}
+
+#[tauri::command]
+async fn cancel_group_message(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  group_id: String,
+  message_id: Option<String>,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以停止群聊生成".to_string());
+  }
+  mgr
+    .cancel_group_turn(&app, &group_id, message_id.as_deref())
+    .await
+}
+
+#[tauri::command]
+async fn run_account_health_check(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  provider_id: String,
+  uuid: String,
+) -> Result<AccountHealthCheckReport, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以执行账号体检".to_string());
+  }
+  mgr
+    .run_account_health_check(&app, &provider_id, &uuid)
+    .await
+}
+
+#[tauri::command]
+async fn get_desktop_memory_summary(
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+) -> Result<DesktopMemorySummary, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以查看内存状态".to_string());
+  }
+  Ok(mgr.get_desktop_memory_summary().await)
+}
+
+#[tauri::command]
+async fn release_idle_desktop_webviews(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+) -> Result<DesktopMemorySummary, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以释放空闲页面".to_string());
+  }
+  Ok(mgr.release_idle_desktop_webviews(&app).await)
 }
 
 #[tauri::command]
@@ -4100,6 +4155,10 @@ pub fn run() {
       trigger_quota_sync,
       update_app_settings,
       get_custom_reply_sound_data_url,
+      cancel_group_message,
+      run_account_health_check,
+      get_desktop_memory_summary,
+      release_idle_desktop_webviews,
       test_reply_notification,
       switch_direct_chat_topic,
       delete_direct_chat_topic,

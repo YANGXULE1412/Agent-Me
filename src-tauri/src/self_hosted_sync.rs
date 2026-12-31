@@ -10,6 +10,7 @@ use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
@@ -21,6 +22,119 @@ use tokio_tungstenite::tungstenite::Message;
 use url::Url;
 
 const EVENT_SCOPE_DEFAULT: &str = "diehao-self-hosted-v1";
+const OUTBOX_FILENAME: &str = "self_hosted_outbox.json";
+const MAX_OUTBOX_EVENTS: usize = 200;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingOutboxEvent {
+  pub event_id: String,
+  pub kind: String,
+  pub entity_id: String,
+  pub payload: SyncEventPayload,
+  pub created_at_ms: u64,
+}
+
+fn load_outbox_file(path: &Path) -> Vec<PendingOutboxEvent> {
+  let Ok(raw) = std::fs::read_to_string(path) else {
+    return Vec::new();
+  };
+  serde_json::from_str::<Vec<PendingOutboxEvent>>(&raw).unwrap_or_default()
+}
+
+fn save_outbox_file(path: &Path, items: &[PendingOutboxEvent]) -> Result<(), String> {
+  if items.is_empty() {
+    match std::fs::remove_file(path) {
+      Ok(()) => return Ok(()),
+      Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+      Err(err) => return Err(format!("清理离线同步队列失败: {err}")),
+    }
+  }
+  if let Some(parent) = path.parent() {
+    std::fs::create_dir_all(parent).map_err(|e| format!("创建同步目录失败: {e}"))?;
+  }
+  let tmp = path.with_file_name(format!(
+    ".{OUTBOX_FILENAME}.tmp.{}",
+    uuid::Uuid::new_v4().simple()
+  ));
+  let bytes = serde_json::to_vec(items).map_err(|e| format!("序列化离线同步队列失败: {e}"))?;
+  if let Err(err) = std::fs::write(&tmp, bytes) {
+    let _ = std::fs::remove_file(&tmp);
+    return Err(format!("写入离线同步队列失败: {err}"));
+  }
+  if let Err(err) = std::fs::rename(&tmp, path) {
+    #[cfg(windows)]
+    {
+      let _ = err;
+      let _ = std::fs::remove_file(path);
+      if let Err(retry_err) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("提交离线同步队列失败: {retry_err}"));
+      }
+      return Ok(());
+    }
+    #[cfg(not(windows))]
+    {
+      let _ = std::fs::remove_file(&tmp);
+      return Err(format!("提交离线同步队列失败: {err}"));
+    }
+  }
+  Ok(())
+}
+
+fn enqueue_outbox_at(path: &Path, event: PendingOutboxEvent) -> Result<usize, String> {
+  let mut items = load_outbox_file(path);
+  if items.iter().any(|existing| existing.event_id == event.event_id) {
+    return Ok(items.len());
+  }
+  if matches!(event.kind.as_str(), "note_upsert" | "group_upsert") {
+    items.retain(|existing| !(existing.kind == event.kind && existing.entity_id == event.entity_id));
+  }
+  items.push(event);
+  if items.len() > MAX_OUTBOX_EVENTS {
+    let excess = items.len() - MAX_OUTBOX_EVENTS;
+    items.drain(..excess);
+  }
+  save_outbox_file(path, &items)?;
+  Ok(items.len())
+}
+
+async fn drain_outbox_with<F, Fut>(
+  path: &Path,
+  outbox_lock: &StdMutex<()>,
+  mut send_event: F,
+) -> (usize, u64)
+where
+  F: FnMut(PendingOutboxEvent) -> Fut,
+  Fut: std::future::Future<Output = Result<u64, String>>,
+{
+  let snapshot = {
+    let _guard = outbox_lock.lock().unwrap_or_else(|e| e.into_inner());
+    load_outbox_file(path)
+  };
+  if snapshot.is_empty() {
+    return (0, 0);
+  }
+  let mut sent_ids: Vec<String> = Vec::new();
+  let mut max_seq = 0u64;
+  for ev in snapshot {
+    let ev_id = ev.event_id.clone();
+    match send_event(ev).await {
+      Ok(seq) => {
+        max_seq = max_seq.max(seq);
+        sent_ids.push(ev_id);
+      }
+      Err(_) => break,
+    }
+  }
+  if !sent_ids.is_empty() {
+    let _guard = outbox_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let mut current = load_outbox_file(path);
+    current.retain(|e| !sent_ids.iter().any(|id| id == &e.event_id));
+    let _ = save_outbox_file(path, &current);
+  }
+  (sent_ids.len(), max_seq)
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -639,6 +753,8 @@ pub struct SelfHostedRealtimeRuntime {
   stop_tx: watch::Sender<u64>,
   generation: AtomicU64,
   status: StdMutex<SelfHostedSyncStatus>,
+  outbox_path: StdMutex<Option<PathBuf>>,
+  outbox_lock: StdMutex<()>,
 }
 
 impl SelfHostedRealtimeRuntime {
@@ -648,7 +764,63 @@ impl SelfHostedRealtimeRuntime {
       stop_tx,
       generation: AtomicU64::new(0),
       status: StdMutex::new(SelfHostedSyncStatus::default()),
+      outbox_path: StdMutex::new(None),
+      outbox_lock: StdMutex::new(()),
     })
+  }
+
+  pub fn set_outbox_dir(&self, app_data_dir: &Path) {
+    if let Ok(mut guard) = self.outbox_path.lock() {
+      *guard = Some(app_data_dir.join(OUTBOX_FILENAME));
+    }
+  }
+
+  fn resolved_outbox_path(&self) -> Option<PathBuf> {
+    self.outbox_path.lock().ok().and_then(|g| g.clone())
+  }
+
+  pub fn enqueue_outbox_event(&self, event: PendingOutboxEvent) {
+    let Some(path) = self.resolved_outbox_path() else {
+      return;
+    };
+    let _guard = self.outbox_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let _ = enqueue_outbox_at(&path, event);
+  }
+
+  pub async fn drain_outbox(
+    &self,
+    app: &AppHandle,
+    base_url: &str,
+    token: &str,
+    passphrase: &str,
+  ) -> usize {
+    let Some(path) = self.resolved_outbox_path() else {
+      return 0;
+    };
+    let (drained, max_seq) = drain_outbox_with(&path, &self.outbox_lock, |ev| {
+      let app_c = app.clone();
+      let url_c = base_url.to_string();
+      let tok_c = token.to_string();
+      let pass_c = passphrase.to_string();
+      async move {
+        push_single_event(
+          &app_c,
+          &url_c,
+          &tok_c,
+          &pass_c,
+          &ev.event_id,
+          &ev.kind,
+          &ev.entity_id,
+          &ev.payload,
+        )
+        .await
+      }
+    })
+    .await;
+    if max_seq > 0 {
+      self.advance_seq(max_seq);
+    }
+    drained
   }
 
   pub fn status(&self) -> SelfHostedSyncStatus {
@@ -734,6 +906,8 @@ impl SelfHostedRealtimeRuntime {
     let local_device_id = cfg.sync_device_id.clone();
 
     tauri::async_runtime::spawn(async move {
+      let data_dir = mgr.app_data_dir_path().await;
+      rt.set_outbox_dir(&data_dir);
       let mut backoff_secs = 2u64;
       loop {
         if rt.generation.load(Ordering::SeqCst) != next_gen {
@@ -744,6 +918,9 @@ impl SelfHostedRealtimeRuntime {
           st.connected = false;
         });
 
+        let _ = rt
+          .drain_outbox(&app, &cfg.url, &cfg.auth_token, &cfg.sync_passphrase)
+          .await;
         let _ = mgr.self_hosted_sync_pull_events_internal(&app).await;
 
         let mut req = match ws_url.as_str().into_client_request() {
@@ -803,6 +980,9 @@ impl SelfHostedRealtimeRuntime {
           st.connected = true;
           st.last_error = None;
         });
+        let _ = rt
+          .drain_outbox(&app, &cfg.url, &cfg.auth_token, &cfg.sync_passphrase)
+          .await;
         mgr.emit_current_snapshot(&app).await;
 
         let (mut ws_tx, mut ws_rx) = ws_stream.split();
@@ -982,5 +1162,84 @@ mod tests {
       crate::sync_bundle::decrypt_sync_blob_envelope(&env1, "wrong-pass", EVENT_SCOPE_DEFAULT)
         .is_err()
     );
+  }
+
+  #[tokio::test]
+  async fn outbox_persists_coalesces_and_drains_in_fifo_order() {
+    let tmp_dir = std::env::temp_dir().join(format!(
+      "maam_outbox_test_{}",
+      uuid::Uuid::new_v4().hyphenated()
+    ));
+    let path = tmp_dir.join(OUTBOX_FILENAME);
+    let lock = StdMutex::new(());
+    let make_note_ev = |eid: &str, note_id: &str, body: &str, ts: u64| PendingOutboxEvent {
+      event_id: eid.to_string(),
+      kind: "note_upsert".to_string(),
+      entity_id: note_id.to_string(),
+      payload: SyncEventPayload::NoteUpsert {
+        note: NoteRecord {
+          id: note_id.to_string(),
+          title: "Offline Note".to_string(),
+          content: body.to_string(),
+          tags: Vec::new(),
+          pinned: false,
+          source_label: None,
+          created_at_ms: 100,
+          updated_at_ms: ts,
+        },
+      },
+      created_at_ms: ts,
+    };
+
+    assert_eq!(
+      enqueue_outbox_at(&path, make_note_ev("e1", "n1", "v1", 1000)).unwrap(),
+      1
+    );
+    // Duplicate event_id is ignored
+    assert_eq!(
+      enqueue_outbox_at(&path, make_note_ev("e1", "n1", "v1", 1000)).unwrap(),
+      1
+    );
+    // Newer note_upsert for same entity coalesces old one
+    assert_eq!(
+      enqueue_outbox_at(&path, make_note_ev("e2", "n1", "v2", 2000)).unwrap(),
+      1
+    );
+    assert_eq!(
+      enqueue_outbox_at(&path, make_note_ev("e3", "n2", "second", 3000)).unwrap(),
+      2
+    );
+    let loaded = load_outbox_file(&path);
+    assert_eq!(loaded.len(), 2);
+    assert_eq!(loaded[0].event_id, "e2");
+    assert_eq!(loaded[1].event_id, "e3");
+
+    // Partial drain: first succeeds, second fails -> second stays persisted
+    let mut attempts = 0usize;
+    let (drained, seq) = drain_outbox_with(&path, &lock, |ev| {
+      attempts += 1;
+      let should_ok = ev.event_id == "e2";
+      async move {
+        if should_ok {
+          Ok(42)
+        } else {
+          Err("offline".to_string())
+        }
+      }
+    })
+    .await;
+    assert_eq!(drained, 1);
+    assert_eq!(seq, 42);
+    assert_eq!(attempts, 2);
+    let remaining = load_outbox_file(&path);
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].event_id, "e3");
+
+    // Full drain removes file
+    let (drained2, seq2) = drain_outbox_with(&path, &lock, |_| async { Ok(43) }).await;
+    assert_eq!(drained2, 1);
+    assert_eq!(seq2, 43);
+    assert!(!path.exists());
+    let _ = std::fs::remove_dir_all(&tmp_dir);
   }
 }

@@ -171,6 +171,10 @@ const APP_COMMANDS: &[&str] = &[
   "run_scheduled_task_now",
   "get_account_usage_metrics",
   "get_custom_reply_sound_data_url",
+  "cancel_group_message",
+  "run_account_health_check",
+  "get_desktop_memory_summary",
+  "release_idle_desktop_webviews",
 ];
 
 fn main() {

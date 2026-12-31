@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-release-idle-desktop-webviews"
+description = "Enables the release_idle_desktop_webviews command without any pre-configured scope."
+commands.allow = ["release_idle_desktop_webviews"]
+
+[[permission]]
+identifier = "deny-release-idle-desktop-webviews"
+description = "Denies the release_idle_desktop_webviews command without any pre-configured scope."
+commands.deny = ["release_idle_desktop_webviews"]

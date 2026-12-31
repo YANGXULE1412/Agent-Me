@@ -68,7 +68,7 @@ jobs:
         with:
           workspaces: ./src-tauri -> target
           shared-key: ${{ matrix.cache_key }}
-          save-if: ${{ github.ref_type == 'branch' }}
+          save-if: ${{ github.ref_type == 'tag' || github.ref_name == 'main' }}
       - run: npm ci
       - name: Fetch and verify Mihomo sidecar binary
         run: node scripts/fetch-mihomo.mjs --targets ${{ matrix.target }}
@@ -100,7 +100,7 @@ jobs:
       inputs.platforms == 'all' ||
       inputs.platforms == 'desktop' ||
       inputs.platforms == 'macos'
-    runs-on: macos-15
+    runs-on: macos-14
     timeout-minutes: 20
     steps:
       - uses: actions/download-artifact@v7
@@ -229,7 +229,7 @@ jobs:
         with:
           workspaces: ./src-tauri -> target
           shared-key: windows-x64
-          save-if: ${{ github.ref_type == 'branch' }}
+          save-if: ${{ github.ref_type == 'tag' || github.ref_name == 'main' }}
       - run: npm ci
       - name: Fetch and verify Mihomo sidecar binary
         run: node scripts/fetch-mihomo.mjs --targets x86_64-pc-windows-msvc
@@ -292,7 +292,7 @@ jobs:
         with:
           workspaces: ./src-tauri -> target
           shared-key: android-arm64
-          save-if: ${{ github.ref_type == 'branch' }}
+          save-if: ${{ github.ref_type == 'tag' || github.ref_name == 'main' }}
       - run: npm ci
       - run: npm run tauri -- android init --ci --skip-targets-install
       - run: node scripts/sync-android-resources.mjs
@@ -396,7 +396,7 @@ jobs:
         with:
           workspaces: ./src-tauri -> target
           shared-key: ios-arm64
-          save-if: ${{ github.ref_type == 'branch' }}
+          save-if: ${{ github.ref_type == 'tag' || github.ref_name == 'main' }}
       - name: Ensure iOS CLI dependencies
         run: |
           for pkg in xcodegen libimobiledevice cocoapods; do

@@ -542,19 +542,13 @@ impl SessionManager {
         }
       }
 
+      let note_sync_baseline_ms = locked.store.settings.webdav.last_sync_at_ms;
       for incoming_note in payload.notes {
-        if incoming_note.id.trim().is_empty()
-          || (incoming_note.title.trim().is_empty() && incoming_note.content.trim().is_empty())
-        {
-          continue;
-        }
-        if let Some(existing) = locked.store.notes.iter_mut().find(|n| n.id == incoming_note.id) {
-          if incoming_note.updated_at_ms > existing.updated_at_ms {
-            *existing = incoming_note;
-          }
-        } else {
-          locked.store.notes.push(incoming_note);
-        }
+        Self::merge_note_with_conflict_copy(
+          &mut locked.store.notes,
+          incoming_note,
+          note_sync_baseline_ms,
+        );
       }
       locked.store.notes.sort_by(|a, b| {
         b.pinned
@@ -3019,6 +3013,9 @@ impl SessionManager {
     }
     let app_clone = app.clone();
     let rt_clone = Arc::clone(rt);
+    if let Some(ref data_dir) = app_data_dir {
+      rt_clone.set_outbox_dir(data_dir);
+    }
     let url = cfg.url.clone();
     let token = cfg.auth_token.clone();
     let passphrase = cfg.sync_passphrase.clone();
@@ -3060,7 +3057,7 @@ impl SessionManager {
           _ => {}
         }
       }
-      if let Ok(latest_seq) = crate::self_hosted_sync::push_single_event(
+      match crate::self_hosted_sync::push_single_event(
         &app_clone,
         &url,
         &token,
@@ -3072,9 +3069,87 @@ impl SessionManager {
       )
       .await
       {
-        rt_clone.advance_seq(latest_seq);
+        Ok(latest_seq) => {
+          rt_clone.advance_seq(latest_seq);
+        }
+        Err(_) => {
+          rt_clone.enqueue_outbox_event(crate::self_hosted_sync::PendingOutboxEvent {
+            event_id,
+            kind: kind.to_string(),
+            entity_id,
+            payload,
+            created_at_ms: now_ms(),
+          });
+        }
       }
     });
+  }
+
+  pub(crate) async fn app_data_dir_path(&self) -> PathBuf {
+    self.inner.lock().await.app_data_dir.clone()
+  }
+
+  pub(super) fn merge_note_with_conflict_copy(
+    notes: &mut Vec<NoteRecord>,
+    incoming: NoteRecord,
+    last_sync_at_ms: u64,
+  ) -> bool {
+    if incoming.id.trim().is_empty()
+      || (incoming.title.trim().is_empty() && incoming.content.trim().is_empty())
+    {
+      return false;
+    }
+    let Some(existing_idx) = notes.iter().position(|n| n.id == incoming.id) else {
+      notes.push(incoming);
+      return true;
+    };
+    let existing = notes[existing_idx].clone();
+    let content_diverged = existing.title.trim() != incoming.title.trim()
+      || existing.content.trim() != incoming.content.trim();
+    let concurrent_edit = if last_sync_at_ms > 0 {
+      existing.updated_at_ms > last_sync_at_ms && incoming.updated_at_ms > last_sync_at_ms
+    } else {
+      existing.updated_at_ms > 0
+        && incoming.updated_at_ms > 0
+        && existing.updated_at_ms.abs_diff(incoming.updated_at_ms) <= 10 * 60 * 1000
+    };
+
+    if content_diverged && concurrent_edit {
+      let (winner, loser) = if incoming.updated_at_ms >= existing.updated_at_ms {
+        (incoming, existing)
+      } else {
+        (existing, incoming)
+      };
+      notes[existing_idx] = winner;
+      let base_title = loser.title.trim();
+      let conflict_title = if base_title.ends_with("(冲突副本)") {
+        base_title.to_string()
+      } else if base_title.is_empty() {
+        "未命名笔记 (冲突副本)".to_string()
+      } else {
+        format!("{base_title} (冲突副本)")
+      };
+      let duplicate_exists = notes.iter().any(|n| {
+        n.title.trim() == conflict_title && n.content.trim() == loser.content.trim()
+      });
+      if !duplicate_exists {
+        let mut copy = loser;
+        copy.id = Uuid::new_v4().hyphenated().to_string();
+        copy.title = conflict_title;
+        copy.pinned = false;
+        notes.push(copy);
+      }
+      return true;
+    }
+
+    if incoming.updated_at_ms > existing.updated_at_ms
+      || (incoming.updated_at_ms == existing.updated_at_ms
+        && (existing.pinned != incoming.pinned || existing.tags != incoming.tags))
+    {
+      notes[existing_idx] = incoming;
+      return true;
+    }
+    false
   }
 
   pub(crate) async fn enqueue_group_upsert_by_id(&self, app: &AppHandle, group_id: &str) {
@@ -3374,16 +3449,12 @@ impl SessionManager {
             }
           }
           crate::self_hosted_sync::SyncEventPayload::NoteUpsert { note } => {
-            if note.id.trim().is_empty() {
-              continue;
-            }
-            if let Some(existing) = locked.store.notes.iter_mut().find(|n| n.id == note.id) {
-              if note.updated_at_ms >= existing.updated_at_ms {
-                *existing = note;
-                changed = true;
-              }
-            } else {
-              locked.store.notes.push(note);
+            let note_sync_baseline_ms = locked.store.settings.webdav.last_sync_at_ms;
+            if Self::merge_note_with_conflict_copy(
+              &mut locked.store.notes,
+              note,
+              note_sync_baseline_ms,
+            ) {
               changed = true;
             }
             locked.store.notes.sort_by(|a, b| {
@@ -3522,6 +3593,30 @@ impl SessionManager {
     app: &AppHandle,
   ) -> Result<usize, String> {
     let mut total_applied = 0usize;
+    {
+      let (data_dir, url, token, passphrase, ready) = {
+        let locked = self.inner.lock().await;
+        let w = &locked.store.settings.webdav;
+        let ready = w.provider == CloudSyncProvider::SelfHosted
+          && !w.url.trim().is_empty()
+          && !w.auth_token.trim().is_empty()
+          && w.sync_passphrase.trim().chars().count() >= 4;
+        (
+          locked.app_data_dir.clone(),
+          w.url.clone(),
+          w.auth_token.clone(),
+          w.sync_passphrase.clone(),
+          ready,
+        )
+      };
+      self.self_hosted_rt.set_outbox_dir(&data_dir);
+      if ready {
+        let _ = self
+          .self_hosted_rt
+          .drain_outbox(app, &url, &token, &passphrase)
+          .await;
+      }
+    }
     for _ in 0..20 {
       let (url, token, cursor) = {
         let locked = self.inner.lock().await;
@@ -3761,4 +3856,72 @@ impl SessionManager {
     Ok(snap)
   }
 
+}
+
+#[cfg(test)]
+mod note_conflict_merge_tests {
+  use super::*;
+
+  fn make_note(id: &str, title: &str, content: &str, updated_at_ms: u64) -> NoteRecord {
+    NoteRecord {
+      id: id.to_string(),
+      title: title.to_string(),
+      content: content.to_string(),
+      tags: Vec::new(),
+      pinned: true,
+      source_label: None,
+      created_at_ms: 500,
+      updated_at_ms,
+    }
+  }
+
+  #[test]
+  fn clean_fast_forward_does_not_create_conflict_copy() {
+    let mut notes = vec![make_note("n1", "Plan", "v1", 1000)];
+    let changed = SessionManager::merge_note_with_conflict_copy(
+      &mut notes,
+      make_note("n1", "Plan", "v2", 2000),
+      1500,
+    );
+    assert!(changed);
+    assert_eq!(notes.len(), 1);
+    assert_eq!(notes[0].content, "v2");
+  }
+
+  #[test]
+  fn concurrent_edits_preserve_newer_and_deduplicate_conflict_copy() {
+    let mut notes = vec![make_note("n1", "Plan", "local edit", 2000)];
+    let incoming = make_note("n1", "Plan", "remote edit", 2500);
+    assert!(SessionManager::merge_note_with_conflict_copy(
+      &mut notes,
+      incoming.clone(),
+      1500
+    ));
+    assert_eq!(notes.len(), 2);
+    assert_eq!(notes[0].id, "n1");
+    assert_eq!(notes[0].content, "remote edit");
+    assert_ne!(notes[1].id, "n1");
+    assert_eq!(notes[1].title, "Plan (冲突副本)");
+    assert_eq!(notes[1].content, "local edit");
+    assert!(!notes[1].pinned);
+
+    // Re-pulling the same remote note must not duplicate the conflict copy
+    let _ = SessionManager::merge_note_with_conflict_copy(&mut notes, incoming, 1500);
+    assert_eq!(notes.len(), 2);
+  }
+
+  #[test]
+  fn concurrent_edit_where_local_is_newer_preserves_remote_as_conflict_copy() {
+    let mut notes = vec![make_note("n1", "Spec", "local newer", 3000)];
+    let incoming = make_note("n1", "Spec", "remote older", 2200);
+    assert!(SessionManager::merge_note_with_conflict_copy(
+      &mut notes,
+      incoming,
+      1500
+    ));
+    assert_eq!(notes.len(), 2);
+    assert_eq!(notes[0].content, "local newer");
+    assert_eq!(notes[1].title, "Spec (冲突副本)");
+    assert_eq!(notes[1].content, "remote older");
+  }
 }

@@ -2,7 +2,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { probePoolNodes } from "./utils/proxyPoolProbe";
 import { listen, type EventCallback } from "@tauri-apps/api/event";
-import { ensureLanguageLoaded, escapeHtml, getLanguage, setLanguage, t, tBackend, tHtml } from "./i18n";
+import { ensureLocaleLoaded, escapeHtml, getLanguage, setLanguage, t, tBackend, tHtml } from "./i18n";
 
 import "./styles.css";
 import {
@@ -144,6 +144,7 @@ import {
   highlightSearchMatchesInHtml,
   isAsciiWordChar,
   memberProviderTag,
+  renderCollapsibleAssistantMarkdown,
   renderMessageTextWithMentions,
   stripNoteActionBlocksForDisplay,
 } from "./utils/markdown";
@@ -199,6 +200,7 @@ import {
   unreadKeyForGroup,
 } from "./utils/unread";
 import type {
+  AccountHealthCheckReport,
   AccountKey,
   AccountMetaPatchEvent,
   AccountRecord,
@@ -212,7 +214,9 @@ import type {
   BuiltinBrowserTabInfo,
   ChatStreamDeltaEvent,
   CueDirectChatRecord,
+  DesktopMemorySummary,
   DirectChatTopic,
+  HealthCheckSuggestedAction,
   DirectUploadAttachment,
   DownloadNoticeEvent,
   ExternalAgentKind,
@@ -833,6 +837,18 @@ let groupSearchQuery = "";
 const MAX_CHAT_VIEW_STATE_ENTRIES = 80;
 const CHAT_WINDOW_PAGE_SIZE = 40;
 const chatRenderLimitByKey = new Map<string, number>();
+function ensureMessageInRenderWindow(
+  key: string,
+  messages: readonly { id: string }[],
+  targetMsgId: string
+): void {
+  const idx = messages.findIndex((m) => m.id === targetMsgId);
+  if (idx < 0) return;
+  const needed = messages.length - idx + 8;
+  if (needed > getChatRenderLimit(key, messages)) {
+    setChatRenderLimit(key, needed);
+  }
+}
 function capMapSize<K, V>(map: Map<K, V>, maxEntries = MAX_CHAT_VIEW_STATE_ENTRIES): void {
   while (map.size > maxEntries) {
     const oldest = map.keys().next().value;
@@ -1018,6 +1034,7 @@ let latestModalOpeners: {
   openSettings: (tab?: SettingsTab, force?: boolean) => Promise<void>;
   openPromptTemplates: (force?: boolean) => Promise<void>;
   openBuiltinBrowser: () => Promise<void>;
+  openSync: () => Promise<void>;
 } | null = null;
 
 const BB_WIDTH_STORAGE_KEY = "maam_bb_width_pct_v1";
@@ -1933,6 +1950,364 @@ type SidebarSwitchTarget =
   | { kind: "group"; groupId: string }
   | { kind: "external"; providerId: ProviderId; uuid: string };
 let desktopVisibleSidebarTargets: SidebarSwitchTarget[] = [];
+
+// ====== Wave 2: Lazy Platform CSS, Lazy Modules, Artifacts, Health Check, Memory, Compare ======
+let loadedPlatformCssKind: "desktop" | "mobile" | null = null;
+let loadingPlatformCssPromise: Promise<void> | null = null;
+async function ensurePlatformStylesLoaded(platform: string | undefined): Promise<void> {
+  const targetKind: "desktop" | "mobile" =
+    platform === "android" || platform === "ios" || platform === "mobile"
+      ? "mobile"
+      : "desktop";
+  if (loadedPlatformCssKind === targetKind) return;
+  const p =
+    targetKind === "mobile"
+      ? import("./styles/mobile-wx.css").then(() => {
+          loadedPlatformCssKind = "mobile";
+        })
+      : import("./styles/desktop-wx.css").then(() => {
+          loadedPlatformCssKind = "desktop";
+        });
+  loadingPlatformCssPromise = p;
+  await p;
+  if (loadingPlatformCssPromise === p) loadingPlatformCssPromise = null;
+}
+
+const expandedMessageIds = new Set<string>();
+const groupCompareModeByGroup = new Map<string, boolean>();
+const collapsedCompareCardIds = new Set<string>();
+
+let loadedHealthCheckModal: typeof import("./views/healthCheckModal") | null = null;
+let loadedGlobalSearch: typeof import("./views/globalSearch") | null = null;
+let loadingGlobalSearchPromise: Promise<typeof import("./views/globalSearch")> | null = null;
+function ensureGlobalSearchLoaded(): Promise<typeof import("./views/globalSearch")> {
+  if (loadedGlobalSearch) return Promise.resolve(loadedGlobalSearch);
+  if (!loadingGlobalSearchPromise) {
+    loadingGlobalSearchPromise = import("./views/globalSearch").then((mod) => {
+      loadedGlobalSearch = mod;
+      return mod;
+    });
+  }
+  return loadingGlobalSearchPromise;
+}
+
+type HealthCheckOverlayState = {
+  providerId: ProviderId;
+  uuid: string;
+  running: boolean;
+  report: AccountHealthCheckReport | null;
+  error: string | null;
+};
+let healthCheckOverlay: HealthCheckOverlayState | null = null;
+let desktopMemorySummary: DesktopMemorySummary | null = null;
+let desktopMemoryReleasing = false;
+
+async function refreshDesktopMemorySummary(): Promise<void> {
+  if (!snapshot || isMobilePlatform(snapshot.platform)) return;
+  try {
+    desktopMemorySummary = await invoke<DesktopMemorySummary>("get_desktop_memory_summary");
+    if (modal.kind === "settings" || modal.kind === "dashboard") {
+      rerenderPreservingScroll();
+    }
+  } catch {
+  }
+}
+
+async function releaseIdleDesktopWebviewsAction(): Promise<void> {
+  if (!snapshot || isMobilePlatform(snapshot.platform) || desktopMemoryReleasing) return;
+  desktopMemoryReleasing = true;
+  rerenderPreservingScroll();
+  try {
+    const res = await invoke<DesktopMemorySummary>("release_idle_desktop_webviews");
+    desktopMemorySummary = res;
+    showInlineNotice(
+      res.releasedCount > 0
+        ? t("已释放 {0} 个闲置网页视图", res.releasedCount)
+        : t("当前暂无可释放的闲置网页视图")
+    );
+  } catch (err) {
+    showInlineNotice(tBackend(String(err)));
+  } finally {
+    desktopMemoryReleasing = false;
+    rerenderPreservingScroll();
+  }
+}
+
+async function openHealthCheckModal(providerId: ProviderId, uuid: string): Promise<void> {
+  if (!snapshot) return;
+  if (modal.kind !== "none") {
+    await setModal({ kind: "none" });
+  }
+  healthCheckOverlay = {
+    providerId,
+    uuid,
+    running: true,
+    report: null,
+    error: null,
+  };
+  if (!isMobilePlatform(snapshot.platform)) {
+    try {
+      await invoke("set_modal_active", { active: true });
+    } catch {
+    }
+  }
+  if (!loadedHealthCheckModal) {
+    loadedHealthCheckModal = await import("./views/healthCheckModal");
+  }
+  render();
+  await runHealthCheckIntoOverlay(providerId, uuid);
+}
+
+async function runHealthCheckIntoOverlay(providerId: ProviderId, uuid: string): Promise<void> {
+  if (!healthCheckOverlay) return;
+  healthCheckOverlay.running = true;
+  healthCheckOverlay.error = null;
+  render();
+  try {
+    const report = await invoke<AccountHealthCheckReport>("run_account_health_check", {
+      providerId,
+      uuid,
+    });
+    if (
+      healthCheckOverlay &&
+      healthCheckOverlay.providerId === providerId &&
+      healthCheckOverlay.uuid === uuid
+    ) {
+      healthCheckOverlay.report = report;
+      healthCheckOverlay.running = false;
+      render();
+    }
+  } catch (err) {
+    if (
+      healthCheckOverlay &&
+      healthCheckOverlay.providerId === providerId &&
+      healthCheckOverlay.uuid === uuid
+    ) {
+      healthCheckOverlay.error = String(err);
+      healthCheckOverlay.running = false;
+      render();
+    }
+  }
+}
+
+async function closeHealthCheckModal(): Promise<void> {
+  if (!healthCheckOverlay) return;
+  healthCheckOverlay = null;
+  if (snapshot && !isMobilePlatform(snapshot.platform) && modal.kind === "none") {
+    try {
+      await invoke("set_modal_active", { active: false });
+    } catch {
+    }
+  }
+  render();
+}
+
+function renderHealthCheckOverlay(state: ManagerSnapshot): string {
+  if (!healthCheckOverlay || !loadedHealthCheckModal) return "";
+  const acc =
+    state.accounts.find(
+      (a) =>
+        a.providerId === healthCheckOverlay!.providerId &&
+        a.uuid === healthCheckOverlay!.uuid
+    ) ?? null;
+  return loadedHealthCheckModal.buildHealthCheckModalHtml(
+    acc,
+    healthCheckOverlay.report,
+    healthCheckOverlay.running,
+    healthCheckOverlay.error
+  );
+}
+
+const RATE_LIMIT_ERROR_RE =
+  /限额|额度已|用量已满|已用尽|rate.?limit|quota|too many requests|\b429\b|limit reached/i;
+
+function resolveRemainingQuotaPercent(acc: AccountRecord): number | null {
+  const d = acc.quotaDetail;
+  if (d) {
+    if (d.planUsedPercent === null && /无限|UNLIMITED/i.test(d.planValue)) {
+      return 100;
+    }
+    const extraIsCap = Boolean(d.extraLabel && /月|周|monthly|weekly/i.test(d.extraLabel));
+    let rem: number | null =
+      typeof d.planUsedPercent === "number" && Number.isFinite(d.planUsedPercent)
+        ? Math.max(0, Math.min(100, Math.round(100 - d.planUsedPercent)))
+        : typeof acc.quotaPercent === "number" && Number.isFinite(acc.quotaPercent)
+          ? Math.max(0, Math.min(100, Math.round(acc.quotaPercent)))
+          : null;
+    if (
+      rem !== null &&
+      extraIsCap &&
+      typeof d.extraUsedPercent === "number" &&
+      Number.isFinite(d.extraUsedPercent)
+    ) {
+      rem = Math.min(rem, Math.max(0, Math.min(100, Math.round(100 - d.extraUsedPercent))));
+    }
+    return rem;
+  }
+  if (typeof acc.quotaPercent === "number" && Number.isFinite(acc.quotaPercent)) {
+    return Math.max(0, Math.min(100, Math.round(acc.quotaPercent)));
+  }
+  return null;
+}
+
+function findHealthyQuotaHandoffTarget(
+  state: ManagerSnapshot,
+  acc: AccountRecord,
+  allMessages: readonly GroupChatMessage[]
+): { target: AccountRecord; remainingPct: number | null } | null {
+  const presence = resolveAccountPresence(state, acc);
+  const lastAssistant = [...allMessages].reverse().find((m) => m.role === "assistant");
+  const errorLimited = Boolean(
+    lastAssistant &&
+      lastAssistant.status === "error" &&
+      lastAssistant.error &&
+      RATE_LIMIT_ERROR_RE.test(lastAssistant.error)
+  );
+  if (presence.state !== "limited" && !errorLimited) return null;
+
+  const siblings = state.accounts.filter(
+    (a) =>
+      a.providerId === acc.providerId &&
+      a.uuid !== acc.uuid &&
+      a.authState === "authenticated" &&
+      !findAccountPageError(state, a) &&
+      resolveAccountPresence(state, a).state !== "limited"
+  );
+  if (siblings.length === 0) return null;
+  const sorted = [...siblings].sort((a, b) => compareAccountAvailability(a, b, state));
+  const target = sorted[0];
+  const remainingPct = resolveRemainingQuotaPercent(target);
+  return { target, remainingPct };
+}
+
+function renderQuickStartCardHtml(state: ManagerSnapshot, variant: "desktop" | "mobile"): string {
+  const supportsPools = supportsAccountProxy(state.platform);
+  return `
+    <div class="onboarding-quickstart ${variant === "mobile" ? "is-mobile" : ""}">
+      <div class="stage-logo-tile">${renderAppLogoSvg("stage-app-logo")}</div>
+      <div class="onboarding-qs-title">${tHtml("欢迎使用 AgentMe")}</div>
+      <div class="onboarding-qs-sub">${tHtml("选择以下任一方式快速开始你的多 AI 账号工作台")}</div>
+      <div class="onboarding-qs-grid">
+        <button class="onboarding-qs-card" data-onboarding-action="sync" type="button">
+          <span class="onboarding-qs-ico">${ICON_SYNC}</span>
+          <span class="onboarding-qs-name">${tHtml("扫码克隆旧设备全部配置")}</span>
+          <span class="onboarding-qs-desc">${tHtml("通过二维码或自建/WebDAV 同步一键迁移账号与代理")}</span>
+        </button>
+        ${
+          supportsPools
+            ? `<button class="onboarding-qs-card" data-onboarding-action="pools" type="button">
+                 <span class="onboarding-qs-ico">${ICON_POOL_RAIL}</span>
+                 <span class="onboarding-qs-name">${tHtml("导入 Clash 订阅")}</span>
+                 <span class="onboarding-qs-desc">${tHtml("配置多节点代理池，为不同账号分配独立线路")}</span>
+               </button>`
+            : `<button class="onboarding-qs-card" data-onboarding-action="dashboard" type="button">
+                 <span class="onboarding-qs-ico">${ICON_DASHBOARD}</span>
+                 <span class="onboarding-qs-name">${tHtml("额度总览")}</span>
+                 <span class="onboarding-qs-desc">${tHtml("剩余额度、Cookie 有效期总览与一键切换")}</span>
+               </button>`
+        }
+        <button class="onboarding-qs-card primary" data-onboarding-action="add-account" type="button">
+          <span class="onboarding-qs-ico">${ICON_PLUS}</span>
+          <span class="onboarding-qs-name">${tHtml("添加首个 AI 账号")}</span>
+          <span class="onboarding-qs-desc">${tHtml("立即登录 Muse、Hark、Cue、ChatGPT 等平台")}</span>
+        </button>
+      </div>
+    </div>
+  `;
+}
+
+function highlightJumpedMessageDom(msgId: string): void {
+  if (!msgId) return;
+  const run = (attempts: number) => {
+    const el = document.querySelector<HTMLElement>(`.group-msg[data-msg-id="${CSS.escape(msgId)}"], .group-compare-card[data-msg-id="${CSS.escape(msgId)}"]`);
+    if (el) {
+      el.scrollIntoView({ behavior: "smooth", block: "center" });
+      el.classList.remove("gs-jump-highlight");
+      void el.offsetWidth;
+      el.classList.add("gs-jump-highlight");
+      window.setTimeout(() => el.classList.remove("gs-jump-highlight"), 2300);
+      return;
+    }
+    if (attempts > 0) {
+      window.setTimeout(() => run(attempts - 1), 90);
+    }
+  };
+  requestAnimationFrame(() => run(6));
+}
+
+async function jumpToGlobalSearchHit(dataset: DOMStringMap): Promise<void> {
+  if (!snapshot) return;
+  const kind = dataset.gsKind;
+  if (!kind) return;
+  if (modal.kind === "command-palette") {
+    await setModal({ kind: "none" });
+  }
+  const msgId = dataset.gsMsg ?? "";
+
+  if (kind === "note") {
+    const noteId = dataset.gsNote;
+    const note = (snapshot.notes ?? []).find((n) => n.id === noteId);
+    if (!note) return;
+    await setModal({
+      kind: "note-editor",
+      noteId: note.id,
+      titleDraft: note.title,
+      contentDraft: note.content,
+      tagsDraft: (note.tags ?? []).join(", "),
+      pinnedDraft: Boolean(note.pinned),
+      sourceLabelDraft: note.sourceLabel ?? null,
+      previewMode: false,
+    });
+    return;
+  }
+
+  if (kind === "group") {
+    const groupId = dataset.gsGroup;
+    if (!groupId) return;
+    const group = snapshot.groupChats.find((g) => g.id === groupId);
+    if (group && msgId) {
+      ensureMessageInRenderWindow(`group:${groupId}`, group.messages, msgId);
+    }
+    viewMode = "groups";
+    desktopTab = "chats";
+    mobileGroupListOpen = false;
+    await callCommand("select_group_chat", { groupId }, null);
+    highlightJumpedMessageDom(msgId);
+    return;
+  }
+
+  if (kind === "direct" || kind === "direct_topic") {
+    const providerId = dataset.gsProvider as ProviderId | undefined;
+    const accountUuid = dataset.gsUuid;
+    if (!providerId || !accountUuid) return;
+    viewMode = "provider";
+    desktopTab = "chats";
+    await callCommand("switch_account", { providerId, uuid: accountUuid }, null);
+    if (kind === "direct_topic" && dataset.gsTopic) {
+      try {
+        snapshot = await invoke<ManagerSnapshot>("switch_direct_chat_topic", {
+          providerId,
+          uuid: accountUuid,
+          topicId: dataset.gsTopic,
+        });
+      } catch (err) {
+        showInlineNotice(tBackend(String(err)));
+      }
+    }
+    const chat = (snapshot?.cueDirectChats ?? []).find(
+      (c) => (c.providerId ?? "cue") === providerId && c.accountUuid === accountUuid
+    );
+    if (chat && msgId) {
+      ensureMessageInRenderWindow(`direct:${providerId}:${accountUuid}`, chat.messages, msgId);
+    }
+    if (snapshot && isMobilePlatform(snapshot.platform)) {
+      await setModal({ kind: "cue-auth", providerId, uuid: accountUuid });
+    } else {
+      rerenderPreservingScroll();
+    }
+    highlightJumpedMessageDom(msgId);
+  }
+}
 let poolsAssignFeedback: { key: string; ok: boolean; text: string } | null = null;
 let poolsTestingAccountKey: string | null = null;
 const poolsAccountIpResultMap = new Map<string, ProxyTestResult>();
@@ -4171,6 +4546,7 @@ function renderDesktopDetailDrawer(
                   ? `<button id="drawer-diag-retest-proxy-btn" class="mini-btn" data-provider-id="${escapeHtml(acc.providerId)}" data-uuid="${escapeHtml(acc.uuid)}" type="button" ${diagTesting ? "disabled" : ""}>${diagTesting ? tHtml("测速中...") : tHtml("重测代理")}</button>`
                   : ""
               }
+              <button class="mini-btn primary" data-open-health-check-provider="${escapeHtml(acc.providerId)}" data-open-health-check-uuid="${escapeHtml(acc.uuid)}" type="button">${tHtml("一键体检")}</button>
               <button id="drawer-diag-reload-btn" class="mini-btn" data-provider-id="${escapeHtml(acc.providerId)}" data-uuid="${escapeHtml(acc.uuid)}" type="button">${tHtml("重载网页")}</button>
             </div>
           `;
@@ -5071,6 +5447,7 @@ async function setModal(
     closeRoutePicker();
   }
   if (isActive) {
+    healthCheckOverlay = null;
     closeRemarkPopover();
     hideQuotaHoverPopover();
   }
@@ -5705,6 +6082,33 @@ function renderCommandPaletteListHtml(items: CommandPaletteItem[], selectedIdx: 
     .join("");
 }
 
+function renderCommandPaletteGlobalSection(state: ManagerSnapshot, query: string): string {
+  const q = query.trim();
+  if (q.length < 2) return "";
+  if (!loadedGlobalSearch) {
+    void ensureGlobalSearchLoaded().then(() => {
+      if (modal.kind === "command-palette" && snapshot) {
+        const cmdList = document.querySelector<HTMLElement>("#cmd-palette-list");
+        if (cmdList) {
+          const items = buildCommandPaletteItems(snapshot, modal.query);
+          cmdList.innerHTML =
+            renderCommandPaletteListHtml(items, modal.selectedIdx) +
+            renderCommandPaletteGlobalSection(snapshot, modal.query);
+        }
+      }
+    });
+    return `<div class="cmd-palette-global-section"><div class="cmd-palette-global-head">${tHtml("正在加载全文搜索引擎…")}</div></div>`;
+  }
+  const hits = loadedGlobalSearch.searchGlobalWorkspace(state, q, 12);
+  if (hits.length === 0) return "";
+  return `
+    <div class="cmd-palette-global-section">
+      <div class="cmd-palette-global-head">${tHtml("全文消息与笔记 ({0})", hits.length)}</div>
+      ${loadedGlobalSearch.renderGlobalSearchHitsHtml(hits, q)}
+    </div>
+  `;
+}
+
 function renderCommandPaletteModal(
   state: ManagerSnapshot,
   cm: Extract<ModalMode, { kind: "command-palette" }>
@@ -5721,6 +6125,7 @@ function renderCommandPaletteModal(
         </div>
         <div id="cmd-palette-list" class="cmd-palette-list">
           ${renderCommandPaletteListHtml(items, safeIdx)}
+          ${renderCommandPaletteGlobalSection(state, cm.query)}
         </div>
         <div class="cmd-palette-foot">
           <span><kbd class="cmd-palette-kbd">↑↓</kbd> ${tHtml("选择")}</span>
@@ -5934,10 +6339,30 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           <span class="setting-label">${tHtml("邮箱脱敏显示")}</span>
           <input id="modal-mask-email-checkbox" class="setting-checkbox" type="checkbox" ${settingsMaskAccountEmailDraft ? "checked" : ""} ${settingsSnapshotModal.saving ? "disabled" : ""} />
         </label>`;
-    return rawSettingsHtml.replace(
+    let patchedSettingsHtml = rawSettingsHtml.replace(
       /(<label class="setting-row" for="modal-language-select">[\s\S]*?<\/label>)/,
       `$1${maskEmailRowHtml}`
     );
+    if (!isMobilePlatform(state.platform) && desktopMemorySummary) {
+      const memBarHtml = `
+        <div class="wx-memory-summary-bar">
+          <span class="wx-memory-summary-text">${escapeHtml(
+            t(
+              "热网页 {0} · 可释放 {1} · 常驻 {2} · 代理监听 {3}",
+              desktopMemorySummary.warmViewCount,
+              desktopMemorySummary.idleReleasableCount,
+              desktopMemorySummary.keepReadyCount,
+              desktopMemorySummary.activeSidecarListeners
+            )
+          )}</span>
+          <button id="desktop-memory-release-btn" class="mini-btn" type="button" ${desktopMemoryReleasing || desktopMemorySummary.idleReleasableCount === 0 ? "disabled" : ""}>${desktopMemoryReleasing ? tHtml("释放中…") : tHtml("释放闲置网页")}</button>
+        </div>`;
+      patchedSettingsHtml = patchedSettingsHtml.replace(
+        `<div class="settings-group-title">${tHtml("内存与保活调度")}</div>`,
+        `<div class="settings-group-title">${tHtml("内存与保活调度")}</div>${memBarHtml}`
+      );
+    }
+    return patchedSettingsHtml;
   }
   if (modal.kind === "add" || modal.kind === "rename") {
     if (!loadedExtraModals) {
@@ -6087,7 +6512,13 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
         if (modal.kind === "dashboard") render();
       });
     }
-    return loadedDashboardModal.renderDashboardModalHtml(state, modal, modalOverlayClass());
+    return loadedDashboardModal.renderDashboardModalHtml(
+      state,
+      modal,
+      modalOverlayClass(),
+      desktopMemorySummary,
+      desktopMemoryReleasing
+    );
   }
   if (modal.kind === "cue-auth") {
     const cueModal = modal;
@@ -6827,8 +7258,27 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
         matchesChatFilterForHit(h, effectiveFilter)
       )
     : [];
+  let mobGlobalHitsHtml = "";
+  if (q.length >= 2) {
+    if (!loadedGlobalSearch) {
+      void ensureGlobalSearchLoaded().then(() => {
+        if (mobileMessagesQuery.trim().length >= 2) rerenderPreservingScroll();
+      });
+    } else {
+      const globalHits = loadedGlobalSearch.searchGlobalWorkspace(state, mobileMessagesQuery, 16);
+      if (globalHits.length > 0) {
+        mobGlobalHitsHtml = `
+          <div class="wx-search-hits-section">
+            <div class="wx-search-hits-title">${tHtml("全文消息与笔记 ({0})", globalHits.length)}</div>
+            ${loadedGlobalSearch.renderGlobalSearchHitsHtml(globalHits, mobileMessagesQuery)}
+          </div>
+        `;
+      }
+    }
+  }
   const mobHitsHtml =
-    mobSearchHits.length > 0
+    mobGlobalHitsHtml ||
+    (mobSearchHits.length > 0
       ? `
         <div class="wx-search-hits-section">
           <div class="wx-search-hits-title">${tHtml("聊天记录 ({0})", mobSearchHits.length)}</div>
@@ -6852,11 +7302,13 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
             .join("")}
         </div>
       `
-      : "";
+      : "");
 
   const bodyHtml =
-    entries.length === 0 && mobSearchHits.length === 0
-      ? effectiveFilter !== "all"
+    entries.length === 0 && mobSearchHits.length === 0 && !mobGlobalHitsHtml
+      ? state.accounts.length === 0 && !q && effectiveFilter === "all"
+        ? renderQuickStartCardHtml(state, "mobile")
+        : effectiveFilter !== "all"
         ? (() => {
             const filterProv = providerMap.get(effectiveFilter);
             return `
@@ -7104,6 +7556,26 @@ function renderMobileMeTab(state: ManagerSnapshot): string {
             <div class="me-profile-name">${tHtml("AgentMe")}</div>
             <div class="me-profile-sub">${tHtml("{0} 个账号 · {1} 个群聊 · {2} 个 API/CLI", state.accounts.length, state.groupChats.length, extCount)}</div>
           </div>
+        </div>
+
+        <div class="me-quick-strip" role="navigation" aria-label="${tHtml("快捷操作")}">
+          <button class="me-quick-tile" data-me-quick="sync" type="button">
+            <span class="me-quick-tile-ico">${ICON_SYNC}</span>
+            <span>${tHtml("扫码同步")}</span>
+          </button>
+          <button class="me-quick-tile" data-me-quick="dashboard" type="button">
+            <span class="me-quick-tile-ico">${ICON_DASHBOARD}</span>
+            <span>${tHtml("额度总览")}</span>
+            ${alertCount > 0 ? `<span class="me-quick-tile-dot" aria-hidden="true"></span>` : ""}
+          </button>
+          <button class="me-quick-tile" data-me-quick="notes" type="button">
+            <span class="me-quick-tile-ico">${ICON_NOTEBOOK_SM}</span>
+            <span>${tHtml("全局笔记")}</span>
+          </button>
+          <button class="me-quick-tile" data-me-quick="${supportsPool ? "pools" : "settings"}" type="button">
+            <span class="me-quick-tile-ico">${supportsPool ? ICON_PROXY_STATUS : ICON_SETTINGS}</span>
+            <span>${supportsPool ? tHtml("代理池") : tHtml("应用设置")}</span>
+          </button>
         </div>
 
         <div class="me-section-title">${tHtml("账号与协作")}</div>
@@ -7467,7 +7939,7 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
             const hiddenDirectCount = messages.length - pagedMessages.length;
             const loadMoreDirectHtml =
               hiddenDirectCount > 0
-                ? `<div class="chat-load-more-row"><button class="chat-load-more-btn" data-chat-load-more="${escapeHtml(directWindowKey)}" type="button">${tHtml("加载更早的 {0} 条消息（共 {1} 条）", Math.min(CHAT_WINDOW_PAGE_SIZE, hiddenDirectCount), messages.length)}</button></div>`
+                ? `<div class="chat-load-more-row"><button class="chat-load-more-btn" data-chat-load-more="${escapeHtml(directWindowKey)}" type="button">${tHtml("加载更早消息（剩余 {0} 条）", hiddenDirectCount)}</button></div>`
                 : "";
             return (
               loadMoreDirectHtml +
@@ -7532,7 +8004,7 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
               );
               const bodyContent =
                 displayDirectContent.trim() || mediaHtml
-                  ? `${displayDirectContent.trim() ? `<div class="group-msg-text md-rendered">${highlightSearchMatchesInHtml(renderMessageTextWithMentions(displayDirectContent, []), directSearchQuery)}</div>` : ""}${mediaHtml}`
+                  ? `${displayDirectContent.trim() ? `<div class="group-msg-text md-rendered">${renderCollapsibleAssistantMarkdown(displayDirectContent, { messageId: msg.id, memberAliases: [], expandedIds: expandedMessageIds, searchQuery: directSearchQuery })}</div>` : ""}${mediaHtml}`
                   : hasNoteActions
                     ? ""
                     : msg.status === "sending"
@@ -7726,6 +8198,26 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
       ${cueStageError ? `<div class="update-error-box cue-direct-err" role="alert">${escapeHtml(tBackend(cueStageError))}</div>` : ""}
       <div class="group-messages" data-chat-scroll-key="direct:${escapeHtml(cfg.providerId)}:${escapeHtml(cfg.uuid)}">${messages.length || !taskHtml ? msgsHtml : ""}${taskHtml}</div>
       <div class="group-composer cue-direct-composer">
+        ${(() => {
+          if (cfg.providerId === "api" || cfg.providerId === "cli") return "";
+          const curAcc = state.accounts.find(
+            (a) => a.providerId === cfg.providerId && a.uuid === cfg.uuid
+          );
+          if (!curAcc) return "";
+          const handoff = findHealthyQuotaHandoffTarget(state, curAcc, allMessages);
+          if (!handoff) return "";
+          const targetName = sidebarAccountName(handoff.target);
+          const bannerLabel =
+            handoff.remainingPct !== null
+              ? t("当前账号已限额 · 一键携上下文切至「{0}」({1}%)", targetName, handoff.remainingPct)
+              : t("当前账号已限额 · 一键携上下文切至「{0}」", targetName);
+          return `
+            <div class="quota-handoff-banner" role="status">
+              <span class="quota-handoff-text">${escapeHtml(bannerLabel)}</span>
+              <button class="btn mini-test-btn primary quota-handoff-btn" type="button" data-quota-handoff-from-provider="${escapeHtml(curAcc.providerId)}" data-quota-handoff-from-uuid="${escapeHtml(curAcc.uuid)}" data-quota-handoff-to-provider="${escapeHtml(handoff.target.providerId)}" data-quota-handoff-to-uuid="${escapeHtml(handoff.target.uuid)}">${tHtml("立即接力切换")}</button>
+            </div>
+          `;
+        })()}
         ${
           failedDirectRetry &&
           failedDirectRetry.providerId === cfg.providerId &&
@@ -8411,6 +8903,13 @@ function renderRightStage(state: ManagerSnapshot, provider: ProviderInfo): strin
     `;
   }
 
+  if (state.accounts.length === 0) {
+    return `
+      <main class="right-placeholder">
+        ${renderQuickStartCardHtml(state, "desktop")}
+      </main>
+    `;
+  }
   return `
     <main class="right-placeholder">
       <div class="stage-card">
@@ -8766,12 +9265,9 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
             const hiddenGroupCount = visibleGroupMessages.length - pagedGroupMessages.length;
             const loadMoreGroupHtml =
               hiddenGroupCount > 0
-                ? `<div class="chat-load-more-row"><button class="chat-load-more-btn" data-chat-load-more="${escapeHtml(groupWindowKey)}" type="button">${tHtml("加载更早的 {0} 条消息（共 {1} 条）", Math.min(CHAT_WINDOW_PAGE_SIZE, hiddenGroupCount), visibleGroupMessages.length)}</button></div>`
+                ? `<div class="chat-load-more-row"><button class="chat-load-more-btn" data-chat-load-more="${escapeHtml(groupWindowKey)}" type="button">${tHtml("加载更早消息（剩余 {0} 条）", hiddenGroupCount)}</button></div>`
                 : "";
-            return (
-              loadMoreGroupHtml +
-              pagedGroupMessages
-                .map((msg: GroupChatMessage) => {
+            const renderGroupSingleMsgHtml = (msg: GroupChatMessage): string => {
             const showTimeDivider = shouldShowChatTimeDivider(prevGroupMsgMs, msg.createdAtMs);
             prevGroupMsgMs = msg.createdAtMs;
             const timeDividerHtml = showTimeDivider
@@ -8861,7 +9357,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
             );
             const bodyContent =
               displayGroupContent.trim() || mediaHtml
-                ? `${displayGroupContent.trim() ? `<div class="group-msg-text md-rendered">${highlightSearchMatchesInHtml(renderMessageTextWithMentions(displayGroupContent, memberAliases), groupSearchQuery)}</div>` : ""}${mediaHtml}`
+                ? `${displayGroupContent.trim() ? `<div class="group-msg-text md-rendered">${renderCollapsibleAssistantMarkdown(displayGroupContent, { messageId: msg.id, memberAliases, expandedIds: expandedMessageIds, searchQuery: groupSearchQuery })}</div>` : ""}${mediaHtml}`
                 : hasNoteActions
                   ? ""
                   : msg.status === "queued"
@@ -8965,6 +9461,11 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
                     ${msg.autoRoutedChannel ? `<span class="group-auto-pill" title="${tHtml("由渠道按剩余额度自动选号")}">${tHtml("自动选号")}</span>` : ""}
                     ${stagePill}
                     ${statusPill}
+                    ${
+                      msg.status === "queued" || msg.status === "sending" || msg.status === "streaming"
+                        ? `<button class="mini-link-btn group-msg-stop-btn" data-group-stop-group="${escapeHtml(activeGroup.id)}" data-group-stop-msg="${escapeHtml(msg.id)}" type="button">${tHtml("停止")}</button>`
+                        : ""
+                    }
                   </div>
                   <div class="group-bubble assistant ${msg.status === "needs_auth" || msg.status === "waiting_approval" ? "needs-auth" : msg.status === "error" ? "has-error" : ""}">
                     ${bodyContent}
@@ -8976,9 +9477,89 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
                 </div>
               </div>
             `;
+            };
+
+            const compareModeOn = Boolean(groupCompareModeByGroup.get(activeGroup.id));
+            if (!compareModeOn) {
+              return loadMoreGroupHtml + pagedGroupMessages.map(renderGroupSingleMsgHtml).join("");
+            }
+
+            const renderedChunks: string[] = [];
+            let idx = 0;
+            while (idx < pagedGroupMessages.length) {
+              const cur = pagedGroupMessages[idx];
+              if (cur.role !== "assistant") {
+                renderedChunks.push(renderGroupSingleMsgHtml(cur));
+                idx += 1;
+                continue;
+              }
+              const run: GroupChatMessage[] = [];
+              while (idx < pagedGroupMessages.length && pagedGroupMessages[idx].role === "assistant") {
+                run.push(pagedGroupMessages[idx]);
+                idx += 1;
+              }
+              if (run.length < 2) {
+                renderedChunks.push(renderGroupSingleMsgHtml(run[0]));
+                continue;
+              }
+              const showTimeDivider = shouldShowChatTimeDivider(prevGroupMsgMs, run[0].createdAtMs);
+              prevGroupMsgMs = run[run.length - 1].createdAtMs;
+              const dividerHtml = showTimeDivider
+                ? `<div class="chat-time-divider"><span>${escapeHtml(formatChatDividerTime(run[0].createdAtMs))}</span></div>`
+                : "";
+              const cardsHtml = run
+                .map((msg) => {
+                  const senderKey = msg.sender;
+                  const meta = senderKey ? resolveMemberMeta(state, senderKey) : null;
+                  const senderName = resolveGroupMessageSenderName(state, msg);
+                  const isActive =
+                    msg.status === "queued" || msg.status === "sending" || msg.status === "streaming";
+                  const isCollapsed = collapsedCompareCardIds.has(msg.id);
+                  const hasNoteActions = (msg.noteActions?.length ?? 0) > 0;
+                  const displayContent = hasNoteActions
+                    ? stripNoteActionBlocksForDisplay(msg.content)
+                    : msg.content;
+                  const bodyHtml = displayContent.trim()
+                    ? `<div class="group-msg-text md-rendered">${renderCollapsibleAssistantMarkdown(displayContent, { messageId: msg.id, memberAliases, expandedIds: expandedMessageIds, searchQuery: groupSearchQuery })}</div>`
+                    : isActive
+                      ? `<div class="group-msg-pending">${tHtml("正在输入回复内容…")}</div>`
+                      : msg.error
+                        ? `<div class="group-error-box"><span>${escapeHtml(tBackend(msg.error))}</span></div>`
+                        : "";
+                  return `
+                    <article class="group-compare-card ${isCollapsed ? "is-collapsed" : ""}" data-msg-id="${escapeHtml(msg.id)}">
+                      <div class="group-compare-card-head">
+                        <div class="group-compare-card-ident">
+                          ${renderMemberAvatarNode(state, meta?.acc, senderName, "mini", meta?.ext?.kind)}
+                          <span class="group-compare-card-name">${escapeHtml(senderName)}</span>
+                          ${meta ? `<span class="group-provider-tag">${escapeHtml(meta.providerShort)}</span>` : ""}
+                        </div>
+                        <div class="group-compare-card-ops">
+                          ${
+                            isActive
+                              ? `<button class="mini-link-btn group-msg-stop-btn" data-group-stop-group="${escapeHtml(activeGroup.id)}" data-group-stop-msg="${escapeHtml(msg.id)}" type="button">${tHtml("停止")}</button>`
+                              : ""
+                          }
+                          <button class="mini-link-btn" data-compare-collapse-msg="${escapeHtml(msg.id)}" type="button">${isCollapsed ? tHtml("展开卡片") : tHtml("收起卡片")}</button>
+                        </div>
+                      </div>
+                      <div class="group-compare-card-body">${bodyHtml}</div>
+                      ${
+                        msg.content.trim()
+                          ? `<div class="group-compare-card-foot">
+                               <button class="mini-btn primary" data-adopt-group-conclusion-ctx="${escapeHtml(activeGroup.id)}" data-adopt-msg-id="${escapeHtml(msg.id)}" type="button">${tHtml("采纳为结论")}</button>
+                               <button class="mini-btn" data-adopt-group-conclusion-note="${escapeHtml(activeGroup.id)}" data-adopt-msg-id="${escapeHtml(msg.id)}" type="button">${tHtml("存笔记")}</button>
+                               <button class="mini-link-btn" data-copy-group-msg-id="${escapeHtml(msg.id)}" type="button">${tHtml("复制")}</button>
+                             </div>`
+                          : ""
+                      }
+                    </article>
+                  `;
                 })
-                .join("")
-            );
+                .join("");
+              renderedChunks.push(`${dividerHtml}<div class="group-compare-grid">${cardsHtml}</div>`);
+            }
+            return loadMoreGroupHtml + renderedChunks.join("");
           })();
 
   const isMobile = isMobilePlatform(state.platform);
@@ -9028,6 +9609,27 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
       return `<button class="im-group-badge-btn" data-open-im-settings="1" type="button" title="${escapeHtml(ch.name)}">${escapeHtml(lbl)}</button>`;
     })
     .join("");
+  const hasActiveGroupTurns = activeGroup.messages.some(
+    (m) => m.status === "queued" || m.status === "sending" || m.status === "streaming"
+  );
+  let hasParallelCompareRounds = false;
+  for (let i = 1; i < activeGroup.messages.length; i += 1) {
+    if (
+      activeGroup.messages[i].role === "assistant" &&
+      activeGroup.messages[i - 1].role === "assistant"
+    ) {
+      hasParallelCompareRounds = true;
+      break;
+    }
+  }
+  const compareModeActive = Boolean(groupCompareModeByGroup.get(activeGroup.id));
+  const stopRoundBtnHtml = hasActiveGroupTurns
+    ? `<button class="wx-hdr-btn danger" data-group-stop-round="${escapeHtml(activeGroup.id)}" type="button">${tHtml("停止本轮")}</button>`
+    : "";
+  const compareToggleBtnHtml = hasParallelCompareRounds
+    ? `<button class="wx-hdr-btn ${compareModeActive ? "active" : ""}" data-group-toggle-compare="${escapeHtml(activeGroup.id)}" type="button">${compareModeActive ? tHtml("列表视图") : tHtml("并排对比")}</button>`
+    : "";
+
   const desktopHeaderHtml = `
     <div class="group-chat-header wx-group-header" data-wx-drag="1">
       <div class="group-header-main" data-wx-drag="1">
@@ -9039,6 +9641,8 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
         </div>
       </div>
       <div class="group-header-actions wx-group-hdr-ops">
+        ${stopRoundBtnHtml}
+        ${compareToggleBtnHtml}
         <button id="group-search-toggle-btn" class="wx-hdr-btn icon-only ${groupSearchOpen ? "active" : ""}" type="button" title="${tHtml("搜索群聊消息")}">${ICON_SEARCH}</button>
         <button id="group-archive-note-btn" class="wx-hdr-btn" type="button" title="${tHtml("将最近一轮群聊结论归档到笔记本")}" ${canPinRound ? "" : "disabled"}>${tHtml("归档结论")}</button>
         <button id="group-knowledge-btn" class="wx-hdr-btn ${knowledgeCount > 0 ? "active" : ""}" type="button" title="${tHtml("共享上下文与技能")}">${tHtml("知识库{0}", knowledgeCount > 0 ? ` (${knowledgeCount})` : "")}</button>
@@ -9097,6 +9701,8 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
           <span class="wx-group-count-txt">(${activeGroup.members.length})</span>
         </div>
         <div class="wx-mob-group-right">
+          ${stopRoundBtnHtml}
+          ${compareToggleBtnHtml}
           <button id="group-search-toggle-btn" class="wx-hdr-btn icon-only ${groupSearchOpen ? "active" : ""}" type="button" title="${tHtml("搜索群聊消息")}">${ICON_SEARCH}</button>
           <button id="mobile-group-tools-toggle-btn" class="wx-hdr-btn icon-only ${mobileGroupToolsOpen ? "active" : ""}" type="button" title="${tHtml("群成员与工具")}">${ICON_MORE_DOTS}</button>
         </div>
@@ -9515,6 +10121,7 @@ function render(): void {
           ${renderDesktopNoticeToast(snapshot)}
           ${renderDownloadToast()}
           ${renderModal(snapshot, provider)}
+          ${renderHealthCheckOverlay(snapshot)}
         </div>
       `;
     } else {
@@ -9545,6 +10152,7 @@ function render(): void {
           ${renderDesktopNoticeToast(snapshot)}
           ${renderDownloadToast()}
           ${renderModal(snapshot, provider)}
+          ${renderHealthCheckOverlay(snapshot)}
         </div>
       `;
     }
@@ -9563,7 +10171,7 @@ function render(): void {
     const stageHtml = renderDesktopStageArea(snapshot, provider, isGroupsView);
     const noticeHtml = renderDesktopNoticeToast(snapshot);
     const downloadHtml = renderDownloadToast();
-    const modalHtml = renderModal(snapshot, provider);
+    const modalHtml = `${renderModal(snapshot, provider)}${renderHealthCheckOverlay(snapshot)}`;
 
     const existingShell = root.querySelector<HTMLElement>(":scope > .desktop-shell:not([inert])");
     if (existingShell && lastDesktopRegions) {
@@ -9601,7 +10209,7 @@ function render(): void {
       // Fast Path 2: 仅关闭弹窗，直接卸载弹窗节点，保留所有页面焦点、图片与滚动位置
       if (coreUnchanged && modalHtml === "" && lastDesktopRegions.modal !== "") {
         closeRoutePicker();
-        existingShell.querySelector(":scope > .inline-modal")?.remove();
+        existingShell.querySelectorAll(":scope > .inline-modal, :scope > .modal-backdrop").forEach((el) => el.remove());
         if (lastDesktopRegions.notice !== noticeHtml) {
           patchTopNoticeToastDom(snapshot);
         }
@@ -10568,7 +11176,9 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       modal.query = cmdInput.value;
       modal.selectedIdx = 0;
       const items = buildCommandPaletteItems(state, modal.query);
-      cmdList.innerHTML = renderCommandPaletteListHtml(items, 0);
+      cmdList.innerHTML =
+        renderCommandPaletteListHtml(items, 0) +
+        renderCommandPaletteGlobalSection(state, modal.query);
     });
     cmdInput?.addEventListener("keydown", (ev) => {
       if (modal.kind !== "command-palette") return;
@@ -12335,6 +12945,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     };
     await setModal(openingModal);
     if (!isMobilePlatform(state.platform)) {
+      void refreshDesktopMemorySummary();
       invoke<ImChannelRuntimeStatus[]>("get_im_channel_statuses")
         .then((list) => {
           if (modal === openingModal && modal.kind === "settings") {
@@ -12373,7 +12984,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   document.querySelector<HTMLSelectElement>("#modal-language-select")?.addEventListener("change", async (event) => {
     const value = (event.currentTarget as HTMLSelectElement).value;
     if (value !== "zh-CN" && value !== "en") return;
-    await ensureLanguageLoaded(value);
+    await ensureLocaleLoaded(value);
     setLanguage(value);
     void syncNativeLanguage();
     rerenderPreservingScroll();
@@ -12846,7 +13457,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           "self_hosted_sync_revoke_device",
           { deviceId: devId }
         );
-        await ensureLanguageLoaded(getLanguage());
+        await ensureLocaleLoaded(getLanguage());
   snapshot = await invoke<ManagerSnapshot>("get_manager_state");
         invalidateCachedCustomReplySound();
       syncViewModeFromSnapshot(snapshot);
@@ -18004,6 +18615,9 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       taskError: null,
     };
     await setModal(dm);
+    if (!isMobilePlatform(state.platform)) {
+      void refreshDesktopMemorySummary();
+    }
     if (initialTab === "metrics") {
       void loadDashboardUsageMetrics(dm);
     }
@@ -18072,6 +18686,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     openSettings: openSettingsModal,
     openPromptTemplates: openPromptTemplatesModal,
     openBuiltinBrowser: openBuiltinBrowserWorkspace,
+    openSync: openSyncModal,
   };
 
   document.querySelector("#open-dashboard-btn")?.addEventListener("click", () => {
@@ -19427,10 +20042,358 @@ async function bootstrap(): Promise<void> {
       if (!key) return;
       const msgContainer = loadMoreBtn.closest<HTMLElement>(".group-messages[data-chat-scroll-key]");
       if (!msgContainer) return;
-      const visibleCount = msgContainer.querySelectorAll(".group-msg[data-msg-id]").length;
+      const visibleCount = msgContainer.querySelectorAll(".group-msg[data-msg-id], .group-compare-card[data-msg-id]").length;
       setChatScrollTopProgrammatically(msgContainer, msgContainer.scrollTop, false);
       setChatRenderLimit(key, Math.max(getChatRenderLimit(key), visibleCount) + CHAT_WINDOW_PAGE_SIZE);
       rerenderPreservingScroll();
+      return;
+    }
+
+    // Wave 2 in-place DOM patch toggles (zero full shell rerender!)
+    const collapseMsgBtn = target.closest<HTMLButtonElement>("[data-toggle-collapse-msg]");
+    if (collapseMsgBtn) {
+      const mid = collapseMsgBtn.dataset.toggleCollapseMsg;
+      if (!mid) return;
+      const wrap = collapseMsgBtn.closest<HTMLElement>(".md-collapsible");
+      const nowExpanded = !expandedMessageIds.has(mid);
+      if (nowExpanded) expandedMessageIds.add(mid);
+      else expandedMessageIds.delete(mid);
+      if (wrap) {
+        wrap.classList.toggle("is-expanded", nowExpanded);
+        wrap.classList.toggle("is-collapsed", !nowExpanded);
+        collapseMsgBtn.setAttribute("aria-expanded", String(nowExpanded));
+        collapseMsgBtn.textContent = nowExpanded ? t("收起") : t("展开全部");
+        const metaEl = wrap.querySelector<HTMLElement>(".md-collapsible-meta");
+        if (metaEl) metaEl.hidden = nowExpanded;
+      }
+      return;
+    }
+
+    const artifactToggleBtn = target.closest<HTMLButtonElement>("[data-artifact-toggle]");
+    if (artifactToggleBtn) {
+      const block = artifactToggleBtn.closest<HTMLElement>(".md-code-block.has-artifact");
+      const pre = block?.querySelector<HTMLElement>("pre.md-pre");
+      const preview = block?.querySelector<HTMLElement>(".md-artifact-preview");
+      if (block && pre && preview) {
+        const showPreview = preview.hidden;
+        preview.hidden = !showPreview;
+        pre.hidden = showPreview;
+        artifactToggleBtn.setAttribute("aria-pressed", String(showPreview));
+        artifactToggleBtn.textContent = showPreview ? t("源码") : t("预览");
+      }
+      return;
+    }
+
+    const artifactSaveBtn = target.closest<HTMLButtonElement>("[data-save-artifact-note]");
+    if (artifactSaveBtn) {
+      const kind = artifactSaveBtn.dataset.saveArtifactNote || "code";
+      const block = artifactSaveBtn.closest<HTMLElement>(".md-code-block");
+      const rawCode = block?.querySelector("pre.md-pre code")?.textContent?.trim() ?? "";
+      if (!rawCode) return;
+      void invoke<ManagerSnapshot>("upsert_note", {
+        id: null,
+        title: `${kind.toUpperCase()} · ${formatShortTime(Date.now())}`,
+        content: `\`\`\`${kind}\n${rawCode}\n\`\`\``,
+        tags: [kind, "artifact"],
+        pinned: false,
+        sourceLabel: kind.toUpperCase(),
+      })
+        .then((nextSnap) => {
+          snapshot = nextSnap;
+          showInlineNotice(t("已将产物保存到笔记本"));
+          rerenderPreservingScroll();
+        })
+        .catch((err) => showInlineNotice(tBackend(String(err))));
+      return;
+    }
+
+    const compareCollapseBtn = target.closest<HTMLButtonElement>("[data-compare-collapse-msg]");
+    if (compareCollapseBtn) {
+      const mid = compareCollapseBtn.dataset.compareCollapseMsg;
+      if (!mid) return;
+      const card = compareCollapseBtn.closest<HTMLElement>(".group-compare-card");
+      const nowCollapsed = !collapsedCompareCardIds.has(mid);
+      if (nowCollapsed) collapsedCompareCardIds.add(mid);
+      else collapsedCompareCardIds.delete(mid);
+      if (card) {
+        card.classList.toggle("is-collapsed", nowCollapsed);
+        compareCollapseBtn.textContent = nowCollapsed ? t("展开卡片") : t("收起卡片");
+      }
+      return;
+    }
+
+    const compareToggleBtn = target.closest<HTMLButtonElement>("[data-group-toggle-compare]");
+    if (compareToggleBtn) {
+      const gid = compareToggleBtn.dataset.groupToggleCompare;
+      if (!gid) return;
+      groupCompareModeByGroup.set(gid, !Boolean(groupCompareModeByGroup.get(gid)));
+      rerenderPreservingScroll();
+      return;
+    }
+
+    const stopRoundBtn = target.closest<HTMLButtonElement>("[data-group-stop-round]");
+    if (stopRoundBtn) {
+      const gid = stopRoundBtn.dataset.groupStopRound;
+      if (!gid) return;
+      stopRoundBtn.disabled = true;
+      void invoke<ManagerSnapshot>("cancel_group_message", { groupId: gid, messageId: null })
+        .then((nextSnap) => {
+          snapshot = nextSnap;
+          showInlineNotice(t("已停止本轮回复"));
+          rerenderPreservingScroll();
+        })
+        .catch((err) => showInlineNotice(tBackend(String(err))));
+      return;
+    }
+
+    const stopGroupMsgBtn = target.closest<HTMLButtonElement>("[data-group-stop-msg]");
+    if (stopGroupMsgBtn) {
+      const gid = stopGroupMsgBtn.dataset.groupStopGroup;
+      const mid = stopGroupMsgBtn.dataset.groupStopMsg;
+      if (!gid || !mid) return;
+      stopGroupMsgBtn.disabled = true;
+      void invoke<ManagerSnapshot>("cancel_group_message", { groupId: gid, messageId: mid })
+        .then((nextSnap) => {
+          snapshot = nextSnap;
+          rerenderPreservingScroll();
+        })
+        .catch((err) => showInlineNotice(tBackend(String(err))));
+      return;
+    }
+
+    const adoptCtxBtn = target.closest<HTMLButtonElement>("[data-adopt-group-conclusion-ctx]");
+    if (adoptCtxBtn && snapshot) {
+      const gid = adoptCtxBtn.dataset.adoptGroupConclusionCtx;
+      const mid = adoptCtxBtn.dataset.adoptMsgId;
+      const grp = snapshot.groupChats.find((g) => g.id === gid);
+      const msg = grp?.messages.find((m) => m.id === mid);
+      if (!grp || !msg?.content?.trim()) return;
+      const senderName = resolveGroupMessageSenderName(snapshot, msg);
+      const snippet = `【${senderName} 结论】\n${msg.content.trim()}`;
+      void invoke<ManagerSnapshot>("append_group_shared_context", { groupId: grp.id, snippet })
+        .then((nextSnap) => {
+          snapshot = nextSnap;
+          showInlineNotice(t("已采纳为群聊共享结论"));
+          rerenderPreservingScroll();
+        })
+        .catch((err) => showInlineNotice(tBackend(String(err))));
+      return;
+    }
+
+    const adoptNoteBtn = target.closest<HTMLButtonElement>("[data-adopt-group-conclusion-note]");
+    if (adoptNoteBtn && snapshot) {
+      const gid = adoptNoteBtn.dataset.adoptGroupConclusionNote;
+      const mid = adoptNoteBtn.dataset.adoptMsgId;
+      const grp = snapshot.groupChats.find((g) => g.id === gid);
+      const msg = grp?.messages.find((m) => m.id === mid);
+      if (!grp || !msg?.content?.trim()) return;
+      const senderName = resolveGroupMessageSenderName(snapshot, msg);
+      void invoke<ManagerSnapshot>("upsert_note", {
+        id: null,
+        title: `${grp.name} · ${senderName}`,
+        content: msg.content.trim(),
+        tags: [grp.name],
+        pinned: false,
+        sourceLabel: `${grp.name} · ${senderName}`,
+      })
+        .then((nextSnap) => {
+          snapshot = nextSnap;
+          showInlineNotice(t("已收藏到笔记本"));
+          rerenderPreservingScroll();
+        })
+        .catch((err) => showInlineNotice(tBackend(String(err))));
+      return;
+    }
+
+    const handoffBtn = target.closest<HTMLButtonElement>("[data-quota-handoff-to-uuid]");
+    if (handoffBtn && snapshot) {
+      const fromPid = handoffBtn.dataset.quotaHandoffFromProvider as ProviderId | undefined;
+      const fromUuid = handoffBtn.dataset.quotaHandoffFromUuid;
+      const toPid = handoffBtn.dataset.quotaHandoffToProvider as ProviderId | undefined;
+      const toUuid = handoffBtn.dataset.quotaHandoffToUuid;
+      if (!fromPid || !fromUuid || !toPid || !toUuid) return;
+      const handoverText = buildDirectHandoverContext(snapshot, { providerId: fromPid, uuid: fromUuid });
+      const targetKey = `${toPid}:${toUuid}`;
+      const existingDraft = (cueDirectDrafts[targetKey] ?? "").trim();
+      if (handoverText) {
+        cueDirectDrafts[targetKey] = existingDraft
+          ? `${handoverText}\n\n${existingDraft}`
+          : handoverText;
+      }
+      const targetAcc = snapshot.accounts.find((a) => a.providerId === toPid && a.uuid === toUuid);
+      const targetLabel = targetAcc ? sidebarAccountName(targetAcc) : toUuid.slice(0, 6);
+      viewMode = "provider";
+      desktopTab = "chats";
+      void callCommand("switch_account", { providerId: toPid, uuid: toUuid }, null).then(async () => {
+        if (snapshot && isMobilePlatform(snapshot.platform)) {
+          await setModal({ kind: "cue-auth", providerId: toPid, uuid: toUuid });
+        }
+        showInlineNotice(t("已携带前序对话切至「{0}」，可直接发送继续", targetLabel));
+        requestAnimationFrame(() => {
+          const input = document.querySelector<HTMLTextAreaElement>("#cue-direct-input");
+          if (input) {
+            input.focus();
+            input.setSelectionRange(input.value.length, input.value.length);
+          }
+        });
+      });
+      return;
+    }
+
+    const gsHitBtn = target.closest<HTMLElement>("[data-gs-kind]");
+    if (gsHitBtn) {
+      void jumpToGlobalSearchHit(gsHitBtn.dataset);
+      return;
+    }
+
+    const openHcBtn = target.closest<HTMLElement>("[data-open-health-check-uuid]");
+    if (openHcBtn) {
+      const pid = openHcBtn.dataset.openHealthCheckProvider as ProviderId | undefined;
+      const uuid = openHcBtn.dataset.openHealthCheckUuid;
+      if (pid && uuid) {
+        void openHealthCheckModal(pid, uuid);
+      }
+      return;
+    }
+
+    if (
+      healthCheckOverlay &&
+      (target.closest("#health-check-close-btn") ||
+        (target.closest("#modal-cancel-btn") && target.closest(".health-check-modal")) ||
+        (target.classList.contains("modal-backdrop") && !healthCheckOverlay.running))
+    ) {
+      void closeHealthCheckModal();
+      return;
+    }
+
+    const rerunHcBtn = target.closest<HTMLButtonElement>("#health-check-rerun-btn");
+    if (rerunHcBtn && healthCheckOverlay && !healthCheckOverlay.running) {
+      void runHealthCheckIntoOverlay(healthCheckOverlay.providerId, healthCheckOverlay.uuid);
+      return;
+    }
+
+    const hcFixBtn = target.closest<HTMLButtonElement>("[data-health-fix]");
+    if (hcFixBtn && snapshot) {
+      const action = hcFixBtn.dataset.healthFix as HealthCheckSuggestedAction | undefined;
+      const pid = hcFixBtn.dataset.healthProvider as ProviderId | undefined;
+      const uuid = hcFixBtn.dataset.healthUuid;
+      if (!action || !pid || !uuid) return;
+      const acc = snapshot.accounts.find((a) => a.providerId === pid && a.uuid === uuid);
+      void (async () => {
+        if (action === "switch_node") {
+          if (acc?.proxyPoolId) {
+            try {
+              snapshot = await invoke<ManagerSnapshot>("rename_account", {
+                providerId: pid,
+                uuid,
+                alias: "",
+                timezone: null,
+                proxyUrl: null,
+                proxyPoolId: acc.proxyPoolId,
+                proxyPoolNodeId: "",
+                proxyViaRelay: Boolean(acc.proxyViaRelay),
+              });
+              showInlineNotice(t("已切换至代理池智能优选节点，正在重新体检…"));
+              await runHealthCheckIntoOverlay(pid, uuid);
+            } catch (err) {
+              showInlineNotice(tBackend(String(err)));
+            }
+          } else {
+            await closeHealthCheckModal();
+            if (latestModalOpeners) await latestModalOpeners.openProxyPool(undefined, true);
+          }
+          return;
+        }
+        if (action === "restore_vault") {
+          try {
+            await invoke("run_persistent_keep_alive_now");
+            showInlineNotice(t("已触发保险库保活恢复，正在重新体检…"));
+            await runHealthCheckIntoOverlay(pid, uuid);
+          } catch (err) {
+            showInlineNotice(tBackend(String(err)));
+          }
+          return;
+        }
+        if (action === "refresh_quota") {
+          try {
+            if (pid === "cue") {
+              snapshot = await invoke<ManagerSnapshot>("refresh_cue_account_status", { uuid });
+            } else {
+              await invoke("trigger_quota_sync");
+            }
+            showInlineNotice(t("已刷新额度，正在重新体检…"));
+            await runHealthCheckIntoOverlay(pid, uuid);
+          } catch (err) {
+            showInlineNotice(tBackend(String(err)));
+          }
+          return;
+        }
+        if (action === "relogin") {
+          const isHarkOAuthWaiting = pid === "hark" && snapshot?.harkBrowserWaitingUuid === uuid;
+          await closeHealthCheckModal();
+          try {
+            if (pid === "cue") {
+              snapshot = await invoke<ManagerSnapshot>("start_cue_browser_login", { uuid });
+            } else if (pid === "dot") {
+              snapshot = await invoke<ManagerSnapshot>("start_dot_browser_login", { uuid });
+            } else if (isHarkOAuthWaiting) {
+              snapshot = await invoke<ManagerSnapshot>("reopen_hark_browser_login", { uuid });
+            } else {
+              await callCommand("switch_account", { providerId: pid, uuid }, null);
+            }
+            showInlineNotice(
+              t("已切换到「{0}」进行重新登录", acc ? sidebarAccountName(acc) : pid)
+            );
+            rerenderPreservingScroll();
+          } catch (err) {
+            showInlineNotice(tBackend(String(err)));
+          }
+        }
+      })();
+      return;
+    }
+
+    if (
+      target.closest("#desktop-memory-release-btn") ||
+      target.closest("#dash-memory-release-btn")
+    ) {
+      void releaseIdleDesktopWebviewsAction();
+      return;
+    }
+
+    const onboardBtn = target.closest<HTMLElement>("[data-onboarding-action]");
+    if (onboardBtn && snapshot) {
+      const act = onboardBtn.dataset.onboardingAction;
+      if (act === "sync") {
+        if (latestModalOpeners) {
+          void latestModalOpeners.openSync();
+        } else {
+          document.querySelector<HTMLButtonElement>("#sync-btn")?.click();
+        }
+      } else if (act === "pools") {
+        if (!isMobilePlatform(snapshot.platform)) {
+          desktopTab = "pools";
+          render();
+        } else if (latestModalOpeners) {
+          void latestModalOpeners.openProxyPool(undefined, true);
+        }
+      } else if (act === "dashboard") {
+        if (latestModalOpeners) void latestModalOpeners.openDashboard("overview", true);
+      } else if (act === "add-account") {
+        const defaultProv = snapshot.providers.find((p) => p.enabled)?.id ?? snapshot.selectedProviderId;
+        void openAddModalForProvider(defaultProv);
+      }
+      return;
+    }
+
+    const meQuickBtn = target.closest<HTMLElement>("[data-me-quick]");
+    if (meQuickBtn) {
+      const act = meQuickBtn.dataset.meQuick;
+      if (act === "sync") document.querySelector<HTMLButtonElement>("#sync-btn")?.click();
+      else if (act === "dashboard") document.querySelector<HTMLButtonElement>("#open-dashboard-btn")?.click();
+      else if (act === "notes") document.querySelector<HTMLButtonElement>("#open-notes-mobile-btn")?.click();
+      else if (act === "pools") document.querySelector<HTMLButtonElement>("#proxy-pool-btn")?.click();
+      else if (act === "settings") document.querySelector<HTMLButtonElement>("#settings-btn")?.click();
       return;
     }
 
@@ -19707,7 +20670,13 @@ async function bootstrap(): Promise<void> {
   });
 
   // Register independently; all listeners must be ready before fetching the initial state.
-  const subscriptions: Promise<unknown>[] = [ensureLanguageLoaded(getLanguage())];
+  const initialPlatformHint = /Android|iPhone|iPad|iPod/i.test(navigator.userAgent)
+    ? "mobile"
+    : "desktop";
+  const subscriptions: Promise<unknown>[] = [
+    ensureLocaleLoaded(getLanguage()),
+    ensurePlatformStylesLoaded(initialPlatformHint),
+  ];
   function subscribe<T>(name: string, handler: EventCallback<T>): void {
     subscriptions.push(listen<T>(name, handler));
   }
@@ -20378,6 +21347,11 @@ async function bootstrap(): Promise<void> {
         return;
       }
     }
+    if (ev.key === "Escape" && healthCheckOverlay) {
+      ev.preventDefault();
+      void closeHealthCheckModal();
+      return;
+    }
     if (ev.key === "Escape" && activeRemarkPopover) {
       ev.preventDefault();
       closeRemarkPopover();
@@ -20532,6 +21506,7 @@ async function bootstrap(): Promise<void> {
     }
   }
   document.documentElement.dataset.platform = snapshot.platform;
+  await ensurePlatformStylesLoaded(snapshot.platform);
   syncAndroidDocumentZoom(clampUiZoomPercent(snapshot.settings.uiZoomPercent));
   applyTheme();
   syncViewModeFromSnapshot(snapshot);

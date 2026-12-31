@@ -112,6 +112,8 @@ static BUILTIN_BROWSER_PROXY_MODE_CACHE: std::sync::OnceLock<std::sync::RwLock<S
 
 
 mod auth_flows;
+#[allow(unused_imports)]
+pub use auth_flows::{AccountHealthCheckReport, HealthCheckStage};
 mod direct_chat;
 mod group_chat;
 pub(crate) mod teamwork;
@@ -134,6 +136,16 @@ mod tests;
 
 #[allow(unused_imports)]
 use webview_scripts::*;
+
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopMemorySummary {
+  pub warm_view_count: usize,
+  pub idle_releasable_count: usize,
+  pub keep_ready_count: usize,
+  pub active_sidecar_listeners: usize,
+  pub released_count: usize,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -1288,6 +1300,8 @@ pub struct SessionManager {
   muse_network_windows: std::sync::Mutex<HashMap<AccountKey, HashSet<String>>>,
   store_disk_revision: AtomicU64,
   store_disk_written_revision: AtomicU64,
+  last_written_chats_sig: std::sync::Mutex<Option<(String, String)>>,
+  last_written_notes_sig: std::sync::Mutex<Option<u64>>,
   // Serialize profile deletion and incoming sync writes without holding inner across I/O.
   profile_mutation_lock: tokio::sync::Mutex<()>,
   proxy_config_lock: tokio::sync::Mutex<()>,
@@ -1350,6 +1364,7 @@ impl SessionManager {
     crate::proxy_bridge::automatic::initialize(&app_data_dir);
     let store_path = app_data_dir.join("accounts.json");
     let mut loaded = load_or_migrate_store(&store_path);
+    load_sharded_history_into_store(&app_data_dir, &mut loaded.store);
     #[cfg(desktop)]
     for pool in &mut loaded.store.proxy_pools {
       crate::singbox_sidecar::refresh_node_support(&mut pool.subscription_nodes);
@@ -1386,8 +1401,15 @@ impl SessionManager {
         healed_task_names = true;
       }
     }
+    let last_written_chats_sig = std::sync::Mutex::new(None);
+    let last_written_notes_sig = std::sync::Mutex::new(None);
     if healed_task_names {
-      let _ = save_store_atomic(&store_path, &loaded.store);
+      let _ = save_store_sharded_atomic(
+        &store_path,
+        &loaded.store,
+        &last_written_chats_sig,
+        &last_written_notes_sig,
+      );
     }
     crate::providers::sync_custom_providers(&loaded.store.custom_providers);
     let initial_minimize = loaded.store.settings.minimize_to_tray;
@@ -1413,6 +1435,7 @@ impl SessionManager {
     #[cfg(desktop)]
     let im_channels = crate::im_channel::ImChannelRuntime::new();
     let self_hosted_rt = crate::self_hosted_sync::SelfHostedRealtimeRuntime::new();
+    self_hosted_rt.set_outbox_dir(&app_data_dir);
 
     Self {
       current_seq: Arc::new(AtomicU64::new(INITIAL_SWITCH_SEQ)),
@@ -1442,6 +1465,8 @@ impl SessionManager {
       muse_network_windows: std::sync::Mutex::new(HashMap::new()),
       store_disk_revision: AtomicU64::new(0),
       store_disk_written_revision: AtomicU64::new(0),
+      last_written_chats_sig,
+      last_written_notes_sig,
       profile_mutation_lock: tokio::sync::Mutex::new(()),
       proxy_config_lock: tokio::sync::Mutex::new(()),
       proxy_config_version: AtomicU64::new(0),
@@ -3318,23 +3343,331 @@ impl SessionManager {
   }
 
   pub(super) fn compute_snapshot_hash(snap: &ManagerSnapshot) -> u64 {
-    use std::hash::Hasher;
-    struct HashWriter(std::collections::hash_map::DefaultHasher);
-    impl std::io::Write for HashWriter {
-      fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0.write(buf);
-        Ok(buf.len())
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+
+    snap.platform.hash(&mut h);
+    snap.selected_provider_id.hash(&mut h);
+    snap.active_account.hash(&mut h);
+    snap.switching_account.hash(&mut h);
+    snap.warm_accounts.hash(&mut h);
+    snap.last_committed.hash(&mut h);
+    snap.pending_cleanup.hash(&mut h);
+    snap.notice.hash(&mut h);
+    snap.modal_active.hash(&mut h);
+    snap.global_shortcut_active.hash(&mut h);
+    snap.global_shortcut_error.hash(&mut h);
+    snap.group_chats_version.hash(&mut h);
+    snap.local_team_tasks_version.hash(&mut h);
+    snap.group_chats.as_ref().map(ChatHistory::version).hash(&mut h);
+    snap.active_group_id.hash(&mut h);
+    snap.cue_direct_chats_version.hash(&mut h);
+    snap.cue_direct_chats.as_ref().map(ChatHistory::version).hash(&mut h);
+    snap.cue_browser_waiting_uuid.hash(&mut h);
+    snap.hark_browser_waiting_uuid.hash(&mut h);
+    snap.dot_browser_waiting_uuid.hash(&mut h);
+    snap.dot_oauth_authorize_url.hash(&mut h);
+    snap.official_relay_url.hash(&mut h);
+    snap.protocol_capture_enabled.hash(&mut h);
+
+    snap.providers.len().hash(&mut h);
+    for p in &snap.providers {
+      p.id.hash(&mut h);
+      p.name.hash(&mut h);
+      p.short_name.hash(&mut h);
+      p.enabled.hash(&mut h);
+      p.status_text.hash(&mut h);
+      p.entry_url.hash(&mut h);
+      p.homepage_url.hash(&mut h);
+      p.is_custom.hash(&mut h);
+    }
+
+    snap.accounts.len().hash(&mut h);
+    for acc in &snap.accounts {
+      acc.provider_id.hash(&mut h);
+      acc.uuid.hash(&mut h);
+      acc.alias.hash(&mut h);
+      acc.remark.hash(&mut h);
+      acc.account_email.hash(&mut h);
+      acc.account_email_manual.hash(&mut h);
+      acc.agent_name.hash(&mut h);
+      acc.created_at_ms.hash(&mut h);
+      acc.auto_alias.hash(&mut h);
+      acc.proxy_url.hash(&mut h);
+      acc.proxy_via_relay.hash(&mut h);
+      acc.proxy_pool_id.hash(&mut h);
+      acc.proxy_pool_node_id.hash(&mut h);
+      acc.proxy_session_nonce.hash(&mut h);
+      acc.timezone.hash(&mut h);
+      acc.avatar_url.hash(&mut h);
+      acc.quota_text.hash(&mut h);
+      acc.quota_percent.hash(&mut h);
+      if let Some(ref qd) = acc.quota_detail {
+        1u8.hash(&mut h);
+        qd.observed_at_ms.hash(&mut h);
+        qd.plan_label.hash(&mut h);
+        qd.plan_value.hash(&mut h);
+        qd.plan_subtext.hash(&mut h);
+        qd.plan_used_percent.hash(&mut h);
+        qd.extra_label.hash(&mut h);
+        qd.extra_value.hash(&mut h);
+        qd.extra_subtext.hash(&mut h);
+        qd.extra_used_percent.hash(&mut h);
+      } else {
+        0u8.hash(&mut h);
       }
-      fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
+      std::mem::discriminant(&acc.auth_state).hash(&mut h);
+      acc.auth_updated_at_ms.hash(&mut h);
+      acc.cookie_expires_at_ms.hash(&mut h);
+      acc.cookie_session_only.hash(&mut h);
+      acc.lightweight_chat.hash(&mut h);
+      acc.keep_ready.hash(&mut h);
+      acc.keep_ready_updated_at_ms.hash(&mut h);
+      acc.cue_agents.len().hash(&mut h);
+      for ca in &acc.cue_agents {
+        ca.agent_uid.hash(&mut h);
+        ca.session_uid.hash(&mut h);
+        ca.name.hash(&mut h);
+        ca.description.hash(&mut h);
+        ca.avatar_url.hash(&mut h);
+        ca.is_manus.hash(&mut h);
+        ca.is_custom.hash(&mut h);
+        ca.role_prompt.hash(&mut h);
+      }
+      acc.active_cue_agent_uid.hash(&mut h);
+    }
+
+    snap.conflicts.len().hash(&mut h);
+    for c in &snap.conflicts {
+      c.uuid.hash(&mut h);
+      c.providers.hash(&mut h);
+    }
+
+    let s = &snap.settings;
+    s.minimize_to_tray.hash(&mut h);
+    s.global_shortcut.hash(&mut h);
+    s.ui_zoom_percent.hash(&mut h);
+    s.auto_approve.hash(&mut h);
+    s.isolate_same_proxy_keep_alive.hash(&mut h);
+    s.max_warm_desktop_views.hash(&mut h);
+    s.idle_reclaim_mins.hash(&mut h);
+    s.silent_sync_interval_mins.hash(&mut h);
+    s.enable_protocol_transport.hash(&mut h);
+    s.reply_notification_enabled.hash(&mut h);
+    s.reply_sound_enabled.hash(&mut h);
+    s.reply_sound_preset.hash(&mut h);
+    s.reply_sound_volume.hash(&mut h);
+    s.reply_sound_custom_name.hash(&mut h);
+    s.reply_sound_custom_data_url.hash(&mut h);
+    s.notify_only_when_background.hash(&mut h);
+    s.ai_note_access_enabled.hash(&mut h);
+    s.low_quota_alert_threshold_pct.hash(&mut h);
+    s.auto_failover_enabled.hash(&mut h);
+    s.persistent_keep_alive_enabled.hash(&mut h);
+    s.mask_account_email.hash(&mut h);
+    if let Some(ref b) = s.main_window_bounds {
+      1u8.hash(&mut h);
+      (b.x, b.y, b.width, b.height, b.maximized).hash(&mut h);
+    } else {
+      0u8.hash(&mut h);
+    }
+    (
+      s.relay_proxy.enabled,
+      &s.relay_proxy.pool_id,
+      &s.relay_proxy.node_id,
+      &s.relay_proxy.manual_url,
+      s.relay_proxy.bypass_tun,
+    )
+      .hash(&mut h);
+    std::mem::discriminant(&s.webdav.provider).hash(&mut h);
+    (
+      &s.webdav.url,
+      &s.webdav.username,
+      &s.webdav.filename,
+      &s.webdav.gist_id,
+      &s.webdav.slot_id,
+      s.webdav.sync_events_cursor,
+      s.webdav.sync_failed_event_seq,
+      s.webdav.sync_realtime_enabled,
+      s.webdav.auto_sync_enabled,
+    )
+      .hash(&mut h);
+    (
+      s.webdav.auto_pull_on_startup,
+      s.webdav.auto_push_on_auth,
+      s.webdav.auto_pull_on_resume,
+      s.webdav.auto_push_interval_mins,
+      s.webdav.auto_include_proxy,
+      s.webdav.last_sync_at_ms,
+      s.webdav.last_remote_exported_at_ms,
+      s.webdav.last_remote_snapshot_revision,
+      &s.webdav.last_sync_status,
+    )
+      .hash(&mut h);
+    (
+      s.browser_bridge.enabled,
+      s.browser_bridge.port,
+      &s.browser_bridge.token,
+      s.browser_bridge.max_agent_steps,
+      s.browser_bridge.require_approval_for_sensitive,
+    )
+      .hash(&mut h);
+    s.im_channels.len().hash(&mut h);
+    for ch in &s.im_channels {
+      std::mem::discriminant(&ch.kind).hash(&mut h);
+      std::mem::discriminant(&ch.target_kind).hash(&mut h);
+      std::mem::discriminant(&ch.reply_mode).hash(&mut h);
+      (
+        &ch.id,
+        &ch.name,
+        ch.enabled,
+        &ch.target_group_id,
+        &ch.target_account,
+        ch.allow_all_senders,
+        &ch.allowed_senders,
+        &ch.wechat_base_url,
+        &ch.wechat_bot_id,
+        &ch.wechat_user_id,
+        &ch.qq_app_id,
+        ch.qq_sandbox,
+      )
+        .hash(&mut h);
+    }
+    s.builtin_browser_proxy_mode.hash(&mut h);
+    s.builtin_browser_bookmarks.len().hash(&mut h);
+    for bm in &s.builtin_browser_bookmarks {
+      (&bm.id, &bm.title, &bm.url).hash(&mut h);
+    }
+    (
+      s.muse_browser_plugin.enabled,
+      s.muse_browser_plugin.read_only,
+      s.muse_browser_plugin.allow_all_muse_background,
+      &s.muse_browser_plugin.relay_mode,
+      &s.muse_browser_plugin.custom_relay_url,
+      s.muse_browser_plugin.local_port,
+      &s.muse_browser_plugin.public_mcp_url,
+      s.muse_browser_plugin.auto_start_tunnel,
+      s.muse_browser_plugin.user_configured,
+      &s.muse_browser_plugin.bound_muse_uuids,
+    )
+      .hash(&mut h);
+
+    snap.external_agents.len().hash(&mut h);
+    for ext in &snap.external_agents {
+      std::mem::discriminant(&ext.kind).hash(&mut h);
+      (
+        &ext.id,
+        &ext.name,
+        &ext.base_url,
+        ext.api_key.len(),
+        &ext.model,
+        &ext.command,
+        &ext.args,
+        &ext.workdir,
+        ext.created_at_ms,
+      )
+        .hash(&mut h);
+    }
+
+    snap.proxy_pools.len().hash(&mut h);
+    for pool in &snap.proxy_pools {
+      (
+        &pool.id,
+        &pool.name,
+        &pool.proxies,
+        &pool.timezone,
+        &pool.subscription_url,
+        &pool.node_filter,
+        pool.subscription_updated_at_ms,
+        pool.bypass_tun,
+        pool.dynamic_rotating,
+        pool.updated_at_ms,
+        pool.subscription_nodes.len(),
+      )
+        .hash(&mut h);
+      for n in &pool.subscription_nodes {
+        (&n.id, &n.name, &n.protocol, &n.server, n.port, n.enabled, &n.unsupported).hash(&mut h);
       }
     }
-    let mut writer = HashWriter(std::collections::hash_map::DefaultHasher::new());
-    if serde_json::to_writer(&mut writer, snap).is_err() {
-      return 0;
+
+    snap.account_errors.len().hash(&mut h);
+    for err in &snap.account_errors {
+      (&err.provider_id, &err.uuid, &err.message).hash(&mut h);
     }
-    let h = writer.0.finish();
-    if h == 0 { 1 } else { h }
+
+    snap.custom_providers.len().hash(&mut h);
+    for cp in &snap.custom_providers {
+      (&cp.id, &cp.name, &cp.short_name, &cp.entry_url, &cp.allowed_hosts, cp.created_at_ms)
+        .hash(&mut h);
+    }
+
+    snap.prompt_templates.len().hash(&mut h);
+    for tpl in &snap.prompt_templates {
+      (&tpl.id, &tpl.shortcut, &tpl.title, &tpl.content).hash(&mut h);
+    }
+
+    hash_notes_into(&snap.notes, &mut h);
+
+    snap.scheduled_tasks.len().hash(&mut h);
+    for t in &snap.scheduled_tasks {
+      match t.schedule {
+        crate::storage::ScheduledTaskSchedule::Daily { hour, minute } => (0u8, hour, minute).hash(&mut h),
+        crate::storage::ScheduledTaskSchedule::Interval { every_mins } => (1u8, every_mins).hash(&mut h),
+      }
+      (
+        &t.id,
+        &t.title,
+        &t.provider_id,
+        &t.account_uuid,
+        &t.prompt,
+        t.enabled,
+        t.auto_failover_on_limit,
+        t.notify_on_finish,
+      )
+        .hash(&mut h);
+      (
+        t.last_run_at_ms,
+        &t.last_status,
+        &t.last_summary,
+        &t.monitor_url,
+        &t.monitor_condition,
+        &t.last_content_hash,
+        t.notify_im_channels,
+        t.created_at_ms,
+      )
+        .hash(&mut h);
+    }
+
+    (
+      snap.self_hosted_sync_status.connected,
+      snap.self_hosted_sync_status.connecting,
+      snap.self_hosted_sync_status.latest_seq,
+      &snap.self_hosted_sync_status.last_error,
+    )
+      .hash(&mut h);
+
+    snap.keep_ready_statuses.len().hash(&mut h);
+    for kr in &snap.keep_ready_statuses {
+      std::mem::discriminant(&kr.state).hash(&mut h);
+      (&kr.provider_id, &kr.uuid, kr.enabled, &kr.detail).hash(&mut h);
+    }
+
+    snap.active_routes.len().hash(&mut h);
+    for r in &snap.active_routes {
+      (
+        &r.provider_id,
+        &r.uuid,
+        &r.display_label,
+        &r.actual_proxy,
+        r.failover_active,
+        &r.pool_id,
+        &r.node_id,
+      )
+        .hash(&mut h);
+    }
+
+    let out = h.finish();
+    if out == 0 { 1 } else { out }
   }
 
   pub(super) fn bump_store_disk_revision(&self) -> u64 {
@@ -3374,9 +3707,33 @@ impl SessionManager {
         self.store_disk_revision.load(Ordering::Acquire),
       )
     };
-    tokio::task::spawn_blocking(move || save_store_atomic(&path, &store))
-      .await
-      .map_err(|e| format!("后台保存配置任务中断: {e}"))??;
+    let prev_chats_sig = self
+      .last_written_chats_sig
+      .lock()
+      .ok()
+      .and_then(|g| g.clone());
+    let prev_notes_sig = self
+      .last_written_notes_sig
+      .lock()
+      .ok()
+      .and_then(|g| *g);
+    let (next_chats_sig, next_notes_sig) = tokio::task::spawn_blocking(move || {
+      let chats_cell = std::sync::Mutex::new(prev_chats_sig);
+      let notes_cell = std::sync::Mutex::new(prev_notes_sig);
+      save_store_sharded_atomic(&path, &store, &chats_cell, &notes_cell)?;
+      Ok::<_, String>((
+        chats_cell.into_inner().ok().flatten(),
+        notes_cell.into_inner().ok().flatten(),
+      ))
+    })
+    .await
+    .map_err(|e| format!("后台保存配置任务中断: {e}"))??;
+    if let Ok(mut g) = self.last_written_chats_sig.lock() {
+      *g = next_chats_sig;
+    }
+    if let Ok(mut g) = self.last_written_notes_sig.lock() {
+      *g = next_notes_sig;
+    }
     self
       .store_disk_written_revision
       .fetch_max(snapshot_rev, Ordering::AcqRel);
@@ -3526,7 +3883,12 @@ impl SessionManager {
           self.store_disk_revision.load(Ordering::Acquire),
         )
       };
-      match save_store_atomic(&path, &store) {
+      match save_store_sharded_atomic(
+        &path,
+        &store,
+        &self.last_written_chats_sig,
+        &self.last_written_notes_sig,
+      ) {
         Ok(()) => {
           self
             .store_disk_written_revision
@@ -4006,6 +4368,8 @@ impl SessionManager {
       let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(60));
       interval.tick().await;
       let mut last_tick_wall_ms = now_ms();
+      #[cfg(desktop)]
+      let mut bg_backoff_tick: u8 = 0;
       loop {
         interval.tick().await;
         let now = now_ms();
@@ -4035,6 +4399,22 @@ impl SessionManager {
               mgr_plugin.sync_muse_browser_plugin_runtime(&app_plugin).await;
             });
           }
+        }
+        #[cfg(desktop)]
+        let skip_heavy_bg = if !woke_from_sleep && main_window_out_of_sight() {
+          bg_backoff_tick = (bg_backoff_tick + 1) % 3;
+          bg_backoff_tick != 0
+        } else {
+          bg_backoff_tick = 0;
+          false
+        };
+        #[cfg(not(desktop))]
+        let skip_heavy_bg = false;
+        if skip_heavy_bg {
+          mgr_periodic
+            .run_due_scheduled_tasks_tick(&app_periodic)
+            .await;
+          continue;
         }
         let interval_mins = {
           let locked = mgr_periodic.inner.lock().await;
@@ -4071,8 +4451,17 @@ impl SessionManager {
       tauri::async_runtime::spawn(async move {
         let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(120));
         interval.tick().await;
+        let mut bg_reclaim_tick: u8 = 0;
         loop {
           interval.tick().await;
+          if main_window_out_of_sight() {
+            bg_reclaim_tick = (bg_reclaim_tick + 1) % 3;
+            if bg_reclaim_tick != 0 {
+              continue;
+            }
+          } else {
+            bg_reclaim_tick = 0;
+          }
           mgr_reclaim.reclaim_idle_desktop_webviews(&app_reclaim).await;
           mgr_reclaim.sweep_orphan_account_webviews(&app_reclaim).await;
           mgr_reclaim
@@ -4081,14 +4470,14 @@ impl SessionManager {
         }
       });
 
-      // 每 5 秒读一次系统内存压力（一次 sysctl，开销可忽略）。紧张时收紧保温池并回收；
-      // 恢复正常时补齐因内存紧张而暂缓的「保持就绪」账号。
+      // 前台每 5 秒、隐藏/最小化时退避至 15 秒读一次系统内存压力（一次 sysctl，开销极低）。
+      // 紧张时收紧保温池并回收；恢复正常时补齐因内存紧张而暂缓的「保持就绪」账号。
       let mgr_pressure = Arc::clone(self);
       let app_pressure = app.clone();
       tauri::async_runtime::spawn(async move {
-        let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(5));
         loop {
-          interval.tick().await;
+          let delay_secs = if main_window_out_of_sight() { 15 } else { 5 };
+          tokio::time::sleep(tokio::time::Duration::from_secs(delay_secs)).await;
           let level = crate::memory_pressure::read_system();
           let changed = crate::memory_pressure::update(level);
           if changed {
@@ -4883,6 +5272,95 @@ impl SessionManager {
     };
     if let Some(snap) = snap_opt {
       self.emit_snapshot(app, &snap);
+    }
+  }
+
+  pub async fn get_desktop_memory_summary(&self) -> DesktopMemorySummary {
+    #[cfg(desktop)]
+    {
+      let locked = self.inner.lock().await;
+      let needs_auth_members = Self::group_needs_auth_members(&locked);
+      let warm_view_count = locked.warm_pool.len();
+      let keep_ready_count = locked
+        .warm_pool
+        .keys()
+        .filter(|k| Self::is_account_keep_ready_locked(&locked, k))
+        .count();
+      let idle_releasable_count = locked
+        .warm_pool
+        .iter()
+        .filter(|(k, entry)| {
+          entry.paint_ready
+            && locked.active_slot.as_ref().map(|s| &s.account_key) != Some(*k)
+            && !Self::has_active_work(&locked, k)
+            && !needs_auth_members.contains(*k)
+            && !Self::is_account_keep_ready_locked(&locked, k)
+        })
+        .count();
+      DesktopMemorySummary {
+        warm_view_count,
+        idle_releasable_count,
+        keep_ready_count,
+        active_sidecar_listeners: crate::singbox_sidecar::active_listener_count(),
+        released_count: 0,
+      }
+    }
+    #[cfg(not(desktop))]
+    {
+      DesktopMemorySummary::default()
+    }
+  }
+
+  pub async fn release_idle_desktop_webviews(&self, app: &AppHandle) -> DesktopMemorySummary {
+    #[cfg(desktop)]
+    {
+      let (summary, snap_opt) = {
+        let mut locked = self.inner.lock().await;
+        let needs_auth_members = Self::group_needs_auth_members(&locked);
+        let victims: Vec<AccountKey> = locked
+          .warm_pool
+          .iter()
+          .filter(|(k, entry)| {
+            entry.paint_ready
+              && locked.active_slot.as_ref().map(|s| &s.account_key) != Some(*k)
+              && !Self::has_active_work(&locked, k)
+              && !needs_auth_members.contains(*k)
+              && !Self::is_account_keep_ready_locked(&locked, k)
+          })
+          .map(|(k, _)| k.clone())
+          .collect();
+        let mut released_count = 0usize;
+        for victim in victims {
+          if let Some(entry) = locked.warm_pool.remove(&victim) {
+            Self::close_warm_entry(app, entry);
+            released_count += 1;
+          }
+        }
+        let warm_view_count = locked.warm_pool.len();
+        let keep_ready_count = locked
+          .warm_pool
+          .keys()
+          .filter(|k| Self::is_account_keep_ready_locked(&locked, k))
+          .count();
+        let summary = DesktopMemorySummary {
+          warm_view_count,
+          idle_releasable_count: 0,
+          keep_ready_count,
+          active_sidecar_listeners: crate::singbox_sidecar::active_listener_count(),
+          released_count,
+        };
+        let snap_opt = (released_count > 0).then(|| Self::snapshot_from_locked(&locked));
+        (summary, snap_opt)
+      };
+      if let Some(snap) = snap_opt {
+        self.emit_snapshot(app, &snap);
+      }
+      summary
+    }
+    #[cfg(not(desktop))]
+    {
+      let _ = app;
+      DesktopMemorySummary::default()
     }
   }
 
@@ -6258,7 +6736,7 @@ impl SessionManager {
         .iter()
         .find(|a| a.provider_id == provider_id && a.uuid == probe_uuid);
       let alias_opt = saved_acc.map(|a| a.alias.clone());
-      let resolved = Self::resolve_account_pool_route_candidates(
+      let resolved_res = Self::resolve_account_pool_route_candidates(
         &locked.store,
         pool_id,
         probe_uuid,
@@ -6267,11 +6745,66 @@ impl SessionManager {
         saved_acc.and_then(|a| a.proxy_session_nonce.as_deref()),
         proxy_pool_node_id,
         true,
-      )?;
+      );
+      let req_node_clean = proxy_pool_node_id.map(str::trim).filter(|s| !s.is_empty());
+      let resolved = match resolved_res {
+        Ok(Some(found)) => Some(found),
+        Ok(None) => {
+          #[cfg(desktop)]
+          if let Some(pool) = locked.store.proxy_pools.iter().find(|p| p.id == pool_id) {
+            if let Some((sub_node, mode_label)) =
+              select_temp_probe_subscription_node(pool, probe_uuid, req_node_clean)
+            {
+              let pool_name = pool.name.clone();
+              let bypass_tun = pool.bypass_tun;
+              drop(locked);
+              let mut result = crate::singbox_sidecar::probe_pool_node_temp(
+                pool_id,
+                &pool_name,
+                &sub_node,
+                bypass_tun,
+                mode_label,
+                &entry_url,
+              )
+              .await
+              .map_err(|e| redact_proxy_credentials_in_text(&e))?;
+              result.message = redact_proxy_credentials_in_text(&result.message);
+              return Ok(result);
+            }
+          }
+          None
+        }
+        Err(err) => {
+          #[cfg(desktop)]
+          if req_node_clean.is_some_and(|pref| !pref.starts_with("manual:")) {
+            if let Some(pool) = locked.store.proxy_pools.iter().find(|p| p.id == pool_id) {
+              if let Some((sub_node, mode_label)) =
+                select_temp_probe_subscription_node(pool, probe_uuid, req_node_clean)
+              {
+                let pool_name = pool.name.clone();
+                let bypass_tun = pool.bypass_tun;
+                drop(locked);
+                let mut result = crate::singbox_sidecar::probe_pool_node_temp(
+                  pool_id,
+                  &pool_name,
+                  &sub_node,
+                  bypass_tun,
+                  mode_label,
+                  &entry_url,
+                )
+                .await
+                .map_err(|e| redact_proxy_credentials_in_text(&e))?;
+                result.message = redact_proxy_credentials_in_text(&result.message);
+                return Ok(result);
+              }
+            }
+          }
+          return Err(err);
+        }
+      };
       let Some((pool_name, candidates, expected_idx, pinned, dynamic_rotating)) = resolved else {
         return Err("所选代理池内没有可用节点（如已勾选订阅节点请先保存代理池）".to_string());
       };
-      let req_node_clean = proxy_pool_node_id.map(str::trim).filter(|s| !s.is_empty());
       let matches_saved_binding = saved_acc.is_some_and(|acc| {
         acc.proxy_pool_id.as_deref().map(str::trim) == Some(pool_id)
           && acc.proxy_pool_node_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) == req_node_clean
@@ -11213,4 +11746,496 @@ impl SessionManager {
     urls
   }
 
+}
+
+const CHATS_HISTORY_SHARD_FILE: &str = "chats_history.json";
+const NOTES_STORE_SHARD_FILE: &str = "notes_store.json";
+const SHARD_SCHEMA_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ChatsHistoryShard {
+  #[serde(default)]
+  version: u32,
+  #[serde(default)]
+  group_chats: ChatHistory<GroupChatRecord>,
+  #[serde(default)]
+  cue_direct_chats: ChatHistory<CueDirectChatRecord>,
+}
+
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct NotesStoreShard {
+  #[serde(default)]
+  version: u32,
+  #[serde(default)]
+  notes: Vec<NoteRecord>,
+}
+
+fn hash_notes_into<H: std::hash::Hasher>(notes: &[NoteRecord], h: &mut H) {
+  use std::hash::Hash;
+  notes.len().hash(h);
+  for n in notes {
+    (
+      &n.id,
+      &n.title,
+      n.content.len(),
+      &n.content,
+      &n.tags,
+      n.pinned,
+      &n.source_label,
+      n.created_at_ms,
+      n.updated_at_ms,
+    )
+      .hash(h);
+  }
+}
+
+fn hash_notes(notes: &[NoteRecord]) -> u64 {
+  use std::hash::Hasher;
+  let mut h = std::collections::hash_map::DefaultHasher::new();
+  hash_notes_into(notes, &mut h);
+  h.finish()
+}
+
+fn write_json_file_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
+  use std::io::Write;
+  if let Some(parent) = path.parent() {
+    std::fs::create_dir_all(parent).map_err(|e| format!("创建存储目录失败: {e}"))?;
+  }
+  let bytes = serde_json::to_vec(value).map_err(|e| format!("序列化分片数据失败: {e}"))?;
+  let tmp_name = format!(
+    "{}.tmp.{}",
+    path
+      .file_name()
+      .and_then(|n| n.to_str())
+      .unwrap_or("shard.json"),
+    Uuid::new_v4().simple()
+  );
+  let tmp_path = path.with_file_name(tmp_name);
+  let write_res = (|| -> std::io::Result<()> {
+    let mut file = std::fs::File::create(&tmp_path)?;
+    file.write_all(&bytes)?;
+    file.sync_all()?;
+    Ok(())
+  })();
+  if let Err(err) = write_res {
+    let _ = std::fs::remove_file(&tmp_path);
+    return Err(format!("写入分片临时文件失败: {err}"));
+  }
+  if let Err(err) = std::fs::rename(&tmp_path, path) {
+    #[cfg(windows)]
+    {
+      if path.exists() {
+        let _ = std::fs::remove_file(path);
+        if std::fs::rename(&tmp_path, path).is_ok() {
+          return Ok(());
+        }
+      }
+    }
+    let _ = std::fs::remove_file(&tmp_path);
+    return Err(format!("替换分片文件失败: {err}"));
+  }
+  Ok(())
+}
+
+fn recover_stale_inflight_messages(messages: &mut [GroupChatMessage]) {
+  for msg in messages {
+    if matches!(
+      msg.status,
+      GroupReplyStatus::Queued | GroupReplyStatus::Sending | GroupReplyStatus::Streaming
+    ) {
+      if msg.content.trim().is_empty() {
+        msg
+          .error
+          .get_or_insert_with(|| "上次应用退出时未完成生成".to_string());
+        msg.status = GroupReplyStatus::Error;
+      } else {
+        msg.status = GroupReplyStatus::Done;
+      }
+    } else if msg.status == GroupReplyStatus::WaitingApproval && msg.pending_approval.is_none() {
+      msg
+        .error
+        .get_or_insert_with(|| "上次授权请求状态不完整".to_string());
+      msg.status = GroupReplyStatus::Error;
+    }
+  }
+}
+
+fn load_sharded_history_into_store(app_data_dir: &Path, store: &mut AccountsStoreFile) {
+  let chats_path = app_data_dir.join(CHATS_HISTORY_SHARD_FILE);
+  if store.group_chats.is_empty() && store.cue_direct_chats.is_empty() && chats_path.exists() {
+    match std::fs::read(&chats_path)
+      .ok()
+      .and_then(|bytes| serde_json::from_slice::<ChatsHistoryShard>(&bytes).ok())
+    {
+      Some(mut shard) => {
+        for chat in &mut shard.group_chats {
+          recover_stale_inflight_messages(&mut chat.messages);
+        }
+        for chat in &mut shard.cue_direct_chats {
+          recover_stale_inflight_messages(&mut chat.messages);
+          for topic in &mut chat.archived_topics {
+            recover_stale_inflight_messages(&mut topic.messages);
+          }
+        }
+        store.group_chats = shard.group_chats;
+        store.cue_direct_chats = shard.cue_direct_chats;
+      }
+      None => {
+        crate::applog!("[store-shard] failed to parse {}", chats_path.display());
+      }
+    }
+  }
+  let notes_path = app_data_dir.join(NOTES_STORE_SHARD_FILE);
+  if store.notes.is_empty() && notes_path.exists() {
+    match std::fs::read(&notes_path)
+      .ok()
+      .and_then(|bytes| serde_json::from_slice::<NotesStoreShard>(&bytes).ok())
+    {
+      Some(shard) => {
+        store.notes = shard.notes;
+      }
+      None => {
+        crate::applog!("[store-shard] failed to parse {}", notes_path.display());
+      }
+    }
+  }
+}
+
+fn save_store_sharded_atomic(
+  store_path: &Path,
+  store: &AccountsStoreFile,
+  last_chats_sig: &std::sync::Mutex<Option<(String, String)>>,
+  last_notes_sig: &std::sync::Mutex<Option<u64>>,
+) -> Result<(), String> {
+  let app_data_dir = store_path.parent().unwrap_or_else(|| Path::new("."));
+  let chats_path = app_data_dir.join(CHATS_HISTORY_SHARD_FILE);
+  let notes_path = app_data_dir.join(NOTES_STORE_SHARD_FILE);
+
+  let chats_sig = (store.group_chats.version(), store.cue_direct_chats.version());
+  let need_chats = !chats_path.exists()
+    || last_chats_sig
+      .lock()
+      .ok()
+      .and_then(|g| g.clone())
+      .as_ref()
+      != Some(&chats_sig);
+  if need_chats {
+    let shard = ChatsHistoryShard {
+      version: SHARD_SCHEMA_VERSION,
+      group_chats: store.group_chats.clone(),
+      cue_direct_chats: store.cue_direct_chats.clone(),
+    };
+    write_json_file_atomic(&chats_path, &shard)?;
+    if let Ok(mut g) = last_chats_sig.lock() {
+      *g = Some(chats_sig);
+    }
+  }
+
+  let notes_sig = hash_notes(&store.notes);
+  let need_notes = !notes_path.exists()
+    || last_notes_sig.lock().ok().and_then(|g| *g) != Some(notes_sig);
+  if need_notes {
+    let shard = NotesStoreShard {
+      version: SHARD_SCHEMA_VERSION,
+      notes: store.notes.clone(),
+    };
+    write_json_file_atomic(&notes_path, &shard)?;
+    if let Ok(mut g) = last_notes_sig.lock() {
+      *g = Some(notes_sig);
+    }
+  }
+
+  // Keep accounts.json compact while shards hold append-heavy chat history and notes.
+  let mut compact = store.clone();
+  compact.group_chats = ChatHistory::default();
+  compact.cue_direct_chats = ChatHistory::default();
+  compact.notes = Vec::new();
+  save_store_atomic(store_path, &compact)
+}
+
+#[cfg(any(desktop, test))]
+fn select_temp_probe_subscription_node(
+  pool: &ProxyPool,
+  probe_uuid: &str,
+  preferred_node_id: Option<&str>,
+) -> Option<(crate::storage::SubscriptionNode, &'static str)> {
+  let clean_pref = preferred_node_id.map(str::trim).filter(|s| !s.is_empty());
+  if let Some(pref) = clean_pref {
+    if pref.starts_with("manual:") {
+      return None;
+    }
+    let node = pool
+      .subscription_nodes
+      .iter()
+      .find(|n| n.id == pref && n.enabled && n.unsupported.is_none())?;
+    return Some((node.clone(), "固定"));
+  }
+  let runnable: Vec<&crate::storage::SubscriptionNode> = pool
+    .subscription_nodes
+    .iter()
+    .filter(|n| n.enabled && n.unsupported.is_none())
+    .collect();
+  if runnable.is_empty() {
+    return None;
+  }
+  let idx = crate::proxy_bridge::hash_pool_node_index(probe_uuid, runnable.len());
+  let mode_label = if pool.dynamic_rotating {
+    "动态轮换"
+  } else {
+    "自动"
+  };
+  Some((runnable[idx].clone(), mode_label))
+}
+
+#[cfg(test)]
+mod sharded_store_tests {
+  use super::*;
+
+  #[tokio::test]
+  async fn sharded_store_save_reload_and_legacy_single_file_migration() {
+    let dir = std::env::temp_dir().join(format!("maam-shard-test-{}", Uuid::new_v4().simple()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let store_path = dir.join("accounts.json");
+
+    // 1. Seed a legacy single-file accounts.json with embedded chats and notes (no shard files).
+    let mut legacy = AccountsStoreFile::default();
+    let acc_key = AccountKey {
+      provider_id: ProviderId::muse(),
+      uuid: "11111111-1111-4111-8111-111111111111".to_string(),
+    };
+    legacy.accounts.push(AccountRecord {
+      provider_id: acc_key.provider_id.clone(),
+      uuid: acc_key.uuid.clone(),
+      alias: "测试账号".to_string(),
+      remark: None,
+      account_email: None,
+      account_email_manual: false,
+      agent_name: None,
+      created_at_ms: 100,
+      auto_alias: false,
+      proxy_url: None,
+      proxy_via_relay: false,
+      proxy_pool_id: None,
+      proxy_pool_node_id: None,
+      proxy_session_nonce: None,
+      timezone: None,
+      avatar_url: None,
+      quota_text: None,
+      quota_percent: None,
+      quota_detail: None,
+      auth_state: AuthState::Authenticated,
+      auth_updated_at_ms: 100,
+      cookie_expires_at_ms: None,
+      cookie_session_only: false,
+      lightweight_chat: false,
+      keep_ready: false,
+      keep_ready_updated_at_ms: None,
+      cue_agents: Vec::new(),
+      active_cue_agent_uid: None,
+    });
+    legacy.group_chats.push(GroupChatRecord {
+      id: "grp-1".to_string(),
+      name: "研发群".to_string(),
+      members: vec![acc_key.clone()],
+      member_roles: Vec::new(),
+      shared_context: "ctx".to_string(),
+      shared_skills: Vec::new(),
+      thread_bindings: Vec::new(),
+      workflow_mode: GroupWorkflowMode::Parallel,
+      max_relay_hops: 1,
+      commander: None,
+      messages: Vec::new(),
+      created_at_ms: 100,
+    });
+    legacy.cue_direct_chats.push(CueDirectChatRecord {
+      provider_id: Some(acc_key.provider_id.clone()),
+      account_uuid: acc_key.uuid.clone(),
+      thread_url: Some("https://muse.ai/chat/1".to_string()),
+      last_remote_event_id: None,
+      active_topic_id: None,
+      active_topic_title: None,
+      archived_topics: Vec::new(),
+      messages: Vec::new(),
+    });
+    legacy.notes.push(NoteRecord {
+      id: "note-1".to_string(),
+      title: "架构笔记".to_string(),
+      content: "分片存储验证".to_string(),
+      tags: vec!["perf".to_string()],
+      pinned: true,
+      source_label: None,
+      created_at_ms: 100,
+      updated_at_ms: 100,
+    });
+    save_store_atomic(&store_path, &legacy).unwrap();
+    assert!(!dir.join(CHATS_HISTORY_SHARD_FILE).exists());
+    assert!(!dir.join(NOTES_STORE_SHARD_FILE).exists());
+
+    // 2. Legacy load migrates transparently into memory.
+    let mgr = SessionManager::new(dir.clone());
+    {
+      let locked = mgr.inner.lock().await;
+      assert_eq!(locked.store.group_chats.len(), 1);
+      assert_eq!(locked.store.cue_direct_chats.len(), 1);
+      assert_eq!(locked.store.notes.len(), 1);
+    }
+
+    // 3. Flush persists chats_history.json & notes_store.json and compacts accounts.json.
+    mgr.schedule_debounced_store_save();
+    mgr.flush_pending_store_save().await.unwrap();
+    assert!(dir.join(CHATS_HISTORY_SHARD_FILE).exists());
+    assert!(dir.join(NOTES_STORE_SHARD_FILE).exists());
+
+    let compact_disk = load_or_migrate_store(&store_path).store;
+    assert!(compact_disk.group_chats.is_empty());
+    assert!(compact_disk.cue_direct_chats.is_empty());
+    assert!(compact_disk.notes.is_empty());
+
+    // 4. Reloading via SessionManager::new restores all sharded data identically,
+    //    and recovers any stale in-flight messages left from an unclean exit.
+    {
+      let chats_path = dir.join(CHATS_HISTORY_SHARD_FILE);
+      let mut shard: ChatsHistoryShard =
+        serde_json::from_slice(&std::fs::read(&chats_path).unwrap()).unwrap();
+      shard.group_chats[0].messages.push(GroupChatMessage {
+        id: "m-inflight-empty".to_string(),
+        role: "assistant".to_string(),
+        sender: Some(acc_key.clone()),
+        sender_name: "测试账号".to_string(),
+        content: String::new(),
+        created_at_ms: 101,
+        status: GroupReplyStatus::Streaming,
+        targets: Vec::new(),
+        error: None,
+        stage_label: None,
+        hop_depth: 0,
+        auto_routed_channel: None,
+        media: Vec::new(),
+        pending_approval: None,
+        remote_id: None,
+        note_actions: Vec::new(),
+      });
+      shard.cue_direct_chats[0].messages.push(GroupChatMessage {
+        id: "m-inflight-partial".to_string(),
+        role: "assistant".to_string(),
+        sender: Some(acc_key.clone()),
+        sender_name: "测试账号".to_string(),
+        content: "partial text".to_string(),
+        created_at_ms: 102,
+        status: GroupReplyStatus::Streaming,
+        targets: Vec::new(),
+        error: None,
+        stage_label: None,
+        hop_depth: 0,
+        auto_routed_channel: None,
+        media: Vec::new(),
+        pending_approval: None,
+        remote_id: None,
+        note_actions: Vec::new(),
+      });
+      write_json_file_atomic(&chats_path, &shard).unwrap();
+    }
+    let mgr2 = SessionManager::new(dir.clone());
+    {
+      let locked = mgr2.inner.lock().await;
+      assert_eq!(locked.store.group_chats.len(), 1);
+      assert_eq!(locked.store.group_chats[0].name, "研发群");
+      assert_eq!(
+        locked.store.group_chats[0].messages[0].status,
+        GroupReplyStatus::Error
+      );
+      assert!(locked.store.group_chats[0].messages[0].error.is_some());
+      assert_eq!(locked.store.cue_direct_chats.len(), 1);
+      assert_eq!(
+        locked.store.cue_direct_chats[0].account_uuid,
+        "11111111-1111-4111-8111-111111111111"
+      );
+      assert_eq!(
+        locked.store.cue_direct_chats[0].messages[0].status,
+        GroupReplyStatus::Done
+      );
+      assert_eq!(locked.store.notes.len(), 1);
+      assert_eq!(locked.store.notes[0].title, "架构笔记");
+    }
+
+    // 5. Structural snapshot hash reflects mutations without JSON serialization.
+    let mut snap = mgr2.get_snapshot().await;
+    let h0 = SessionManager::compute_snapshot_hash(&snap);
+    assert_ne!(h0, 0);
+    assert_eq!(SessionManager::compute_snapshot_hash(&snap), h0);
+    snap.notice = Some("changed".to_string());
+    let h1 = SessionManager::compute_snapshot_hash(&snap);
+    assert_ne!(h1, h0);
+    snap.notes[0].title = "新标题".to_string();
+    let h2 = SessionManager::compute_snapshot_hash(&snap);
+    assert_ne!(h2, h1);
+    snap.settings.mask_account_email = true;
+    let h3 = SessionManager::compute_snapshot_hash(&snap);
+    assert_ne!(h3, h2);
+
+    // 6. SessionManager::new initializes self_hosted_rt outbox dir so early failures persist.
+    mgr2
+      .self_hosted_rt
+      .enqueue_outbox_event(crate::self_hosted_sync::PendingOutboxEvent {
+        event_id: "evt-startup-1".to_string(),
+        kind: "group_delete".to_string(),
+        entity_id: "grp-1".to_string(),
+        payload: crate::self_hosted_sync::SyncEventPayload::GroupDelete {
+          group_id: "grp-1".to_string(),
+          deleted_at_ms: 100,
+        },
+        created_at_ms: 100,
+      });
+    assert!(dir.join("self_hosted_outbox.json").exists());
+
+    let _ = std::fs::remove_dir_all(&dir);
+  }
+
+  #[test]
+  fn select_temp_probe_subscription_node_handles_unassigned_pools() {
+    let mk_node = |id: &str, enabled: bool, unsupported: Option<&str>| {
+      crate::storage::SubscriptionNode {
+        id: id.to_string(),
+        name: format!("Node-{id}"),
+        protocol: "vless".to_string(),
+        server: "example.com".to_string(),
+        port: 443,
+        outbound: serde_json::json!({}),
+        enabled,
+        unsupported: unsupported.map(str::to_string),
+      }
+    };
+    let pool = ProxyPool {
+      id: "pool-unassigned".to_string(),
+      name: "Unassigned".to_string(),
+      proxies: Vec::new(),
+      timezone: None,
+      subscription_url: None,
+      node_filter: None,
+      subscription_nodes: vec![
+        mk_node("n-disabled", false, None),
+        mk_node("n-unsup", true, Some("bad")),
+        mk_node("n-ok", true, None),
+      ],
+      subscription_updated_at_ms: None,
+      bypass_tun: true,
+      dynamic_rotating: false,
+      updated_at_ms: 1,
+    };
+
+    let auto_pick = select_temp_probe_subscription_node(&pool, "probe000", None).unwrap();
+    assert_eq!(auto_pick.0.id, "n-ok");
+    assert_eq!(auto_pick.1, "自动");
+
+    let pinned_pick = select_temp_probe_subscription_node(&pool, "probe000", Some("n-ok")).unwrap();
+    assert_eq!(pinned_pick.0.id, "n-ok");
+    assert_eq!(pinned_pick.1, "固定");
+
+    assert!(select_temp_probe_subscription_node(&pool, "probe000", Some("n-disabled")).is_none());
+    assert!(select_temp_probe_subscription_node(&pool, "probe000", Some("n-unsup")).is_none());
+    assert!(select_temp_probe_subscription_node(&pool, "probe000", Some("manual:http://1.2.3.4")).is_none());
+  }
 }

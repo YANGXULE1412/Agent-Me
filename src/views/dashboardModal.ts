@@ -1,8 +1,9 @@
 import { escapeHtml, t, tBackend, tHtml } from "../i18n";
 import type { ModalMode } from "../state/uiTypes";
-import type { ManagerSnapshot, ProviderId } from "../types";
+import type { DesktopMemorySummary, ManagerSnapshot, ProviderId } from "../types";
 import {
   findAccountPageError,
+  isMobilePlatform,
   localizeAccountAlias,
   localizeProviderShortName,
   sidebarAccountName,
@@ -21,7 +22,9 @@ import { collectDashboardAlertItems } from "../utils/search";
 export function renderDashboardModalHtml(
   state: ManagerSnapshot,
   dModal: Extract<ModalMode, { kind: "dashboard" }>,
-  overlayClass: string
+  overlayClass: string,
+  memorySummary?: DesktopMemorySummary | null,
+  memoryReleasing = false
 ): string {
   const enabledProvs = state.providers.filter((p) => p.enabled);
   const enabledSet = new Set(enabledProvs.map((p) => p.id));
@@ -211,6 +214,7 @@ export function renderDashboardModalHtml(
                           <td>
                             <div class="dash-ops-cell">
                               <button class="mini-btn" data-dash-switch-provider="${escapeHtml(acc.providerId)}" data-dash-switch-uuid="${escapeHtml(acc.uuid)}" type="button">${tHtml("切换")}</button>
+                              <button class="mini-btn" data-open-health-check-provider="${escapeHtml(acc.providerId)}" data-open-health-check-uuid="${escapeHtml(acc.uuid)}" type="button">${tHtml("体检")}</button>
                               <button class="mini-btn danger" data-provider-id="${escapeHtml(acc.providerId)}" data-remove-uuid="${escapeHtml(acc.uuid)}" type="button">${tHtml("移除")}</button>
                             </div>
                           </td>
@@ -531,6 +535,24 @@ export function renderDashboardModalHtml(
                <button id="dash-task-new-btn" class="btn primary" type="button">${tHtml("+ 新建定时任务")}</button>
              </div>`;
 
+  const desktopMemoryBarHtml =
+    !isMobilePlatform(state.platform) && memorySummary
+      ? `
+        <div class="dash-memory-bar">
+          <span class="wx-memory-summary-text">${escapeHtml(
+            t(
+              "热网页 {0} · 可释放 {1} · 常驻 {2} · 代理监听 {3}",
+              memorySummary.warmViewCount,
+              memorySummary.idleReleasableCount,
+              memorySummary.keepReadyCount,
+              memorySummary.activeSidecarListeners
+            )
+          )}</span>
+          <button id="dash-memory-release-btn" class="mini-btn" type="button" ${memoryReleasing || memorySummary.idleReleasableCount === 0 ? "disabled" : ""}>${memoryReleasing ? tHtml("释放中…") : tHtml("释放闲置网页")}</button>
+        </div>
+      `
+      : "";
+
   return `
       <div class="${overlayClass}" role="dialog" aria-modal="true">
         <div class="modal-card dashboard-modal-card">
@@ -541,6 +563,7 @@ export function renderDashboardModalHtml(
             </div>
             ${rightActionHtml}
           </div>
+          ${desktopMemoryBarHtml}
           <div class="dash-tabs-bar" role="tablist">
             <button class="dash-tab-btn ${activeTab === "overview" ? "active" : ""}" data-dash-tab="overview" type="button">${tHtml("额度与状态")}</button>
             <button class="dash-tab-btn ${activeTab === "metrics" ? "active" : ""}" data-dash-tab="metrics" type="button">${tHtml("7天统计排行")}</button>

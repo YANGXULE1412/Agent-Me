@@ -1,5 +1,45 @@
 use super::*;
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct HealthCheckStage {
+  pub id: String,
+  pub title: String,
+  pub status: String,
+  pub detail: String,
+  pub latency_ms: Option<u64>,
+  pub suggested_action: Option<String>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountHealthCheckReport {
+  pub provider_id: String,
+  pub uuid: String,
+  pub checked_at_ms: u64,
+  pub overall: String,
+  pub stages: Vec<HealthCheckStage>,
+}
+
+fn aggregate_health_check_overall(stages: &[HealthCheckStage]) -> String {
+  if stages.iter().any(|s| s.status == "error") {
+    "error".to_string()
+  } else if stages.iter().any(|s| s.status == "warn") {
+    "warn".to_string()
+  } else {
+    "ok".to_string()
+  }
+}
+
+fn sanitize_proxy_display(url: &Url) -> String {
+  let scheme = url.scheme();
+  let host = url.host_str().unwrap_or("localhost");
+  match url.port_or_known_default() {
+    Some(port) => format!("{scheme}://{host}:{port}"),
+    None => format!("{scheme}://{host}"),
+  }
+}
+
 impl SessionManager {
   pub(super) async fn read_multi_host_cookie_header(
     &self,
@@ -3134,4 +3174,520 @@ impl SessionManager {
     self.clear_account_data(app, "dot", raw_uuid).await
   }
 
+  pub async fn run_account_health_check(
+    &self,
+    app: &AppHandle,
+    raw_provider_id: &str,
+    raw_uuid: &str,
+  ) -> Result<AccountHealthCheckReport, String> {
+    let _ = app;
+    let provider_id = ProviderId::parse(raw_provider_id)
+      .ok_or_else(|| format!("不支持的平台标识：{raw_provider_id}"))?;
+    let uuid = normalize_uuid(raw_uuid).ok_or_else(|| "无效的账号 UUID".to_string())?;
+    let key = AccountKey {
+      provider_id: provider_id.clone(),
+      uuid: uuid.clone(),
+    };
+
+    let (
+      app_data_dir,
+      homepage_url,
+      strict_proxy_res,
+      auth_state,
+      cookie_expires_at_ms,
+      quota_text,
+      quota_percent,
+      quota_detail,
+      enable_protocol_transport,
+      page_error,
+    ) = {
+      let locked = self.inner.lock().await;
+      let acc = locked
+        .store
+        .accounts
+        .iter()
+        .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
+        .ok_or_else(|| "未找到对应的账号".to_string())?;
+      let spec = resolve_provider(&key.provider_id)
+        .ok_or_else(|| "未找到对应的平台配置".to_string())?;
+      let homepage = if !spec.info.homepage_url.trim().is_empty() {
+        spec.info.homepage_url.clone()
+      } else {
+        spec.info.entry_url.clone()
+      };
+      (
+        locked.app_data_dir.clone(),
+        homepage,
+        Self::resolve_account_effective_proxy_strict(&locked.store, acc),
+        acc.auth_state.clone(),
+        acc.cookie_expires_at_ms,
+        acc.quota_text.clone(),
+        acc.quota_percent,
+        acc.quota_detail.clone(),
+        locked.store.settings.enable_protocol_transport || acc.lightweight_chat,
+        locked.account_page_errors.get(&key).cloned(),
+      )
+    };
+
+    let now = now_ms();
+    let mut stages = Vec::with_capacity(4);
+
+    // Stage 1: proxy_tunnel
+    let mut effective_proxy: Option<Url> = None;
+    let proxy_ok: bool;
+    match strict_proxy_res {
+      Err(err) => {
+        proxy_ok = false;
+        stages.push(HealthCheckStage {
+          id: "proxy_tunnel".to_string(),
+          title: "代理隧道".to_string(),
+          status: "error".to_string(),
+          detail: format!("代理配置不可用：{err}"),
+          latency_ms: None,
+          suggested_action: Some("switch_node".to_string()),
+        });
+      }
+      Ok(None) => {
+        proxy_ok = true;
+        stages.push(HealthCheckStage {
+          id: "proxy_tunnel".to_string(),
+          title: "代理隧道".to_string(),
+          status: "ok".to_string(),
+          detail: "当前账号使用直连网络（未绑定代理）".to_string(),
+          latency_ms: None,
+          suggested_action: None,
+        });
+      }
+      Ok(Some(proxy_url)) => {
+        let display_proxy = sanitize_proxy_display(&proxy_url);
+        match crate::proxy_bridge::resolve_local_http_proxy(&proxy_url) {
+          Err(err) => {
+            proxy_ok = false;
+            stages.push(HealthCheckStage {
+              id: "proxy_tunnel".to_string(),
+              title: "代理隧道".to_string(),
+              status: "error".to_string(),
+              detail: format!("本地代理桥接初始化失败（{display_proxy}）：{err}"),
+              latency_ms: None,
+              suggested_action: Some("switch_node".to_string()),
+            });
+          }
+          Ok(local_proxy) => {
+            let host = local_proxy.host_str().unwrap_or("127.0.0.1").to_string();
+            let port = local_proxy.port_or_known_default().unwrap_or(80);
+            let started = std::time::Instant::now();
+            let tcp_res = tokio::time::timeout(
+              std::time::Duration::from_secs(4),
+              tokio::net::TcpStream::connect((host.as_str(), port)),
+            )
+            .await;
+            let ms = started.elapsed().as_millis() as u64;
+            match tcp_res {
+              Ok(Ok(_stream)) => {
+                proxy_ok = true;
+                effective_proxy = Some(proxy_url);
+                stages.push(HealthCheckStage {
+                  id: "proxy_tunnel".to_string(),
+                  title: "代理隧道".to_string(),
+                  status: "ok".to_string(),
+                  detail: format!("代理隧道连通正常（{display_proxy}）"),
+                  latency_ms: Some(ms),
+                  suggested_action: None,
+                });
+              }
+              Ok(Err(err)) => {
+                proxy_ok = false;
+                stages.push(HealthCheckStage {
+                  id: "proxy_tunnel".to_string(),
+                  title: "代理隧道".to_string(),
+                  status: "error".to_string(),
+                  detail: format!("代理端口不可达（{display_proxy}）：{err}"),
+                  latency_ms: Some(ms),
+                  suggested_action: Some("switch_node".to_string()),
+                });
+              }
+              Err(_) => {
+                proxy_ok = false;
+                stages.push(HealthCheckStage {
+                  id: "proxy_tunnel".to_string(),
+                  title: "代理隧道".to_string(),
+                  status: "error".to_string(),
+                  detail: format!("连接代理端口超时（{display_proxy}）"),
+                  latency_ms: Some(ms),
+                  suggested_action: Some("switch_node".to_string()),
+                });
+              }
+            }
+          }
+        }
+      }
+    }
+
+    // Stage 2: target_reachability
+    if !proxy_ok {
+      stages.push(HealthCheckStage {
+        id: "target_reachability".to_string(),
+        title: "目标站可达".to_string(),
+        status: "skipped".to_string(),
+        detail: "代理隧道异常，已跳过目标站连通性检测".to_string(),
+        latency_ms: None,
+        suggested_action: Some("switch_node".to_string()),
+      });
+    } else {
+      let target_host = Url::parse(&homepage_url)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_string))
+        .unwrap_or_else(|| homepage_url.clone());
+      match crate::protocol_client::build_fresh_protocol_http_client(effective_proxy.as_ref(), 6) {
+        Err(err) => {
+          stages.push(HealthCheckStage {
+            id: "target_reachability".to_string(),
+            title: "目标站可达".to_string(),
+            status: "error".to_string(),
+            detail: format!("构造检测客户端失败：{err}"),
+            latency_ms: None,
+            suggested_action: Some("switch_node".to_string()),
+          });
+        }
+        Ok(client) => {
+          let started = std::time::Instant::now();
+          let probe_res = tokio::time::timeout(std::time::Duration::from_secs(6), async {
+            let resp = client.head(&homepage_url).send().await;
+            match resp {
+              Ok(r) if r.status().as_u16() == 405 => client.get(&homepage_url).send().await,
+              other => other,
+            }
+          })
+          .await;
+          let ms = started.elapsed().as_millis() as u64;
+          match probe_res {
+            Ok(Ok(resp)) => {
+              let code = resp.status().as_u16();
+              let is_cf_block = code == 403
+                && resp
+                  .headers()
+                  .get("cf-mitigated")
+                  .and_then(|v| v.to_str().ok())
+                  .is_some();
+              if (200..400).contains(&code) || code == 401 {
+                stages.push(HealthCheckStage {
+                  id: "target_reachability".to_string(),
+                  title: "目标站可达".to_string(),
+                  status: "ok".to_string(),
+                  detail: format!("目标站 {target_host} 响应正常（HTTP {code}）"),
+                  latency_ms: Some(ms),
+                  suggested_action: None,
+                });
+              } else if is_cf_block || code == 403 || code == 429 || code == 503 {
+                stages.push(HealthCheckStage {
+                  id: "target_reachability".to_string(),
+                  title: "目标站可达".to_string(),
+                  status: "warn".to_string(),
+                  detail: format!(
+                    "目标站 {target_host} 返回 HTTP {code}（可能触发 Cloudflare/风控限制，建议切换节点）"
+                  ),
+                  latency_ms: Some(ms),
+                  suggested_action: Some("switch_node".to_string()),
+                });
+              } else {
+                stages.push(HealthCheckStage {
+                  id: "target_reachability".to_string(),
+                  title: "目标站可达".to_string(),
+                  status: "warn".to_string(),
+                  detail: format!("目标站 {target_host} 返回异常状态码 HTTP {code}"),
+                  latency_ms: Some(ms),
+                  suggested_action: Some("switch_node".to_string()),
+                });
+              }
+            }
+            Ok(Err(err)) => {
+              stages.push(HealthCheckStage {
+                id: "target_reachability".to_string(),
+                title: "目标站可达".to_string(),
+                status: "error".to_string(),
+                detail: format!(
+                  "无法访问 {target_host}：{}",
+                  crate::protocol_client::format_reqwest_error(&err)
+                ),
+                latency_ms: Some(ms),
+                suggested_action: Some("switch_node".to_string()),
+              });
+            }
+            Err(_) => {
+              stages.push(HealthCheckStage {
+                id: "target_reachability".to_string(),
+                title: "目标站可达".to_string(),
+                status: "error".to_string(),
+                detail: format!("访问目标站 {target_host} 超时（>6s）"),
+                latency_ms: Some(ms),
+                suggested_action: Some("switch_node".to_string()),
+              });
+            }
+          }
+        }
+      }
+    }
+
+    // Stage 3: cookie_vault
+    let vault_dir = app_data_dir.clone();
+    let vault_key = key.clone();
+    let vault_entry = tokio::task::spawn_blocking(move || {
+      crate::cookie_vault::load_account_cookies(&vault_dir, &vault_key)
+    })
+    .await
+    .ok()
+    .flatten();
+    let vault_count = vault_entry.as_ref().map_or(0, |e| e.cookies.len());
+    let has_vault = vault_count > 0;
+    let cookie_stage = if auth_state == AuthState::Authenticated {
+      if let Some(exp) = cookie_expires_at_ms {
+        if exp <= now {
+          HealthCheckStage {
+            id: "cookie_vault".to_string(),
+            title: "Cookie 与保险库".to_string(),
+            status: "error".to_string(),
+            detail: if has_vault {
+              format!("登录 Cookie 已过期，可尝试从保险库恢复（共 {vault_count} 条）或重新登录")
+            } else {
+              "登录 Cookie 已过期且本地无备份，需要重新登录".to_string()
+            },
+            latency_ms: None,
+            suggested_action: Some(if has_vault {
+              "restore_vault".to_string()
+            } else {
+              "relogin".to_string()
+            }),
+          }
+        } else if exp.saturating_sub(now) < 3 * 86_400 * 1000 {
+          HealthCheckStage {
+            id: "cookie_vault".to_string(),
+            title: "Cookie 与保险库".to_string(),
+            status: "warn".to_string(),
+            detail: format!("登录态有效，但 Cookie 将在 3 天内过期（保险库备份 {vault_count} 条）"),
+            latency_ms: None,
+            suggested_action: Some("relogin".to_string()),
+          }
+        } else if has_vault {
+          HealthCheckStage {
+            id: "cookie_vault".to_string(),
+            title: "Cookie 与保险库".to_string(),
+            status: "ok".to_string(),
+            detail: format!("登录态正常，保险库已加密备份 {vault_count} 条 Cookie"),
+            latency_ms: None,
+            suggested_action: None,
+          }
+        } else {
+          HealthCheckStage {
+            id: "cookie_vault".to_string(),
+            title: "Cookie 与保险库".to_string(),
+            status: "warn".to_string(),
+            detail: "登录态正常，但本地保险库暂无加密备份".to_string(),
+            latency_ms: None,
+            suggested_action: None,
+          }
+        }
+      } else if has_vault {
+        HealthCheckStage {
+          id: "cookie_vault".to_string(),
+          title: "Cookie 与保险库".to_string(),
+          status: "ok".to_string(),
+          detail: format!("登录态正常，保险库已加密备份 {vault_count} 条 Cookie"),
+          latency_ms: None,
+          suggested_action: None,
+        }
+      } else {
+        HealthCheckStage {
+          id: "cookie_vault".to_string(),
+          title: "Cookie 与保险库".to_string(),
+          status: "warn".to_string(),
+          detail: "登录态正常，但本地保险库暂无加密备份".to_string(),
+          latency_ms: None,
+          suggested_action: None,
+        }
+      }
+    } else if has_vault {
+      HealthCheckStage {
+        id: "cookie_vault".to_string(),
+        title: "Cookie 与保险库".to_string(),
+        status: "warn".to_string(),
+        detail: format!("账号当前未登录，但保险库保留了 {vault_count} 条历史 Cookie 备份"),
+        latency_ms: None,
+        suggested_action: Some("restore_vault".to_string()),
+      }
+    } else {
+      HealthCheckStage {
+        id: "cookie_vault".to_string(),
+        title: "Cookie 与保险库".to_string(),
+        status: "error".to_string(),
+        detail: "账号尚未登录，且保险库无可用备份".to_string(),
+        latency_ms: None,
+        suggested_action: Some("relogin".to_string()),
+      }
+    };
+    stages.push(cookie_stage);
+
+    // Stage 4: protocol_quota
+    let supports_protocol = provider_id.is_muse()
+      || provider_id.is_hark()
+      || provider_id.is_cue()
+      || provider_id.is_xiaodou()
+      || provider_id.is_dot();
+    let proto_stage = if auth_state != AuthState::Authenticated {
+      HealthCheckStage {
+        id: "protocol_quota".to_string(),
+        title: "协议与额度".to_string(),
+        status: "skipped".to_string(),
+        detail: "账号尚未登录，已跳过协议与额度检查".to_string(),
+        latency_ms: None,
+        suggested_action: Some("relogin".to_string()),
+      }
+    } else if !supports_protocol {
+      HealthCheckStage {
+        id: "protocol_quota".to_string(),
+        title: "协议与额度".to_string(),
+        status: "ok".to_string(),
+        detail: "该站点使用内置网页会话模式（无独立协议额度接口）".to_string(),
+        latency_ms: None,
+        suggested_action: None,
+      }
+    } else if !enable_protocol_transport {
+      HealthCheckStage {
+        id: "protocol_quota".to_string(),
+        title: "协议与额度".to_string(),
+        status: "warn".to_string(),
+        detail: "原生协议通道已关闭，当前仅走网页模式".to_string(),
+        latency_ms: None,
+        suggested_action: None,
+      }
+    } else if let Some(err) = page_error.filter(|e| !e.trim().is_empty()) {
+      HealthCheckStage {
+        id: "protocol_quota".to_string(),
+        title: "协议与额度".to_string(),
+        status: "error".to_string(),
+        detail: format!("最近会话状态异常：{err}"),
+        latency_ms: None,
+        suggested_action: Some("relogin".to_string()),
+      }
+    } else if quota_percent == Some(0)
+      || quota_detail
+        .as_ref()
+        .and_then(|d| d.plan_used_percent)
+        .is_some_and(|p| p >= 100)
+    {
+      HealthCheckStage {
+        id: "protocol_quota".to_string(),
+        title: "协议与额度".to_string(),
+        status: "warn".to_string(),
+        detail: format!(
+          "原生协议可用，但当前额度已用尽（{}）",
+          quota_text.as_deref().unwrap_or("0%")
+        ),
+        latency_ms: None,
+        suggested_action: Some("refresh_quota".to_string()),
+      }
+    } else if let Some(ref detail) = quota_detail {
+      let stale = detail
+        .observed_at_ms
+        .is_some_and(|ts| now.saturating_sub(ts) > 30 * 60 * 1000);
+      if stale {
+        HealthCheckStage {
+          id: "protocol_quota".to_string(),
+          title: "协议与额度".to_string(),
+          status: "warn".to_string(),
+          detail: format!(
+            "原生协议就绪，但额度信息超过 30 分钟未更新（{}）",
+            quota_text.as_deref().unwrap_or(&detail.plan_value)
+          ),
+          latency_ms: None,
+          suggested_action: Some("refresh_quota".to_string()),
+        }
+      } else {
+        HealthCheckStage {
+          id: "protocol_quota".to_string(),
+          title: "协议与额度".to_string(),
+          status: "ok".to_string(),
+          detail: format!(
+            "原生协议就绪，当前额度：{}",
+            quota_text.as_deref().unwrap_or(&detail.plan_value)
+          ),
+          latency_ms: None,
+          suggested_action: None,
+        }
+      }
+    } else if let Some(ref qt) = quota_text.filter(|t| !t.trim().is_empty() && !t.contains("正在同步")) {
+      HealthCheckStage {
+        id: "protocol_quota".to_string(),
+        title: "协议与额度".to_string(),
+        status: "ok".to_string(),
+        detail: format!("原生协议就绪，当前状态：{qt}"),
+        latency_ms: None,
+        suggested_action: None,
+      }
+    } else {
+      HealthCheckStage {
+        id: "protocol_quota".to_string(),
+        title: "协议与额度".to_string(),
+        status: "warn".to_string(),
+        detail: "原生协议已启用，尚未拉取到最新额度信息".to_string(),
+        latency_ms: None,
+        suggested_action: Some("refresh_quota".to_string()),
+      }
+    };
+    stages.push(proto_stage);
+
+    let overall = aggregate_health_check_overall(&stages);
+    Ok(AccountHealthCheckReport {
+      provider_id: provider_id.as_str().to_string(),
+      uuid,
+      checked_at_ms: now_ms(),
+      overall,
+      stages,
+    })
+  }
+
+}
+
+#[cfg(test)]
+mod health_check_tests {
+  use super::*;
+
+  fn stage(id: &str, status: &str) -> HealthCheckStage {
+    HealthCheckStage {
+      id: id.to_string(),
+      title: id.to_string(),
+      status: status.to_string(),
+      detail: String::new(),
+      latency_ms: None,
+      suggested_action: None,
+    }
+  }
+
+  #[test]
+  fn aggregate_health_check_overall_prioritizes_error_then_warn_then_ok() {
+    assert_eq!(
+      aggregate_health_check_overall(&[stage("proxy_tunnel", "ok"), stage("cookie_vault", "skipped")]),
+      "ok"
+    );
+    assert_eq!(
+      aggregate_health_check_overall(&[stage("proxy_tunnel", "ok"), stage("protocol_quota", "warn")]),
+      "warn"
+    );
+    assert_eq!(
+      aggregate_health_check_overall(&[
+        stage("proxy_tunnel", "warn"),
+        stage("target_reachability", "error"),
+        stage("cookie_vault", "ok"),
+      ]),
+      "error"
+    );
+  }
+
+  #[test]
+  fn sanitize_proxy_display_omits_credentials() {
+    let url = Url::parse("http://alice:secret123@proxy.example.com:8080").unwrap();
+    let shown = sanitize_proxy_display(&url);
+    assert_eq!(shown, "http://proxy.example.com:8080");
+    assert!(!shown.contains("alice"));
+    assert!(!shown.contains("secret123"));
+  }
 }

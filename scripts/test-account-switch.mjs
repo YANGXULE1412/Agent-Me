@@ -743,3 +743,82 @@ console.log("Account remark/email formatting and search checks passed.");
   assert.deepEqual(sortVisible(filterByRemark(sampleAccounts, "生图")).map((a) => a.uuid), ["a2"]);
 }
 console.log("Drag listEl capture, remark filter and visible shortcut order checks passed.");
+
+// Wave 2 regression checks: platform CSS split, 60-msg chat windowing, delegated root controls,
+// quota handoff, parallel compare + stop round, health check, quick start, desktop memory & i18n.
+{
+  const { readFileSync } = await import("node:fs");
+  const path = await import("node:path");
+  const mainSrc = readFileSync(path.join(process.cwd(), "src/main.ts"), "utf8");
+  const stylesSrc = readFileSync(path.join(process.cwd(), "src/styles.css"), "utf8");
+  const dashSrc = readFileSync(path.join(process.cwd(), "src/views/dashboardModal.ts"), "utf8");
+  const { english } = await loadModule("src/locales/en.ts");
+
+  // Platform CSS split: styles.css must NOT eagerly @import desktop-wx.css or mobile-wx.css
+  assert.equal(stylesSrc.includes('desktop-wx.css'), false, "desktop-wx.css must be dynamically imported per platform");
+  assert.equal(stylesSrc.includes('mobile-wx.css'), false, "mobile-wx.css must be dynamically imported per platform");
+  assert.match(stylesSrc, /@import "\.\/styles\/artifacts\.css";/);
+  assert.match(mainSrc, /async function ensurePlatformStylesLoaded/);
+  assert.match(mainSrc, /import\("\.\/styles\/mobile-wx\.css"\)/);
+  assert.match(mainSrc, /import\("\.\/styles\/desktop-wx\.css"\)/);
+  assert.match(mainSrc, /ensureLocaleLoaded\(/);
+
+  // Default long-chat message windowing + jump window expansion
+  assert.match(mainSrc, /const CHAT_WINDOW_PAGE_SIZE = 40;/);
+  assert.match(mainSrc, /function ensureMessageInRenderWindow\(/);
+
+  // Audit P1-3, P1-4, P2-1 regression guards:
+  // - remainingPct uses quotaDetail.planUsedPercent (100 - used) or acc.quotaPercent directly (never 100 - quotaPercent)
+  // - Hark relogin only calls reopen_hark_browser_login when harkBrowserWaitingUuid matches
+  // - setModal clears healthCheckOverlay when opening another modal
+  assert.equal(mainSrc.includes("100 - target.quotaPercent"), false, "quotaPercent is already remaining %, must not invert");
+  assert.match(mainSrc, /function resolveRemainingQuotaPercent\(/);
+  assert.match(mainSrc, /snapshot\?\.harkBrowserWaitingUuid === uuid/);
+  assert.match(mainSrc, /if \(isActive\) \{\s*healthCheckOverlay = null;/);
+
+  // Delegated root listeners & Wave 2 features
+  for (const marker of [
+    "data-toggle-collapse-msg",
+    "data-artifact-toggle",
+    "data-save-artifact-note",
+    "data-quota-handoff-to-uuid",
+    "data-group-stop-round",
+    "data-group-stop-msg",
+    "data-group-toggle-compare",
+    "data-adopt-group-conclusion-ctx",
+    "data-open-health-check-uuid",
+    "data-health-fix",
+    "data-gs-kind",
+    "data-onboarding-action",
+    "data-me-quick",
+    "desktop-memory-release-btn",
+    "dash-memory-release-btn",
+    "renderCollapsibleAssistantMarkdown",
+    "cancel_group_message",
+    "run_account_health_check",
+    "get_desktop_memory_summary",
+    "release_idle_desktop_webviews",
+  ]) {
+    assert.ok(mainSrc.includes(marker), `missing Wave 2 wiring in src/main.ts: ${marker}`);
+  }
+  assert.ok(dashSrc.includes("data-open-health-check-uuid"), "Dashboard missing health check trigger");
+  assert.ok(dashSrc.includes("dash-memory-release-btn"), "Dashboard missing idle webview release button");
+
+  for (const key of [
+    "当前账号已限额 · 一键携上下文切至「{0}」({1}%)",
+    "停止本轮",
+    "并排对比",
+    "列表视图",
+    "采纳为结论",
+    "全文消息与笔记 ({0})",
+    "一键体检",
+    "欢迎使用 AgentMe",
+    "扫码克隆旧设备全部配置",
+    "添加首个 AI 账号",
+    "加载更早消息（剩余 {0} 条）",
+    "释放闲置网页",
+  ]) {
+    assert.ok(typeof english[key] === "string" && english[key].length > 0, `missing Wave 2 EN key: ${key}`);
+  }
+}
+console.log("Wave 2 platform split, windowing, delegation and i18n checks passed.");

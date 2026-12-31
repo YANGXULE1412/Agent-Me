@@ -911,3 +911,42 @@ export interface ChatStreamDeltaEvent {
   content: string;
   historyVersion?: string;
 }
+
+export type HealthCheckStageId =
+  | "proxy_tunnel"
+  | "target_reachability"
+  | "cookie_vault"
+  | "protocol_quota";
+
+export type HealthCheckStageStatus = "ok" | "warn" | "error" | "skipped";
+
+export type HealthCheckSuggestedAction =
+  | "switch_node"
+  | "restore_vault"
+  | "relogin"
+  | "refresh_quota";
+
+export interface HealthCheckStage {
+  id: HealthCheckStageId;
+  title: string;
+  status: HealthCheckStageStatus;
+  detail: string;
+  latencyMs?: number | null;
+  suggestedAction?: HealthCheckSuggestedAction | null;
+}
+
+export interface AccountHealthCheckReport {
+  providerId: string;
+  uuid: string;
+  checkedAtMs: number;
+  overall: "ok" | "warn" | "error";
+  stages: HealthCheckStage[];
+}
+
+export interface DesktopMemorySummary {
+  warmViewCount: number;
+  idleReleasableCount: number;
+  keepReadyCount: number;
+  activeSidecarListeners: number;
+  releasedCount: number;
+}

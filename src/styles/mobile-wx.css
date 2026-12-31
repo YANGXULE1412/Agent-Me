@@ -2841,3 +2841,22 @@ body.wx-col-resizing * {
   flex-shrink: 0;
   margin-top: 2px;
 }
+
+/* ====== Wave 2 Mobile Responsive Overrides ====== */
+.onboarding-quickstart.is-mobile {
+  width: 100%;
+  padding: 16px 14px;
+}
+
+.onboarding-quickstart.is-mobile .onboarding-qs-grid {
+  grid-template-columns: 1fr;
+}
+
+.wx-mobile .group-compare-grid {
+  grid-template-columns: 1fr;
+}
+
+.wx-mobile .quota-handoff-banner {
+  flex-direction: column;
+  align-items: stretch;
+}

@@ -3194,6 +3194,25 @@ mod desktop_runtime {
       .and_then(|r| r.clone())
   }
 
+  pub fn active_listener_count() -> usize {
+    let pool_nodes = POOL_LOCAL_URLS
+      .get()
+      .and_then(|m| m.read().ok())
+      .map(|r| r.values().map(Vec::len).sum::<usize>())
+      .unwrap_or(0);
+    let relay = RELAY_LOCAL_URL
+      .get()
+      .and_then(|m| m.read().ok())
+      .and_then(|r| r.as_ref().map(|_| 1usize))
+      .unwrap_or(0);
+    let chains = CHAINED_ACCOUNT_URLS
+      .get()
+      .and_then(|m| m.read().ok())
+      .map(|r| r.len())
+      .unwrap_or(0);
+    pool_nodes + relay + chains
+  }
+
   fn detect_physical_bypass_interface() -> BypassIfaceProbe {
     #[cfg(target_os = "macos")]
     {
@@ -3405,8 +3424,12 @@ mod desktop_runtime {
       }
     }
     let empty_pinned: HashSet<&str> = HashSet::new();
+    let referenced_pools = collect_referenced_pool_ids(accounts, relay, &bb_mode);
     let mut flat_items: Vec<(String, &SubscriptionNode, bool)> = Vec::new();
     for pool in pools {
+      if !referenced_pools.contains(pool.id.as_str()) {
+        continue;
+      }
       let pinned = pinned_by_pool.get(pool.id.as_str()).unwrap_or(&empty_pinned);
       for node in collect_active_pool_nodes_prioritized(pool, pinned) {
         flat_items.push((pool.id.clone(), node, pool.bypass_tun));
@@ -3564,6 +3587,73 @@ mod desktop_runtime {
     Ok(result)
   }
 
+  pub async fn probe_pool_node_temp(
+    pool_id: &str,
+    pool_name: &str,
+    node: &SubscriptionNode,
+    bypass_tun: bool,
+    mode_label: &str,
+    entry_url: &str,
+  ) -> Result<crate::platform::ProxyTestResult, String> {
+    let bypass_iface = if bypass_tun {
+      match detect_physical_bypass_interface_cached().await {
+        BypassIfaceProbe::Found(iface) => Some(iface),
+        BypassIfaceProbe::NoTunActive => None,
+        BypassIfaceProbe::Failed(reason) => {
+          set_last_bypass_warning(Some(format!(
+            "代理池({}) 绕过 TUN 物理网卡探测失败（{reason}）",
+            pool_name
+          )));
+          None
+        }
+      }
+    } else {
+      None
+    };
+
+    let items = vec![(pool_id.to_string(), node, bypass_tun)];
+    let plan = mihomo_runtime::Plan::prepare(
+      &items,
+      None,
+      &[],
+      bypass_iface.as_deref(),
+      false,
+    )
+    .await?;
+    let (proxy_str, local_name) = {
+      let local = plan
+        .routes
+        .nodes
+        .get(&(pool_id.to_string(), node.id.clone()))
+        .ok_or_else(|| format!("节点「{}」临时探测启动失败", node.name))?;
+      (
+        crate::platform::format_account_proxy(&local.url),
+        local.name.clone(),
+      )
+    };
+    let (res, exit_info) = tokio::join!(
+      crate::platform::test_account_proxy(entry_url, &proxy_str),
+      crate::platform::probe_proxy_exit_ip(&proxy_str)
+    );
+    drop(plan);
+
+    let mut result = res?;
+    let route_tag = format!("池「{}」· {} ({})", pool_name, local_name, mode_label);
+    result.route_label = Some(route_tag.clone());
+    if let Some((ip, loc)) = exit_info {
+      let loc_part = loc
+        .as_ref()
+        .map(|l| format!(" ({l})"))
+        .unwrap_or_default();
+      result.exit_ip = Some(ip.clone());
+      result.exit_location = loc;
+      result.message = format!("{route_tag} · {} · 出口 {ip}{loc_part}", result.message);
+    } else {
+      result.message = format!("{route_tag} · {}", result.message);
+    }
+    Ok(result)
+  }
+
   pub async fn test_subscription_nodes_temp(
     nodes: &[SubscriptionNode],
     bypass_tun: bool,
@@ -3702,15 +3792,46 @@ mod desktop_runtime {
   }
 }
 
+#[cfg(any(desktop, test))]
+fn collect_referenced_pool_ids<'a>(
+  accounts: &'a [crate::storage::AccountRecord],
+  relay: &'a crate::storage::RelayProxyConfig,
+  bb_mode: &'a str,
+) -> HashSet<&'a str> {
+  let mut referenced = HashSet::new();
+  for acc in accounts {
+    if let Some(pid) = acc.proxy_pool_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+      referenced.insert(pid);
+    }
+  }
+  if relay.enabled {
+    if let Some(pid) = relay.pool_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+      referenced.insert(pid);
+    }
+  }
+  if let Some(rest) = bb_mode.strip_prefix("pool:") {
+    let pid = rest.split(':').next().unwrap_or("").trim();
+    if !pid.is_empty() {
+      referenced.insert(pid);
+    }
+  }
+  referenced
+}
+
 #[cfg(desktop)]
 pub(crate) use desktop_runtime::chained_account_spec;
 #[cfg(desktop)]
 #[allow(unused_imports)]
 pub use desktop_runtime::{
-  get_chained_account_proxy, get_pool_local_nodes, get_pool_local_proxies, get_relay_local_proxy,
-  probe_chained_proxy_temp, shutdown_all, sync_pools, sync_runtime, take_last_bypass_warning,
-  test_subscription_nodes_temp,
+  active_listener_count, get_chained_account_proxy, get_pool_local_nodes, get_pool_local_proxies,
+  get_relay_local_proxy, probe_chained_proxy_temp, probe_pool_node_temp, shutdown_all, sync_pools,
+  sync_runtime, take_last_bypass_warning, test_subscription_nodes_temp,
 };
+
+#[cfg(not(desktop))]
+pub fn active_listener_count() -> usize {
+  0
+}
 
 #[cfg(not(desktop))]
 pub fn get_pool_local_nodes(_pool_id: &str) -> Vec<PoolLocalNode> {
@@ -3744,6 +3865,19 @@ pub async fn probe_chained_proxy_temp(
 }
 
 #[cfg(not(desktop))]
+#[allow(dead_code)]
+pub async fn probe_pool_node_temp(
+  _pool_id: &str,
+  _pool_name: &str,
+  _node: &SubscriptionNode,
+  _bypass_tun: bool,
+  _mode_label: &str,
+  _entry_url: &str,
+) -> Result<crate::platform::ProxyTestResult, String> {
+  Err("当前平台不支持内置订阅节点临时探测".to_string())
+}
+
+#[cfg(not(desktop))]
 pub fn shutdown_all() {}
 
 #[cfg(not(desktop))]
@@ -3770,6 +3904,66 @@ mod tests {
     assert!(is_runnable_node(&nodes[1]));
     assert!(!is_runnable_node(&nodes[2]));
     assert_eq!(nodes[0].outbound["version"], "4a");
+  }
+
+  #[test]
+  fn collect_referenced_pool_ids_skips_unreferenced_pools_and_disabled_relay() {
+    let mut acc = crate::storage::AccountRecord {
+      provider_id: crate::providers::ProviderId::muse(),
+      uuid: "u-ref".to_string(),
+      alias: "test".to_string(),
+      remark: None,
+      account_email: None,
+      account_email_manual: false,
+      agent_name: None,
+      created_at_ms: 1,
+      auto_alias: false,
+      proxy_url: None,
+      proxy_via_relay: false,
+      proxy_pool_id: Some("pool-acc".to_string()),
+      proxy_pool_node_id: None,
+      proxy_session_nonce: None,
+      timezone: None,
+      avatar_url: None,
+      quota_text: None,
+      quota_percent: None,
+      quota_detail: None,
+      auth_state: crate::storage::AuthState::Authenticated,
+      auth_updated_at_ms: 1,
+      cookie_expires_at_ms: None,
+      cookie_session_only: false,
+      lightweight_chat: false,
+      keep_ready: false,
+      keep_ready_updated_at_ms: None,
+      cue_agents: Vec::new(),
+      active_cue_agent_uid: None,
+    };
+    let disabled_relay = crate::storage::RelayProxyConfig {
+      enabled: false,
+      pool_id: Some("pool-disabled-relay".to_string()),
+      node_id: None,
+      manual_url: None,
+      bypass_tun: true,
+    };
+    let accs1 = [acc.clone()];
+    let refs = collect_referenced_pool_ids(&accs1, &disabled_relay, "pool:pool-bb:node1");
+    assert!(refs.contains("pool-acc"));
+    assert!(refs.contains("pool-bb"));
+    assert!(!refs.contains("pool-disabled-relay"));
+    assert!(!refs.contains("pool-unused"));
+
+    acc.proxy_pool_id = None;
+    let enabled_relay = crate::storage::RelayProxyConfig {
+      enabled: true,
+      pool_id: Some("pool-relay".to_string()),
+      node_id: None,
+      manual_url: None,
+      bypass_tun: true,
+    };
+    let accs2 = [acc];
+    let refs2 = collect_referenced_pool_ids(&accs2, &enabled_relay, "system");
+    assert!(refs2.contains("pool-relay"));
+    assert_eq!(refs2.len(), 1);
   }
 
   #[test]

@@ -177,6 +177,10 @@
     "allow-delete-scheduled-task",
     "allow-run-scheduled-task-now",
     "allow-get-account-usage-metrics",
-    "allow-get-custom-reply-sound-data-url"
+    "allow-get-custom-reply-sound-data-url",
+    "allow-cancel-group-message",
+    "allow-run-account-health-check",
+    "allow-get-desktop-memory-summary",
+    "allow-release-idle-desktop-webviews"
   ]
 }
