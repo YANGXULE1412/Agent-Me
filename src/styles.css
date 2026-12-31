@@ -299,3 +299,408 @@
   border-bottom: 1px solid var(--wx-border);
   flex-shrink: 0;
 }
+
+/* ====== Account Remark Badge, Inline Popover & Login Email Controls ====== */
+.wx-remark-badge {
+  display: inline-flex;
+  align-items: center;
+  max-width: 72px;
+  min-width: 0;
+  flex-shrink: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid rgba(100, 116, 139, 0.24);
+  background: rgba(100, 116, 139, 0.1);
+  color: var(--wx-text-sub, #475569);
+  font-size: 10.5px;
+  font-weight: 500;
+  line-height: 1.45;
+  vertical-align: middle;
+}
+
+button.wx-remark-badge {
+  cursor: pointer;
+  transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+
+button.wx-remark-badge:hover {
+  background: rgba(37, 99, 235, 0.12);
+  border-color: rgba(37, 99, 235, 0.34);
+  color: var(--wx-accent, #2563eb);
+}
+
+:root[data-theme="dark"] .wx-remark-badge {
+  background: rgba(148, 163, 184, 0.16);
+  border-color: rgba(148, 163, 184, 0.26);
+  color: #cbd5e1;
+}
+
+.wx-remark-add-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  border-radius: 999px;
+  border: 1px dashed rgba(100, 116, 139, 0.38);
+  background: transparent;
+  color: var(--wx-text-muted, #64748b);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1;
+  cursor: pointer;
+  flex-shrink: 0;
+  opacity: 0;
+  transition: opacity 120ms ease, background 120ms ease, color 120ms ease, border-color 120ms ease;
+}
+
+.wx-chat-row:hover .wx-remark-add-btn,
+.wx-chat-row.active .wx-remark-add-btn,
+.wx-remark-add-btn:focus-visible {
+  opacity: 0.72;
+}
+
+.wx-remark-add-btn:hover {
+  opacity: 1 !important;
+  border-style: solid;
+  border-color: rgba(37, 99, 235, 0.45);
+  background: rgba(37, 99, 235, 0.1);
+  color: var(--wx-accent, #2563eb);
+}
+
+.wx-remark-popover {
+  position: fixed;
+  z-index: 98;
+  padding: 10px;
+  border-radius: 12px;
+  background: var(--wx-card-bg, #ffffff);
+  border: 1px solid var(--wx-border, rgba(15, 23, 42, 0.12));
+  box-shadow: 0 12px 28px rgba(15, 23, 42, 0.18);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+:root[data-theme="dark"] .wx-remark-popover {
+  background: #1e2430;
+  border-color: rgba(148, 163, 184, 0.24);
+  box-shadow: 0 14px 32px rgba(0, 0, 0, 0.48);
+}
+
+.wx-remark-popover-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--wx-text, #0f172a);
+}
+
+:root[data-theme="dark"] .wx-remark-popover-head {
+  color: #f1f5f9;
+}
+
+.wx-remark-presets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.wx-remark-chip {
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--wx-border, rgba(100, 116, 139, 0.26));
+  background: var(--wx-input-bg, rgba(148, 163, 184, 0.1));
+  color: var(--wx-text-sub, #334155);
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+
+.wx-remark-chip:hover,
+.wx-remark-chip.active {
+  background: rgba(37, 99, 235, 0.14);
+  border-color: rgba(37, 99, 235, 0.42);
+  color: var(--wx-accent, #2563eb);
+}
+
+:root[data-theme="dark"] .wx-remark-chip {
+  color: #cbd5e1;
+}
+
+.wx-remark-popover-ops {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+.wx-drawer-identity-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.wx-drawer-identity-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.wx-drawer-identity-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--wx-text-muted, #64748b);
+}
+
+.wx-drawer-identity-val-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
+}
+
+.wx-drawer-email-val {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--wx-text, #0f172a);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+  flex: 1;
+}
+
+.wx-drawer-email-val.is-empty {
+  color: var(--wx-text-muted, #94a3b8);
+  font-weight: 400;
+}
+
+:root[data-theme="dark"] .wx-drawer-email-val {
+  color: #e2e8f0;
+}
+
+.wx-drawer-email-src {
+  font-size: 10px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--wx-input-bg, rgba(148, 163, 184, 0.14));
+  color: var(--wx-text-muted, #64748b);
+  white-space: nowrap;
+}
+
+.wx-drawer-identity-ops {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.wx-drawer-inline-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 4px;
+}
+
+.wx-modal-remark-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.wx-modal-field-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.sync-account-pick-email {
+  font-size: 11px;
+  color: var(--wx-text-muted, #64748b);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 150px;
+}
+
+/* ====== Remark Tag Filter Bar, Mobile Pinning/Reorder & Batch Pool Assignment ====== */
+.wx-remark-filter-bar {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 10px 6px;
+  overflow-x: auto;
+  scrollbar-width: none;
+  flex-shrink: 0;
+}
+
+.wx-remark-filter-bar::-webkit-scrollbar {
+  display: none;
+}
+
+.wx-remark-filter-bar.is-mobile {
+  padding: 4px 12px 6px;
+}
+
+.wx-remark-filter-pill {
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--wx-border, rgba(100, 116, 139, 0.24));
+  background: var(--wx-input-bg, rgba(148, 163, 184, 0.1));
+  color: var(--wx-text-sub, #475569);
+  font-size: 11px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+
+.wx-remark-filter-pill:hover,
+.wx-remark-filter-pill.active {
+  background: rgba(37, 99, 235, 0.14);
+  border-color: rgba(37, 99, 235, 0.42);
+  color: var(--wx-accent, #2563eb);
+}
+
+:root[data-theme="dark"] .wx-remark-filter-pill {
+  color: #cbd5e1;
+}
+
+.wx-mob-pin-badge {
+  display: inline-flex;
+  align-items: center;
+  color: var(--wx-accent, #2563eb);
+  flex-shrink: 0;
+  transform: scale(0.82);
+}
+
+.wx-mob-chat-row.pinned {
+  background: rgba(37, 99, 235, 0.045);
+}
+
+:root[data-theme="dark"] .wx-mob-chat-row.pinned {
+  background: rgba(96, 165, 250, 0.07);
+}
+
+.mobile-pin-btn.active {
+  color: var(--wx-accent, #2563eb);
+  background: rgba(37, 99, 235, 0.12);
+}
+
+.wx-mobile .reorder-stack {
+  display: inline-flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.wx-mobile .reorder-btn {
+  min-width: 26px;
+  min-height: 20px;
+  font-size: 10px;
+}
+
+.wx-pool-batch-panel {
+  margin: 6px 0 10px;
+  padding: 10px;
+  border-radius: 10px;
+  background: var(--wx-card-bg, #ffffff);
+  border: 1px solid rgba(37, 99, 235, 0.24);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+:root[data-theme="dark"] .wx-pool-batch-panel {
+  background: rgba(30, 41, 59, 0.7);
+  border-color: rgba(96, 165, 250, 0.3);
+}
+
+.wx-pool-batch-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.wx-pool-batch-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--wx-text, #0f172a);
+}
+
+:root[data-theme="dark"] .wx-pool-batch-title {
+  color: #f1f5f9;
+}
+
+.wx-pool-batch-ops {
+  display: inline-flex;
+  gap: 6px;
+}
+
+.wx-pool-batch-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 180px;
+  overflow-y: auto;
+}
+
+.wx-pool-batch-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 6px;
+  border-radius: 7px;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.wx-pool-batch-item:hover {
+  background: var(--wx-list-hover, rgba(148, 163, 184, 0.12));
+}
+
+.wx-pool-batch-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--wx-text, #0f172a);
+}
+
+:root[data-theme="dark"] .wx-pool-batch-name {
+  color: #e2e8f0;
+}
+
+.wx-pool-batch-route {
+  font-size: 11px;
+  color: var(--wx-text-muted, #64748b);
+  max-width: 90px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.wx-pool-batch-footer {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.wx-pool-batch-footer select {
+  flex: 1;
+  min-width: 0;
+}

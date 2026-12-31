@@ -67,6 +67,11 @@ export interface PoolsPanelParams {
     state: ManagerSnapshot,
     acc: AccountRecord
   ) => { poolName: string; pinnedNodeName: string | null } | null;
+  batchOpen?: boolean;
+  batchSelectedKeys?: Set<string>;
+  batchTargetValue?: string;
+  batchRunning?: boolean;
+  batchProgress?: { done: number; total: number } | null;
 }
 
 export function renderPoolsPanel(params: PoolsPanelParams): string {
@@ -93,6 +98,11 @@ export function renderPoolsPanel(params: PoolsPanelParams): string {
     nodeLatencyMap,
     resolvePoolNodeDisplayName,
     resolveAccountPoolSummary,
+    batchOpen = false,
+    batchSelectedKeys,
+    batchTargetValue = "direct",
+    batchRunning = false,
+    batchProgress = null,
   } = params;
 
   const mobile = isMobilePlatform(state.platform);
@@ -134,6 +144,7 @@ export function renderPoolsPanel(params: PoolsPanelParams): string {
       return (
         sidebarAccountName(acc).toLowerCase().includes(q) ||
         acc.alias.toLowerCase().includes(q) ||
+        (acc.remark ?? "").toLowerCase().includes(q) ||
         pName.includes(q) ||
         routeText.includes(q)
       );
@@ -234,6 +245,92 @@ export function renderPoolsPanel(params: PoolsPanelParams): string {
   const bannerMsg =
     importMode === "clash" && clashError ? { ok: false, text: clashError } : subMessage;
 
+  const batchSelectedCount = proxyAccounts.filter((acc) =>
+    batchSelectedKeys?.has(`${acc.providerId}:${acc.uuid}`)
+  ).length;
+  const batchTargetOptionsHtml = [
+    `<option value="direct" ${batchTargetValue === "direct" ? "selected" : ""}>${tHtml("直连")}</option>`,
+    ...pools.flatMap((pool) => {
+      const manualItems = pool.proxies.map((proxy) => ({
+        val: `pool:${pool.id}|manual:${proxy}`,
+        label: `${pool.name} · ${sanitizeProxyDisplay(proxy) || proxy}`,
+      }));
+      const subItems = mobile
+        ? []
+        : (pool.subscriptionNodes ?? [])
+            .filter((n) => n.enabled && !n.unsupported)
+            .map((n) => ({
+              val: `pool:${pool.id}|${n.id}`,
+              label: `${pool.name} · ${n.name}`,
+            }));
+      const canUsePool = !mobile || pool.proxies.length > 0;
+      if (!canUsePool) return [];
+      const autoVal = `pool:${pool.id}`;
+      return [
+        `<option value="${escapeHtml(autoVal)}" ${batchTargetValue === autoVal ? "selected" : ""}>${tHtml("代理池: {0}（自动择优）", escapeHtml(pool.name))}</option>`,
+        ...manualItems.map(
+          (item) =>
+            `<option value="${escapeHtml(item.val)}" ${batchTargetValue === item.val ? "selected" : ""}>  └ ${escapeHtml(item.label)}</option>`
+        ),
+        ...subItems.map(
+          (item) =>
+            `<option value="${escapeHtml(item.val)}" ${batchTargetValue === item.val ? "selected" : ""}>  └ ${escapeHtml(item.label)}</option>`
+        ),
+      ];
+    }),
+  ].join("");
+
+  const batchPanelHtml =
+    batchOpen && proxyAccounts.length > 0
+      ? `
+        <div class="wx-pool-batch-panel">
+          <div class="wx-pool-batch-head">
+            <span class="wx-pool-batch-title">${tHtml("批量分配账号线路")}</span>
+            <div class="wx-pool-batch-ops">
+              <button id="pools-batch-select-all" class="mini-btn" type="button" ${batchRunning ? "disabled" : ""}>${tHtml("全选")}</button>
+              <button id="pools-batch-select-none" class="mini-btn" type="button" ${batchRunning ? "disabled" : ""}>${tHtml("清空")}</button>
+            </div>
+          </div>
+          <div class="wx-pool-batch-list">
+            ${proxyAccounts
+              .map((acc) => {
+                const keyStr = `${acc.providerId}:${acc.uuid}`;
+                const checked = Boolean(batchSelectedKeys?.has(keyStr));
+                const curPool = acc.proxyPoolId ? poolMap.get(acc.proxyPoolId) : undefined;
+                const curNodeName = curPool
+                  ? resolvePoolNodeDisplayName(curPool, acc.proxyPoolNodeId)
+                  : null;
+                const curRoute = curPool
+                  ? curNodeName || curPool.name
+                  : acc.proxyUrl
+                    ? t("独立")
+                    : t("直连");
+                const remarkText = (acc.remark ?? "").trim();
+                return `
+                  <label class="wx-pool-batch-item">
+                    <input type="checkbox" data-pools-batch-key="${escapeHtml(keyStr)}" ${checked ? "checked" : ""} ${batchRunning ? "disabled" : ""} />
+                    <span class="wx-pool-batch-name" title="${escapeHtml(sidebarAccountName(acc))}">${escapeHtml(sidebarAccountName(acc))}</span>
+                    ${remarkText ? `<span class="wx-remark-badge" title="${escapeHtml(remarkText)}">${escapeHtml(remarkText)}</span>` : ""}
+                    <span class="wx-pool-batch-route" title="${escapeHtml(curRoute)}">${escapeHtml(curRoute)}</span>
+                  </label>
+                `;
+              })
+              .join("")}
+          </div>
+          <div class="wx-pool-batch-footer">
+            <select id="pools-batch-target-select" class="modal-input wx-pools-input" ${batchRunning ? "disabled" : ""}>
+              ${batchTargetOptionsHtml}
+            </select>
+            <button id="pools-batch-apply-btn" class="wx-pill-btn primary" type="button" ${batchRunning || batchSelectedCount === 0 ? "disabled" : ""}>${
+              batchRunning && batchProgress
+                ? tHtml("正在批量分配 ({0}/{1})…", batchProgress.done, batchProgress.total)
+                : tHtml("批量应用 ({0})", batchSelectedCount)
+            }</button>
+          </div>
+        </div>
+      `
+      : "";
+
   return `
     <div class="wx-pools-col">
       <div class="wx-pools-head-card">
@@ -263,7 +360,13 @@ export function renderPoolsPanel(params: PoolsPanelParams): string {
       <div class="wx-pool-account-routing-section">
         <div class="wx-pool-section-head">
           <span class="wx-pool-section-title">${tHtml("账号节点 ({0})", proxyAccounts.length)}</span>
+          ${
+            proxyAccounts.length > 0
+              ? `<button id="pools-batch-toggle-btn" class="wx-pill-btn ${batchOpen ? "primary" : ""}" type="button" ${batchRunning ? "disabled" : ""}>${batchOpen ? tHtml("收起批量") : tHtml("批量分配")}</button>`
+              : ""
+          }
         </div>
+        ${batchPanelHtml}
         ${
           proxyAccounts.length === 0
             ? `<div class="wx-pools-hint">${tHtml("暂无可配置代理的账号")}</div>`

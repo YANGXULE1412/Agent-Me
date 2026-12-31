@@ -63,6 +63,8 @@ pub struct SyncBundlePayload {
   pub proxy_pools: Vec<ProxyPool>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub relay_proxy: Option<crate::storage::RelayProxyConfig>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub mask_account_email: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2593,6 +2595,9 @@ mod tests {
         provider_id: ProviderId::muse(),
         uuid: "11111111-1111-4111-8111-111111111111".to_string(),
         alias: "work@example.com".to_string(),
+        remark: Some("主力号".to_string()),
+        account_email: Some("work@example.com".to_string()),
+        account_email_manual: true,
         agent_name: None,
         created_at_ms: 1700000000000,
         auto_alias: false,
@@ -2638,6 +2643,7 @@ mod tests {
         updated_at_ms: 1700000000000,
       }],
       relay_proxy: None,
+      mask_account_email: Some(true),
     };
 
     let encrypted = encrypt_sync_bundle(&payload, "pass1234").expect("encrypt ok");
@@ -2646,6 +2652,10 @@ mod tests {
     let dec = decrypt_sync_bundle(&encrypted, "pass1234").expect("decrypt ok");
     assert_eq!(dec.accounts.len(), 1);
     assert_eq!(dec.accounts[0].alias, "work@example.com");
+    assert_eq!(dec.accounts[0].remark.as_deref(), Some("主力号"));
+    assert_eq!(dec.accounts[0].account_email.as_deref(), Some("work@example.com"));
+    assert!(dec.accounts[0].account_email_manual);
+    assert_eq!(dec.mask_account_email, Some(true));
     assert_eq!(dec.proxy_pools.len(), 1);
     assert_eq!(dec.proxy_pools[0].proxies, vec!["socks5://127.0.0.1:1080".to_string()]);
     assert_eq!(dec.proxy_pools[0].updated_at_ms, 1700000000000);

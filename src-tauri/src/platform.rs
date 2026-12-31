@@ -3318,6 +3318,109 @@ pub fn focus_main_window(app: &tauri::AppHandle) {
   }
 }
 
+#[cfg(desktop)]
+fn spawn_restore_layout_reapply(app: &tauri::AppHandle) {
+  use tauri::Manager;
+  if let Some(mgr) = app.try_state::<std::sync::Arc<crate::session_manager::SessionManager>>() {
+    let mgr_inner = std::sync::Arc::clone(&*mgr);
+    let app_inner = app.clone();
+    tauri::async_runtime::spawn(async move {
+      mgr_inner
+        .force_reapply_desktop_layout_after_restore(&app_inner)
+        .await;
+    });
+  }
+}
+
+#[cfg(desktop)]
+pub fn restore_and_focus_main_window(app: &tauri::AppHandle) {
+  #[cfg(target_os = "macos")]
+  {
+    let restore_on_main = |app_ref: &tauri::AppHandle| {
+      use tauri::Manager;
+      unsafe {
+        use objc2::msg_send;
+        use objc2::runtime::{AnyClass, AnyObject, Bool};
+        if let Some(ns_app_cls) = AnyClass::get(c"NSApplication") {
+          let shared: *mut AnyObject = msg_send![ns_app_cls, sharedApplication];
+          if !shared.is_null() {
+            let _: () = msg_send![shared, activateIgnoringOtherApps: Bool::YES];
+          }
+        }
+        if let Some(cls) = AnyClass::get(c"NSRunningApplication") {
+          let current: *mut AnyObject = msg_send![cls, currentApplication];
+          if !current.is_null() {
+            let _: Bool = msg_send![current, activateWithOptions: 3usize];
+          }
+        }
+      }
+      if let Some(win) = app_ref.get_window("main") {
+        if win.is_minimized().unwrap_or(false) {
+          let _ = win.unminimize();
+        }
+        let _ = win.show();
+        let _ = win.set_focus();
+      }
+      spawn_restore_layout_reapply(app_ref);
+    };
+    if objc2::MainThreadMarker::new().is_some() {
+      restore_on_main(app);
+    } else {
+      let app_ui = app.clone();
+      let _ = app.run_on_main_thread(move || restore_on_main(&app_ui));
+    }
+  }
+  #[cfg(windows)]
+  {
+    let app_ui = app.clone();
+    let _ = app.run_on_main_thread(move || {
+      use tauri::Manager;
+      use windows::Win32::Foundation::HWND;
+      use windows::Win32::UI::WindowsAndMessaging::{
+        IsIconic, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW,
+      };
+      if let Some(win) = app_ui.get_window("main") {
+        let mut iconic = win.is_minimized().unwrap_or(false);
+        if let Ok(raw_hwnd) = win.hwnd() {
+          if !raw_hwnd.0.is_null() {
+            let hwnd = HWND(raw_hwnd.0);
+            iconic = unsafe { IsIconic(hwnd).as_bool() } || iconic;
+            unsafe {
+              if iconic {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+              } else {
+                let _ = ShowWindow(hwnd, SW_SHOW);
+              }
+              let _ = SetForegroundWindow(hwnd);
+            }
+          }
+        }
+        if iconic {
+          let _ = win.unminimize();
+        }
+        let _ = win.show();
+        let _ = win.set_focus();
+      }
+      spawn_restore_layout_reapply(&app_ui);
+    });
+  }
+  #[cfg(not(any(target_os = "macos", windows)))]
+  {
+    let app_ui = app.clone();
+    let _ = app.run_on_main_thread(move || {
+      use tauri::Manager;
+      if let Some(win) = app_ui.get_window("main") {
+        if win.is_minimized().unwrap_or(false) {
+          let _ = win.unminimize();
+        }
+        let _ = win.show();
+        let _ = win.set_focus();
+      }
+      spawn_restore_layout_reapply(&app_ui);
+    });
+  }
+}
+
 #[cfg(target_os = "macos")]
 fn ensure_cue_callback_scheme_registered(app_data_dir: &Path) -> Result<(), String> {
   const RELAY_MARKER: &str = "v5";

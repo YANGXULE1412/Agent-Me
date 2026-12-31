@@ -495,6 +495,48 @@ export function formatReviewStageChain(labels: string[]): string {
     .join(" → ");
 }
 
+export const ACCOUNT_REMARK_PRESETS = ["主力号", "备用号", "生图", "生文字", "代码", "人设"] as const;
+
+export function formatAccountEmail(raw: string | null | undefined, masked: boolean): string {
+  const trimmed = (raw ?? "").trim();
+  if (!trimmed) return "";
+  if (!masked) return trimmed;
+  const at = trimmed.indexOf("@");
+  if (at > 0 && at < trimmed.length - 1) {
+    const local = trimmed.slice(0, at);
+    const domain = trimmed.slice(at + 1);
+    if (domain.includes(".")) {
+      const localChars = Array.from(local);
+      const keep = localChars.length <= 2 ? 1 : 2;
+      return `${localChars.slice(0, keep).join("")}***@${domain}`;
+    }
+  }
+  const chars = Array.from(trimmed);
+  if (chars.length >= 6) {
+    return `${chars.slice(0, 3).join("")}****${chars.slice(-2).join("")}`;
+  }
+  if (chars.length >= 3) {
+    return `${chars.slice(0, 2).join("")}***`;
+  }
+  return `${chars.slice(0, 1).join("")}***`;
+}
+
+export function matchesAccountSearch(
+  acc: AccountRecord,
+  queryLower: string,
+  prov?: Pick<ProviderInfo, "name" | "shortName"> | null
+): boolean {
+  if (!queryLower) return true;
+  if (acc.alias.toLowerCase().includes(queryLower)) return true;
+  if (acc.agentName?.toLowerCase().includes(queryLower)) return true;
+  if (sidebarAccountName(acc).toLowerCase().includes(queryLower)) return true;
+  if (acc.remark?.toLowerCase().includes(queryLower)) return true;
+  if (acc.accountEmail?.toLowerCase().includes(queryLower)) return true;
+  if (prov?.name.toLowerCase().includes(queryLower)) return true;
+  if (prov?.shortName.toLowerCase().includes(queryLower)) return true;
+  return false;
+}
+
 export function getLatestRoundCompletedReplies(
   state: ManagerSnapshot,
   group: GroupChatRecord

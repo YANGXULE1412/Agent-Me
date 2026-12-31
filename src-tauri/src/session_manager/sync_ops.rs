@@ -26,6 +26,7 @@ impl SessionManager {
       notes,
       proxy_pools,
       relay_proxy,
+      mask_account_email,
     ) = {
       let locked = self.inner.lock().await;
       if !locked.conflicts.is_empty() {
@@ -164,6 +165,7 @@ impl SessionManager {
         locked.store.notes.clone(),
         proxy_pools,
         relay_proxy,
+        Some(locked.store.settings.mask_account_email),
       )
     };
 
@@ -298,6 +300,7 @@ impl SessionManager {
       notes,
       proxy_pools,
       relay_proxy,
+      mask_account_email,
     };
     Ok((payload, cookie_account_count))
   }
@@ -406,6 +409,37 @@ impl SessionManager {
       if let Some(ag) = Self::sanitize_synced_agent_name(&existing.provider_id, existing.agent_name.as_deref()) {
         existing.alias = ag;
         existing.auto_alias = true;
+      }
+    }
+    let inc_remark = incoming
+      .remark
+      .as_deref()
+      .map(|s| s.trim().chars().take(32).collect::<String>())
+      .filter(|s| !s.is_empty());
+    if let Some(r) = inc_remark {
+      if existing.remark.is_none() || accept_cookie || existing.remark.as_deref() != Some(r.as_str()) {
+        existing.remark = Some(r);
+      }
+    }
+    let inc_email = incoming
+      .account_email
+      .as_deref()
+      .map(|s| s.trim().chars().take(120).collect::<String>())
+      .filter(|s| !s.is_empty());
+    if incoming.account_email_manual {
+      if let Some(email) = inc_email {
+        existing.account_email = Some(email);
+        existing.account_email_manual = true;
+      }
+    } else if !existing.account_email_manual {
+      if let Some(email) = inc_email {
+        if existing.account_email.is_none() || accept_cookie {
+          existing.account_email = Some(email);
+          existing.account_email_manual = false;
+        }
+      } else if existing.account_email.is_none() && crate::storage::looks_like_email(&existing.alias) {
+        existing.account_email = Some(existing.alias.trim().to_string());
+        existing.account_email_manual = false;
       }
     }
   }
@@ -623,6 +657,10 @@ impl SessionManager {
         // Item 04: Preserve pinned node_id even when missing/disabled rather than resetting to auto.
         (Some(pid.to_string()), clean_nid, !node_valid)
       };
+
+      if let Some(mask) = payload.mask_account_email {
+        locked.store.settings.mask_account_email = mask;
+      }
 
       if include_proxy && platform::SUPPORTS_ACCOUNT_PROXY {
         if let Some(mut inc_relay) = payload.relay_proxy {
@@ -844,6 +882,22 @@ impl SessionManager {
             rec.proxy_pool_id = None;
             rec.proxy_pool_node_id = None;
             rec.proxy_session_nonce = None;
+          }
+          rec.remark = rec
+            .remark
+            .as_deref()
+            .map(|s| s.trim().chars().take(32).collect::<String>())
+            .filter(|s| !s.is_empty());
+          rec.account_email = rec
+            .account_email
+            .as_deref()
+            .map(|s| s.trim().chars().take(120).collect::<String>())
+            .filter(|s| !s.is_empty());
+          if rec.account_email.is_none() {
+            rec.account_email_manual = false;
+            if crate::storage::looks_like_email(&rec.alias) {
+              rec.account_email = Some(rec.alias.trim().to_string());
+            }
           }
           rec.timezone = tz_valid;
           rec.auth_state = AuthState::Unknown;

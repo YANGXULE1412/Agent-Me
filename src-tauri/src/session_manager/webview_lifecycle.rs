@@ -5804,6 +5804,24 @@ impl SessionManager {
     }
     let should_push_auth = became_authenticated && !suppressed_by_recent_sync;
 
+    if !target.account_email_manual {
+      let detected_email = identity_opt
+        .as_deref()
+        .filter(|s| crate::storage::looks_like_email(s))
+        .or_else(|| {
+          soft_identity_opt
+            .as_deref()
+            .filter(|s| crate::storage::looks_like_email(s))
+        })
+        .map(|s| s.trim().to_string());
+      if let Some(email) = detected_email {
+        if target.account_email.as_deref() != Some(email.as_str()) {
+          target.account_email = Some(email);
+          changed = true;
+        }
+      }
+    }
+
     let is_placeholder_alias = target.alias == "已登录账号" || target.alias == "待登录账号";
     if target.auto_alias || is_placeholder_alias {
       let has_detected_agent_name = target

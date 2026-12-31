@@ -4669,9 +4669,17 @@
   user-drag: none;
 }
 
+.desktop-shell.wx-desktop .wx-chat-row {
+  touch-action: pan-y;
+}
+
 .wx-chat-row.wx-drag-pressing {
-  transform: scale(0.984);
   background: var(--wx-list-hover);
+  box-shadow: inset 0 0 0 1px rgba(37, 99, 235, 0.28);
+}
+
+:root[data-theme="dark"] .desktop-shell.wx-desktop .wx-chat-row.wx-drag-pressing {
+  box-shadow: inset 0 0 0 1px rgba(96, 165, 250, 0.36);
 }
 
 body.wx-body-drag-reordering,
@@ -4682,11 +4690,17 @@ body.wx-body-drag-reordering * {
 
 .wx-chat-list.wx-drag-reordering {
   user-select: none;
+  touch-action: none;
 }
 
 .wx-chat-list.wx-drag-reordering .wx-chat-row {
   content-visibility: visible;
-  transition: transform 0.2s cubic-bezier(0.2, 0.8, 0.2, 1), background 0.15s ease;
+  touch-action: none;
+  transition: transform 0.2s cubic-bezier(0.2, 0.8, 0.2, 1), background 0.15s ease, opacity 0.15s ease;
+}
+
+.wx-chat-list.wx-drag-reordering .wx-chat-row:not(.wx-drag-peer) {
+  opacity: 0.42;
 }
 
 .wx-chat-list.wx-drag-reordering .wx-chat-row:not(.wx-drag-placeholder) {

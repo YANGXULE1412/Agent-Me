@@ -2,7 +2,7 @@ import { escapeHtml, t, tBackend, tHtml } from "../i18n";
 import { ICON_QR_SCAN } from "../constants/ui";
 import type { ModalMode } from "../state/uiTypes";
 import type { ManagerSnapshot } from "../types";
-import { disambiguatedAccountName, isMobilePlatform } from "../utils/accountHelpers";
+import { disambiguatedAccountName, formatAccountEmail, isMobilePlatform } from "../utils/accountHelpers";
 import { memberProviderTag } from "../utils/markdown";
 import { formatLocalDateTime } from "../utils/quota";
 
@@ -60,11 +60,17 @@ export function renderSyncModalHtml(
                     const checked = selectedKeySet.has(key.toLowerCase());
                     const providerLabel = memberProviderTag(acc.providerId);
                     const authLabel = acc.authState === "authenticated" ? t("已登录") : t("未登录");
+                    const displayName = disambiguatedAccountName(acc, state.accounts);
+                    const remarkText = (acc.remark ?? "").trim();
+                    const maskedEmail = formatAccountEmail(acc.accountEmail, true);
+                    const showEmail = Boolean(maskedEmail && maskedEmail !== displayName && (acc.accountEmail ?? "").trim() !== displayName);
                     return `
                       <label class="sync-account-pick-item">
                         <input class="sync-account-pick-cb" type="checkbox" data-account-key="${escapeHtml(key)}" ${checked ? "checked" : ""} ${busyAny ? "disabled" : ""} />
                         <span class="sync-account-pick-tag">${escapeHtml(providerLabel)}</span>
-                        <span class="sync-account-pick-name">${escapeHtml(disambiguatedAccountName(acc, state.accounts))}</span>
+                        <span class="sync-account-pick-name">${escapeHtml(displayName)}</span>
+                        ${remarkText ? `<span class="wx-remark-badge" title="${escapeHtml(remarkText)}">${escapeHtml(remarkText)}</span>` : ""}
+                        ${showEmail ? `<span class="sync-account-pick-email" title="${escapeHtml(maskedEmail)}">${escapeHtml(maskedEmail)}</span>` : ""}
                         <span class="sync-account-pick-auth ${acc.authState === "authenticated" ? "ok" : ""}">${authLabel}</span>
                       </label>
                     `;

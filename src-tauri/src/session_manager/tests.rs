@@ -6,6 +6,9 @@
       provider_id,
       uuid: uuid.to_string(),
       alias: alias.to_string(),
+      remark: None,
+      account_email: None,
+      account_email_manual: false,
       agent_name: None,
       created_at_ms: 1,
       auto_alias: false,
@@ -4049,6 +4052,7 @@
         manual_url: Some("http://127.0.0.1:7890".to_string()),
         bypass_tun: true,
       }),
+      mask_account_email: Some(true),
     };
     let json = serde_json::to_string(&payload).unwrap();
     let decoded: crate::sync_bundle::SyncBundlePayload = serde_json::from_str(&json).unwrap();
@@ -4056,6 +4060,82 @@
     assert!(relay.enabled);
     assert_eq!(relay.pool_id.as_deref(), Some("pool-relay"));
     assert_eq!(relay.node_id.as_deref(), Some("node-relay"));
+    assert_eq!(decoded.mask_account_email, Some(true));
+  }
+
+  #[tokio::test]
+  async fn merge_synced_account_identity_and_detected_metadata_preserve_manual_email_and_remark() {
+    let mut existing = make_test_account(ProviderId::muse(), "u-sync-1", "皮卡丘");
+    existing.remark = Some("旧备注".to_string());
+    existing.account_email = Some("manual@studio.io".to_string());
+    existing.account_email_manual = true;
+
+    let mut incoming_auto = make_test_account(ProviderId::muse(), "u-sync-1", "皮卡丘");
+    incoming_auto.remark = Some("主力号".to_string());
+    incoming_auto.account_email = Some("auto@detected.com".to_string());
+    incoming_auto.account_email_manual = false;
+
+    SessionManager::merge_synced_account_identity(&mut existing, &incoming_auto, true);
+    assert_eq!(existing.remark.as_deref(), Some("主力号"));
+    assert_eq!(
+      existing.account_email.as_deref(),
+      Some("manual@studio.io"),
+      "auto-detected synced email must not overwrite manual email"
+    );
+    assert!(existing.account_email_manual);
+
+    let mut incoming_manual = make_test_account(ProviderId::muse(), "u-sync-1", "皮卡丘");
+    incoming_manual.account_email = Some("updated-manual@studio.io".to_string());
+    incoming_manual.account_email_manual = true;
+    SessionManager::merge_synced_account_identity(&mut existing, &incoming_manual, false);
+    assert_eq!(existing.account_email.as_deref(), Some("updated-manual@studio.io"));
+    assert!(existing.account_email_manual);
+
+    // Auto-fill via apply_detected_metadata_locked fills when !account_email_manual and skips when manual.
+    let dir = std::env::temp_dir().join(format!("maam-email-meta-{}", Uuid::new_v4()));
+    let mgr = SessionManager::new(dir.clone());
+    let mut state = mgr.inner.lock().await;
+    let mut auto_acc = make_test_account(ProviderId::hark(), "u-auto", "生图主力");
+    auto_acc.auto_alias = false;
+    let key = AccountKey {
+      provider_id: ProviderId::hark(),
+      uuid: "u-auto".to_string(),
+    };
+    state.store.accounts.push(auto_acc);
+    let (patch, _, _, _, _, _) = SessionManager::apply_detected_metadata_locked(
+      &mut state,
+      &key,
+      0,
+      Some("creator@example.com".to_string()),
+      None,
+      None,
+      None,
+      None,
+      None,
+    );
+    let patch = patch.expect("expected patch when email auto-filled");
+    assert_eq!(patch.account_email.as_deref(), Some("creator@example.com"));
+    assert!(!patch.account_email_manual);
+    assert_eq!(state.store.accounts[0].alias, "生图主力");
+
+    // Once marked manual, detected email must not overwrite it.
+    state.store.accounts[0].account_email = Some("pinned@example.com".to_string());
+    state.store.accounts[0].account_email_manual = true;
+    let _ = SessionManager::apply_detected_metadata_locked(
+      &mut state,
+      &key,
+      0,
+      Some("other@example.com".to_string()),
+      None,
+      None,
+      None,
+      None,
+      None,
+    );
+    assert_eq!(state.store.accounts[0].account_email.as_deref(), Some("pinned@example.com"));
+    assert!(state.store.accounts[0].account_email_manual);
+    drop(state);
+    let _ = std::fs::remove_dir_all(&dir);
   }
 
   #[test]

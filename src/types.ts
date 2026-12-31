@@ -317,6 +317,7 @@ export interface AppSettings {
   builtinBrowserProxyMode?: string;
   builtinBrowserBookmarks?: BuiltinBrowserBookmark[];
   museBrowserPlugin?: MuseBrowserPluginConfig;
+  maskAccountEmail?: boolean;
 }
 
 export interface AiReplyNotificationPayload {
@@ -438,6 +439,9 @@ export interface AccountRecord {
   uuid: string;
   alias: string;
   agentName?: string | null;
+  remark?: string | null;
+  accountEmail?: string | null;
+  accountEmailManual?: boolean;
   createdAtMs: number;
   autoAlias: boolean;
   proxyUrl: string | null;
@@ -885,6 +889,9 @@ export interface AccountMetaPatchEvent {
   alias: string;
   autoAlias?: boolean;
   agentName?: string | null;
+  remark?: string | null;
+  accountEmail?: string | null;
+  accountEmailManual?: boolean;
   avatarUrl?: string | null;
   quotaText?: string | null;
   quotaPercent?: number | null;

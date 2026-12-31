@@ -668,8 +668,78 @@ console.log("Sidebar readiness pip checks passed.");
     "切换较慢 · {0}",
     "切换节点",
     "重试",
+    "主力号",
+    "备用号",
+    "生图",
+    "生文字",
+    "代码",
+    "人设",
+    "备注标签",
+    "登录邮箱 / 账号标识",
+    "邮箱脱敏显示",
   ]) {
     assert.ok(typeof english[key] === "string" && english[key].length > 0, `missing en translation for ${key}`);
   }
 }
 console.log("UX i18n keys check passed.");
+
+// Verify formatAccountEmail (masked & unmasked emails, phones, short IDs) and remark/email search matching.
+{
+  const { ACCOUNT_REMARK_PRESETS, formatAccountEmail, matchesAccountSearch } = await loadModule("src/utils/accountHelpers.ts");
+  assert.deepEqual([...ACCOUNT_REMARK_PRESETS], ["主力号", "备用号", "生图", "生文字", "代码", "人设"]);
+
+  assert.equal(formatAccountEmail(null, false), "");
+  assert.equal(formatAccountEmail("   ", true), "");
+  assert.equal(formatAccountEmail("alice.wang@gmail.com", false), "alice.wang@gmail.com");
+  assert.equal(formatAccountEmail("alice.wang@gmail.com", true), "al***@gmail.com");
+  assert.equal(formatAccountEmail("ab@gmail.com", true), "a***@gmail.com");
+  assert.equal(formatAccountEmail("x@example.org", true), "x***@example.org");
+  assert.equal(formatAccountEmail("13812345678", false), "13812345678");
+  assert.equal(formatAccountEmail("13812345678", true), "138****78");
+  assert.equal(formatAccountEmail("u1234", true), "u1***");
+  assert.equal(formatAccountEmail("id", true), "i***");
+
+  const acc = {
+    providerId: "muse",
+    uuid: "u-search",
+    alias: "工作账号",
+    agentName: "星澜",
+    remark: "主力生图",
+    accountEmail: "Alice.Design@Example.com",
+  };
+  const prov = { name: "Muse AI", shortName: "Muse" };
+  assert.equal(matchesAccountSearch(acc, "主力生图", prov), true);
+  assert.equal(matchesAccountSearch(acc, "生图", prov), true);
+  assert.equal(matchesAccountSearch(acc, "alice.design@example.com", prov), true);
+  assert.equal(matchesAccountSearch(acc, "example.com", prov), true);
+  assert.equal(matchesAccountSearch(acc, "星澜", prov), true);
+  assert.equal(matchesAccountSearch(acc, "不存在的词", prov), false);
+}
+console.log("Account remark/email formatting and search checks passed.");
+
+// Verify drag-to-reorder binds pointer capture & lostpointercapture on listEl (not reparented row),
+// plus remark-tag filtering and visible-sidebar shortcut order wiring in src/main.ts.
+{
+  const fs = await import("node:fs");
+  const mainSrc = fs.readFileSync("src/main.ts", "utf8");
+  assert.match(mainSrc, /listEl\.setPointerCapture\(pointerId\)/, "pointer capture must be on listEl");
+  assert.match(mainSrc, /listEl\.releasePointerCapture\(pointerId\)/, "pointer capture release must be on listEl");
+  assert.match(mainSrc, /listEl\.addEventListener\("lostpointercapture",\s*onLostPointerCapture\)/, "lostpointercapture must be bound on listEl");
+  assert.doesNotMatch(mainSrc, /row\.setPointerCapture\(pointerId\)/, "row must never hold pointer capture across DOM swaps");
+  assert.doesNotMatch(mainSrc, /row\.addEventListener\("lostpointercapture"/, "lostpointercapture must not be bound on reparented row");
+  assert.match(mainSrc, /desktopVisibleSidebarTargets = entries\.map\(/, "desktopVisibleSidebarTargets must capture sorted visible sidebar order");
+  assert.match(mainSrc, /collectRemarkFilterTags\(state\)/, "remark tag quick filter must be wired");
+
+  // Verify remark filtering + pinned-first visible order semantics.
+  const sampleAccounts = [
+    { providerId: "muse", uuid: "a1", remark: "主力号", pinned: false },
+    { providerId: "muse", uuid: "a2", remark: "生图", pinned: true },
+    { providerId: "hark", uuid: "a3", remark: "主力号", pinned: false },
+  ];
+  const filterByRemark = (list, tag) => (tag ? list.filter((a) => (a.remark ?? "").trim() === tag) : list);
+  const sortVisible = (list) => [...list].sort((a, b) => (a.pinned !== b.pinned ? (a.pinned ? -1 : 1) : 0));
+  assert.deepEqual(sortVisible(sampleAccounts).map((a) => a.uuid), ["a2", "a1", "a3"]);
+  assert.deepEqual(sortVisible(filterByRemark(sampleAccounts, "主力号")).map((a) => a.uuid), ["a1", "a3"]);
+  assert.deepEqual(sortVisible(filterByRemark(sampleAccounts, "生图")).map((a) => a.uuid), ["a2"]);
+}
+console.log("Drag listEl capture, remark filter and visible shortcut order checks passed.");

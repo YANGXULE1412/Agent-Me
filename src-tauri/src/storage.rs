@@ -457,6 +457,17 @@ pub struct ImWechatQrPollResult {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct MainWindowBounds {
+  pub x: i32,
+  pub y: i32,
+  pub width: u32,
+  pub height: u32,
+  #[serde(default)]
+  pub maximized: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AppSettings {
   #[serde(default = "default_true")]
   pub minimize_to_tray: bool,
@@ -512,6 +523,10 @@ pub struct AppSettings {
   pub builtin_browser_bookmarks: Vec<BuiltinBrowserBookmark>,
   #[serde(default)]
   pub muse_browser_plugin: MuseBrowserPluginConfig,
+  #[serde(default)]
+  pub mask_account_email: bool,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub main_window_bounds: Option<MainWindowBounds>,
 }
 
 impl Default for AppSettings {
@@ -544,6 +559,8 @@ impl Default for AppSettings {
       builtin_browser_proxy_mode: default_builtin_browser_proxy_mode(),
       builtin_browser_bookmarks: Vec::new(),
       muse_browser_plugin: MuseBrowserPluginConfig::default(),
+      mask_account_email: false,
+      main_window_bounds: None,
     }
   }
 }
@@ -655,12 +672,42 @@ pub struct CueAgentProfile {
   pub role_prompt: Option<String>,
 }
 
+pub fn looks_like_email(raw: &str) -> bool {
+  let clean = raw.trim();
+  if clean.is_empty()
+    || clean.chars().count() > 120
+    || clean.chars().any(char::is_whitespace)
+  {
+    return false;
+  }
+  let Some((local, domain)) = clean.split_once('@') else {
+    return false;
+  };
+  if local.is_empty() || domain.is_empty() || domain.contains('@') {
+    return false;
+  }
+  let Some((host, tld)) = domain.rsplit_once('.') else {
+    return false;
+  };
+  !host.is_empty()
+    && !host.starts_with('.')
+    && !host.ends_with('.')
+    && !tld.is_empty()
+    && !domain.contains("..")
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AccountRecord {
   pub provider_id: ProviderId,
   pub uuid: String,
   pub alias: String,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub remark: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub account_email: Option<String>,
+  #[serde(default)]
+  pub account_email_manual: bool,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub agent_name: Option<String>,
   pub created_at_ms: u64,
@@ -1726,6 +1773,29 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToString::to_string);
+      let remark = item_obj
+        .get("remark")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().chars().take(32).collect::<String>())
+        .filter(|s| !s.is_empty());
+      let mut account_email_manual = item_obj
+        .get("accountEmailManual")
+        .or_else(|| item_obj.get("account_email_manual"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+      let mut account_email = item_obj
+        .get("accountEmail")
+        .or_else(|| item_obj.get("account_email"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().chars().take(120).collect::<String>())
+        .filter(|s| !s.is_empty());
+      if account_email.is_none() {
+        account_email_manual = false;
+        if looks_like_email(&alias) {
+          account_email = Some(alias.trim().to_string());
+          dirty = true;
+        }
+      }
       let agent_name = item_obj
         .get("agentName")
         .or_else(|| item_obj.get("agent_name"))
@@ -1743,6 +1813,9 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
         provider_id,
         uuid,
         alias,
+        remark,
+        account_email,
+        account_email_manual,
         agent_name,
         created_at_ms,
         auto_alias,
@@ -1943,6 +2016,23 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
       .and_then(|v| v.as_bool())
     {
       settings.notify_only_when_background = bg_only;
+    }
+    if let Some(mask_email) = settings_obj
+      .get("maskAccountEmail")
+      .or_else(|| settings_obj.get("mask_account_email"))
+      .and_then(|v| v.as_bool())
+    {
+      settings.mask_account_email = mask_email;
+    }
+    if let Some(bounds_val) = settings_obj
+      .get("mainWindowBounds")
+      .or_else(|| settings_obj.get("main_window_bounds"))
+    {
+      if let Ok(bounds) = serde_json::from_value::<MainWindowBounds>(bounds_val.clone()) {
+        if bounds.width >= 760 && bounds.height >= 520 {
+          settings.main_window_bounds = Some(bounds);
+        }
+      }
     }
     if let Some(ai_notes) = settings_obj
       .get("aiNoteAccessEnabled")
@@ -4015,6 +4105,9 @@ mod tests {
       provider_id: super::ProviderId::muse(),
       uuid: "22222222-2222-2222-2222-222222222222".to_string(),
       alias: "皮卡丘".to_string(),
+      remark: None,
+      account_email: None,
+      account_email_manual: false,
       agent_name: Some("皮卡丘".to_string()),
       created_at_ms: 100,
       auto_alias: false,
@@ -4055,6 +4148,92 @@ mod tests {
       .filter(|e| e.file_name().to_string_lossy().ends_with(".b64"))
       .count();
     assert_eq!(remaining_b64, 0);
+
+    let _ = std::fs::remove_dir_all(&dir);
+  }
+
+  #[test]
+  fn account_remark_email_backfill_and_mask_setting_roundtrip() {
+    assert!(super::looks_like_email("alice@example.com"));
+    assert!(super::looks_like_email("  user.name+1@sub.domain.org  "));
+    assert!(!super::looks_like_email(""));
+    assert!(!super::looks_like_email("主力号"));
+    assert!(!super::looks_like_email("alice@localhost"));
+    assert!(!super::looks_like_email("a b@example.com"));
+    assert!(!super::looks_like_email("a@b..com"));
+
+    let dir = std::env::temp_dir().join(format!("maam-remark-email-{}", super::Uuid::new_v4()));
+    let store_path = dir.join("accounts.json");
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // Legacy JSON without remark/accountEmail/maskAccountEmail backfills email from email alias.
+    let legacy_json = serde_json::json!({
+      "version": super::STORE_VERSION,
+      "accounts": [
+        {
+          "providerId": "muse",
+          "uuid": "11111111-1111-4111-8111-111111111111",
+          "alias": "work@example.com",
+          "createdAtMs": 100
+        },
+        {
+          "providerId": "hark",
+          "uuid": "22222222-2222-4222-8222-222222222222",
+          "alias": "皮卡丘",
+          "createdAtMs": 100
+        }
+      ],
+      "settings": {}
+    });
+    std::fs::write(&store_path, serde_json::to_string_pretty(&legacy_json).unwrap()).unwrap();
+
+    let loaded = super::load_or_migrate_store(&store_path);
+    let persisted_after_load: serde_json::Value =
+      serde_json::from_str(&std::fs::read_to_string(&store_path).expect("read migrated store"))
+        .expect("parse migrated store json");
+    assert_eq!(
+      persisted_after_load["accounts"][0]["accountEmail"].as_str(),
+      Some("work@example.com")
+    );
+    assert!(!loaded.store.settings.mask_account_email);
+    assert_eq!(loaded.store.accounts[0].account_email.as_deref(), Some("work@example.com"));
+    assert!(!loaded.store.accounts[0].account_email_manual);
+    assert_eq!(loaded.store.accounts[0].remark, None);
+    assert_eq!(loaded.store.accounts[1].account_email, None);
+    assert!(!loaded.store.accounts[1].account_email_manual);
+
+    // Verify remark, manual email, and mask_account_email survive save -> reload.
+    let mut updated = loaded.store;
+    updated.accounts[0].remark = Some("主力号".to_string());
+    updated.accounts[1].remark = Some("生图".to_string());
+    updated.accounts[1].account_email = Some("art@studio.io".to_string());
+    updated.accounts[1].account_email_manual = true;
+    updated.settings.mask_account_email = true;
+    updated.settings.main_window_bounds = Some(super::MainWindowBounds {
+      x: 120,
+      y: 80,
+      width: 1440,
+      height: 920,
+      maximized: true,
+    });
+    super::save_store_atomic(&store_path, &updated).expect("save updated store");
+
+    let reloaded = super::load_or_migrate_store(&store_path).store;
+    assert!(reloaded.settings.mask_account_email);
+    assert_eq!(
+      reloaded.settings.main_window_bounds,
+      Some(super::MainWindowBounds {
+        x: 120,
+        y: 80,
+        width: 1440,
+        height: 920,
+        maximized: true,
+      })
+    );
+    assert_eq!(reloaded.accounts[0].remark.as_deref(), Some("主力号"));
+    assert_eq!(reloaded.accounts[1].remark.as_deref(), Some("生图"));
+    assert_eq!(reloaded.accounts[1].account_email.as_deref(), Some("art@studio.io"));
+    assert!(reloaded.accounts[1].account_email_manual);
 
     let _ = std::fs::remove_dir_all(&dir);
   }

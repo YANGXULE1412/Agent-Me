@@ -1182,6 +1182,9 @@ pub struct AccountMetaPatchEvent {
   pub account_uuid: String,
   pub alias: String,
   pub auto_alias: bool,
+  pub remark: Option<String>,
+  pub account_email: Option<String>,
+  pub account_email_manual: bool,
   pub agent_name: Option<String>,
   pub avatar_url: Option<String>,
   pub quota_text: Option<String>,
@@ -2365,7 +2368,8 @@ impl SessionManager {
     };
     let visible = win.is_visible().unwrap_or(false);
     let focused = win.is_focused().unwrap_or(false);
-    if visible && focused {
+    let minimized = win.is_minimized().unwrap_or(false);
+    if visible && focused && !minimized {
       let _ = win.hide();
       if let Some(mgr) = app.try_state::<Arc<SessionManager>>() {
         let mgr_hide = Arc::clone(&*mgr);
@@ -2375,9 +2379,7 @@ impl SessionManager {
         });
       }
     } else {
-      let _ = win.unminimize();
-      let _ = win.show();
-      let _ = win.set_focus();
+      platform::restore_and_focus_main_window(app);
     }
   }
 
@@ -3624,6 +3626,9 @@ impl SessionManager {
       account_uuid: acc.uuid.clone(),
       alias: acc.alias.clone(),
       auto_alias: acc.auto_alias,
+      remark: acc.remark.clone(),
+      account_email: acc.account_email.clone(),
+      account_email_manual: acc.account_email_manual,
       agent_name: acc.agent_name.clone(),
       avatar_url: acc.avatar_url.clone(),
       quota_text: acc.quota_text.clone(),
@@ -5224,6 +5229,12 @@ impl SessionManager {
     let Ok(phys_size) = main_win.inner_size() else {
       return;
     };
+    if phys_size.width == 0
+      || phys_size.height == 0
+      || main_win.is_minimized().unwrap_or(false)
+    {
+      return;
+    }
     let Ok(scale) = main_win.scale_factor() else {
       return;
     };
@@ -5648,6 +5659,90 @@ impl SessionManager {
     Self::apply_desktop_layout_locked(app, &locked);
   }
 
+  #[cfg(desktop)]
+  pub async fn force_reapply_desktop_layout_after_restore(&self, app: &AppHandle) {
+    self.mark_main_window_in_sight();
+    for _ in 0..4 {
+      let ready = app.get_window("main").is_some_and(|w| {
+        !w.is_minimized().unwrap_or(false)
+          && w.inner_size().is_ok_and(|sz| sz.width > 0 && sz.height > 0)
+      });
+      if ready {
+        break;
+      }
+      tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+    }
+    {
+      let locked = self.inner.lock().await;
+      if let Ok(mut cache) = locked.last_applied_layout.lock() {
+        *cache = None;
+      };
+    }
+    #[cfg(windows)]
+    self.reapply_desktop_layout_on_focus(app).await;
+    #[cfg(not(windows))]
+    self.recompute_desktop_bounds(app).await;
+  }
+
+  #[cfg(desktop)]
+  pub fn saved_main_window_bounds(&self) -> Option<crate::storage::MainWindowBounds> {
+    self
+      .inner
+      .try_lock()
+      .ok()
+      .and_then(|locked| locked.store.settings.main_window_bounds.clone())
+  }
+
+  #[cfg(desktop)]
+  pub async fn record_main_window_bounds(&self, app: &AppHandle) {
+    let Some(main_win) = app.get_window("main") else {
+      return;
+    };
+    if main_win.is_minimized().unwrap_or(false) || !main_win.is_visible().unwrap_or(true) {
+      return;
+    }
+    let maximized = main_win.is_maximized().unwrap_or(false);
+    let Ok(size) = main_win.inner_size() else {
+      return;
+    };
+    if size.width < 760 || size.height < 520 {
+      return;
+    }
+    let Ok(pos) = main_win.outer_position() else {
+      return;
+    };
+    let mut locked = self.inner.lock().await;
+    if maximized {
+      if let Some(ref mut prev) = locked.store.settings.main_window_bounds {
+        if !prev.maximized {
+          prev.maximized = true;
+          self.schedule_lazy_store_save();
+        }
+      } else {
+        locked.store.settings.main_window_bounds = Some(crate::storage::MainWindowBounds {
+          x: pos.x,
+          y: pos.y,
+          width: size.width,
+          height: size.height,
+          maximized: true,
+        });
+        self.schedule_lazy_store_save();
+      }
+    } else {
+      let next = crate::storage::MainWindowBounds {
+        x: pos.x,
+        y: pos.y,
+        width: size.width,
+        height: size.height,
+        maximized: false,
+      };
+      if locked.store.settings.main_window_bounds.as_ref() != Some(&next) {
+        locked.store.settings.main_window_bounds = Some(next);
+        self.schedule_lazy_store_save();
+      }
+    }
+  }
+
   #[cfg(windows)]
   pub async fn reapply_desktop_layout_on_focus(&self, app: &AppHandle) {
     let locked = self.inner.lock().await;
@@ -5957,10 +6052,18 @@ impl SessionManager {
           }
         }
 
+        let initial_email = if crate::storage::looks_like_email(&alias) {
+          Some(alias.trim().to_string())
+        } else {
+          None
+        };
         let new_record = AccountRecord {
           provider_id: provider_id.clone(),
           uuid: uuid.clone(),
           alias,
+          remark: None,
+          account_email: initial_email,
+          account_email_manual: false,
           agent_name: None,
           created_at_ms: now_ms(),
           auto_alias,
@@ -6309,6 +6412,8 @@ impl SessionManager {
     raw_provider: &str,
     raw_uuid: &str,
     raw_alias: &str,
+    raw_remark: Option<&str>,
+    raw_account_email: Option<&str>,
     raw_proxy_url: Option<&str>,
     raw_timezone: Option<&str>,
     raw_proxy_pool_id: Option<&str>,
@@ -6321,6 +6426,8 @@ impl SessionManager {
     let uuid = normalize_uuid(raw_uuid).ok_or_else(|| "无效的账号 UUID".to_string())?;
     let alias = raw_alias.trim();
     if alias.is_empty()
+      && raw_remark.is_none()
+      && raw_account_email.is_none()
       && raw_timezone.is_none()
       && raw_proxy_pool_id.is_none()
       && lightweight_chat.is_none()
@@ -6347,6 +6454,7 @@ impl SessionManager {
       spec,
       prev_record,
       updated,
+      meta_only_changed,
       proxy_changed,
       timezone_changed,
       lightweight_changed,
@@ -6368,9 +6476,23 @@ impl SessionManager {
         .ok_or_else(|| "未找到匹配的账号记录".to_string())?;
       let prev_record = locked.store.accounts[index].clone();
       let mut updated = prev_record.clone();
-      if !alias.is_empty() {
+      if !alias.is_empty() && alias != prev_record.alias {
         updated.alias = alias.to_string();
         updated.auto_alias = false;
+      }
+      if let Some(raw_r) = raw_remark {
+        let clean: String = raw_r.trim().chars().take(32).collect();
+        updated.remark = (!clean.is_empty()).then_some(clean);
+      }
+      if let Some(raw_e) = raw_account_email {
+        let clean: String = raw_e.trim().chars().take(120).collect();
+        if clean.is_empty() {
+          updated.account_email = None;
+          updated.account_email_manual = false;
+        } else {
+          updated.account_email = Some(clean);
+          updated.account_email_manual = true;
+        }
       }
 
       if let Some(lw) = lightweight_chat {
@@ -6447,6 +6569,13 @@ impl SessionManager {
       let timezone_changed = updated.timezone != prev_record.timezone;
       let lightweight_changed = updated.lightweight_chat != prev_record.lightweight_chat;
       let keep_ready_changed = updated.keep_ready != prev_record.keep_ready;
+      let alias_changed =
+        updated.alias != prev_record.alias || updated.auto_alias != prev_record.auto_alias;
+      let meta_only_changed = !proxy_changed
+        && !timezone_changed
+        && !lightweight_changed
+        && !keep_ready_changed
+        && !alias_changed;
       if (proxy_changed || timezone_changed) && !locked.conflicts.is_empty() {
         return Err("请先处理 UUID 归属冲突后再修改代理或时区".to_string());
       }
@@ -6459,7 +6588,9 @@ impl SessionManager {
       let mut candidate_store = locked.store.clone();
       candidate_store.accounts[index] = updated.clone();
       #[cfg(desktop)]
-      Self::validate_keep_ready_for_candidate_locked(&locked, &updated)?;
+      if !meta_only_changed {
+        Self::validate_keep_ready_for_candidate_locked(&locked, &updated)?;
+      }
       let needs_sb = proxy_changed
         && (Self::account_uses_singbox_routing(&candidate_store, &updated)
           || Self::account_uses_singbox_routing(&locked.store, &prev_record));
@@ -6467,6 +6598,7 @@ impl SessionManager {
         spec,
         prev_record,
         updated,
+        meta_only_changed,
         proxy_changed,
         timezone_changed,
         lightweight_changed,
@@ -6550,6 +6682,9 @@ impl SessionManager {
         let cur = &mut locked.store.accounts[index];
         cur.alias = updated.alias.clone();
         cur.auto_alias = updated.auto_alias;
+        cur.remark = updated.remark.clone();
+        cur.account_email = updated.account_email.clone();
+        cur.account_email_manual = updated.account_email_manual;
         cur.proxy_url = updated.proxy_url.clone();
         cur.proxy_via_relay = updated.proxy_via_relay;
         cur.proxy_pool_id = updated.proxy_pool_id.clone();
@@ -6578,6 +6713,9 @@ impl SessionManager {
           {
             cur.alias = prev_record.alias;
             cur.auto_alias = prev_record.auto_alias;
+            cur.remark = prev_record.remark;
+            cur.account_email = prev_record.account_email;
+            cur.account_email_manual = prev_record.account_email_manual;
             cur.proxy_url = prev_record.proxy_url;
             cur.proxy_via_relay = prev_record.proxy_via_relay;
             cur.proxy_pool_id = prev_record.proxy_pool_id;
@@ -6606,6 +6744,18 @@ impl SessionManager {
         .await;
       }
       return Err(err);
+    }
+
+    if meta_only_changed {
+      let snap = {
+        let locked = self.inner.lock().await;
+        Self::snapshot_from_locked(&locked)
+      };
+      self.mark_store_dirty();
+      drop(_proxy_guard);
+      drop(_account_edit_guard);
+      self.emit_snapshot(app, &snap);
+      return Ok(snap);
     }
 
     if proxy_changed {
@@ -10750,6 +10900,7 @@ impl SessionManager {
     clear_reply_sound_custom: Option<bool>,
     notify_only_when_background: Option<bool>,
     persistent_keep_alive_enabled: Option<bool>,
+    mask_account_email: Option<bool>,
   ) -> Result<ManagerSnapshot, String> {
     let shortcut = raw_shortcut.trim().to_string();
     if shortcut.chars().count() > 80 {
@@ -10857,6 +11008,8 @@ impl SessionManager {
         notify_only_when_background.unwrap_or(previous.notify_only_when_background);
       let next_persistent_keep_alive =
         persistent_keep_alive_enabled.unwrap_or(previous.persistent_keep_alive_enabled);
+      let next_mask_account_email =
+        mask_account_email.unwrap_or(previous.mask_account_email);
       locked.store.settings.minimize_to_tray = minimize_to_tray;
       locked.store.settings.global_shortcut = shortcut;
       locked.store.settings.auto_approve = next_auto_approve;
@@ -10874,6 +11027,7 @@ impl SessionManager {
       locked.store.settings.reply_sound_custom_data_url = next_custom_data;
       locked.store.settings.notify_only_when_background = next_notify_bg_only;
       locked.store.settings.persistent_keep_alive_enabled = next_persistent_keep_alive;
+      locked.store.settings.mask_account_email = next_mask_account_email;
       let my_seq = self.settings_update_seq.fetch_add(1, Ordering::SeqCst) + 1;
       let save_rev = self.bump_store_disk_revision();
       (
@@ -10908,6 +11062,7 @@ impl SessionManager {
         s.reply_sound_custom_data_url = previous.reply_sound_custom_data_url;
         s.notify_only_when_background = previous.notify_only_when_background;
         s.persistent_keep_alive_enabled = previous.persistent_keep_alive_enabled;
+        s.mask_account_email = previous.mask_account_email;
       }
       return Err(err);
     }

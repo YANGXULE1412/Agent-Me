@@ -297,11 +297,51 @@ pub(crate) struct TrayMenuState {
 
 #[cfg(desktop)]
 fn show_and_focus_main_window(app: &AppHandle) {
-  if let Some(win) = app.get_window("main") {
-    let _ = win.unminimize();
-    let _ = win.show();
-    let _ = win.set_focus();
+  platform::restore_and_focus_main_window(app);
+}
+
+#[cfg(desktop)]
+fn clamp_window_bounds_to_monitors(
+  saved: &storage::MainWindowBounds,
+  monitors: &[(i32, i32, u32, u32)],
+) -> Option<(i32, i32, u32, u32)> {
+  if saved.width == 0 || saved.height == 0 || monitors.is_empty() {
+    return None;
   }
+  let sx1 = saved.x as i64;
+  let sy1 = saved.y as i64;
+  let sx2 = sx1 + saved.width as i64;
+  let sy2 = sy1 + saved.height as i64;
+
+  let mut best: Option<(i64, (i32, i32, u32, u32))> = None;
+  for &(mx, my, mw, mh) in monitors {
+    if mw == 0 || mh == 0 {
+      continue;
+    }
+    let mx1 = mx as i64;
+    let my1 = my as i64;
+    let mx2 = mx1 + mw as i64;
+    let my2 = my1 + mh as i64;
+    let overlap_w = (sx2.min(mx2) - sx1.max(mx1)).max(0);
+    let overlap_h = (sy2.min(my2) - sy1.max(my1)).max(0);
+    if overlap_w >= 200 && overlap_h >= 120 {
+      let area = overlap_w.saturating_mul(overlap_h);
+      if best.is_none_or(|(best_area, _)| area > best_area) {
+        best = Some((area, (mx, my, mw, mh)));
+      }
+    }
+  }
+
+  let (_, (mx, my, mw, mh)) = best?;
+  let min_w = 760u32.min(mw);
+  let min_h = 520u32.min(mh);
+  let w = saved.width.clamp(min_w, mw);
+  let h = saved.height.clamp(min_h, mh);
+  let max_x = mx.saturating_add(mw.saturating_sub(w) as i32);
+  let max_y = my.saturating_add(mh.saturating_sub(h) as i32);
+  let x = saved.x.clamp(mx, max_x);
+  let y = saved.y.clamp(my, max_y);
+  Some((x, y, w, h))
 }
 
 #[cfg(desktop)]
@@ -633,6 +673,8 @@ async fn rename_account(
   provider_id: String,
   uuid: String,
   alias: String,
+  remark: Option<String>,
+  account_email: Option<String>,
   proxy_url: Option<String>,
   timezone: Option<String>,
   proxy_pool_id: Option<String>,
@@ -647,6 +689,8 @@ async fn rename_account(
       &provider_id,
       &uuid,
       &alias,
+      remark.as_deref(),
+      account_email.as_deref(),
       proxy_url.as_deref(),
       timezone.as_deref(),
       proxy_pool_id.as_deref(),
@@ -1746,6 +1790,7 @@ async fn update_app_settings(
   clear_reply_sound_custom: Option<bool>,
   notify_only_when_background: Option<bool>,
   persistent_keep_alive_enabled: Option<bool>,
+  mask_account_email: Option<bool>,
 ) -> Result<ManagerSnapshot, String> {
   if webview.label() != "manager" {
     return Err("仅账号管理页可以修改应用设置".to_string());
@@ -1771,6 +1816,7 @@ async fn update_app_settings(
       clear_reply_sound_custom,
       notify_only_when_background,
       persistent_keep_alive_enabled,
+      mask_account_email,
     )
     .await
 }
@@ -3751,6 +3797,30 @@ pub fn run() {
         let main_window_builder = main_window_builder.decorations(false);
         let main_window = main_window_builder.build()?;
 
+        if let Some(saved_bounds) = session_mgr.saved_main_window_bounds() {
+          let monitors: Vec<(i32, i32, u32, u32)> = main_window
+            .available_monitors()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|m| {
+              let wa = m.work_area();
+              (wa.position.x, wa.position.y, wa.size.width, wa.size.height)
+            })
+            .collect();
+          if let Some((x, y, w, h)) = clamp_window_bounds_to_monitors(&saved_bounds, &monitors) {
+            let _ = main_window.set_size(tauri::PhysicalSize::new(w, h));
+            let _ = main_window.set_position(tauri::PhysicalPosition::new(x, y));
+            if saved_bounds.maximized {
+              let _ = main_window.maximize();
+            }
+          } else {
+            let _ = main_window.center();
+            if saved_bounds.maximized {
+              let _ = main_window.maximize();
+            }
+          }
+        }
+
         let manager_builder =
           tauri::webview::WebviewBuilder::new("manager", tauri::WebviewUrl::App("index.html".into()))
             .disable_drag_drop_handler()
@@ -3763,10 +3833,16 @@ pub fn run() {
         let manager_builder =
           manager_builder.additional_browser_args(platform::WINDOWS_WEBVIEW2_PERF_ARGS);
 
+        let manager_init_size = main_window
+          .inner_size()
+          .ok()
+          .filter(|sz| sz.width > 0 && sz.height > 0)
+          .map(tauri::Size::Physical)
+          .unwrap_or_else(|| tauri::Size::Logical(tauri::LogicalSize::new(1240.0, 800.0)));
         let _manager_wv = main_window.add_child(
           manager_builder,
           tauri::LogicalPosition::new(0.0, 0.0),
-          tauri::LogicalSize::new(1240.0, 800.0),
+          manager_init_size,
         )?;
         let initial_zoom = session_mgr.ui_zoom_factor();
         #[cfg(windows)]
@@ -3777,9 +3853,45 @@ pub fn run() {
         let app_for_resize = app.handle().clone();
         let mgr_for_resize = Arc::clone(&session_mgr);
         let resize_layout_queued = Arc::new(AtomicBool::new(false));
+        let bounds_record_queued = Arc::new(AtomicBool::new(false));
         main_window.on_window_event(move |event| match event {
-          tauri::WindowEvent::Resized(_)
-          | tauri::WindowEvent::ScaleFactorChanged { .. } => {
+          tauri::WindowEvent::Resized(size) => {
+            if size.width == 0 || size.height == 0 {
+              return;
+            }
+            if !resize_layout_queued.swap(true, Ordering::AcqRel) {
+              let app_inner = app_for_resize.clone();
+              let mgr_inner = Arc::clone(&mgr_for_resize);
+              let queued = Arc::clone(&resize_layout_queued);
+              tauri::async_runtime::spawn(async move {
+                queued.store(false, Ordering::Release);
+                mgr_inner.recompute_desktop_bounds(&app_inner).await;
+              });
+            }
+            if !bounds_record_queued.swap(true, Ordering::AcqRel) {
+              let app_inner = app_for_resize.clone();
+              let mgr_inner = Arc::clone(&mgr_for_resize);
+              let queued = Arc::clone(&bounds_record_queued);
+              tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                queued.store(false, Ordering::Release);
+                mgr_inner.record_main_window_bounds(&app_inner).await;
+              });
+            }
+          }
+          tauri::WindowEvent::Moved(_) => {
+            if !bounds_record_queued.swap(true, Ordering::AcqRel) {
+              let app_inner = app_for_resize.clone();
+              let mgr_inner = Arc::clone(&mgr_for_resize);
+              let queued = Arc::clone(&bounds_record_queued);
+              tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                queued.store(false, Ordering::Release);
+                mgr_inner.record_main_window_bounds(&app_inner).await;
+              });
+            }
+          }
+          tauri::WindowEvent::ScaleFactorChanged { .. } => {
             if !resize_layout_queued.swap(true, Ordering::AcqRel) {
               let app_inner = app_for_resize.clone();
               let mgr_inner = Arc::clone(&mgr_for_resize);
@@ -4102,14 +4214,16 @@ pub fn run() {
       }
       #[cfg(target_os = "macos")]
       if let tauri::RunEvent::Reopen {
-        has_visible_windows: false,
+        has_visible_windows,
         ..
       } = event
       {
-        if let Some(win) = app_handle.get_window("main") {
-          let _ = win.unminimize();
-          let _ = win.show();
-          let _ = win.set_focus();
+        let needs_restore = !has_visible_windows
+          || app_handle.get_window("main").is_some_and(|win| {
+            win.is_minimized().unwrap_or(false) || !win.is_visible().unwrap_or(false)
+          });
+        if needs_restore {
+          show_and_focus_main_window(app_handle);
         }
       }
       #[cfg(mobile)]
@@ -4190,5 +4304,64 @@ mod single_instance_tests {
       .count();
     let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(winners, 1, "exactly one thread should become primary under concurrent startup");
+  }
+
+  #[test]
+  fn clamp_window_bounds_handles_multimonitor_unplugged_and_oversized() {
+    let monitors = vec![(0, 0, 1920, 1080), (1920, 0, 2560, 1440)];
+
+    // Valid placement on secondary monitor is preserved verbatim.
+    let secondary = storage::MainWindowBounds {
+      x: 2100,
+      y: 120,
+      width: 1400,
+      height: 900,
+      maximized: false,
+    };
+    assert_eq!(
+      clamp_window_bounds_to_monitors(&secondary, &monitors),
+      Some((2100, 120, 1400, 900))
+    );
+
+    // Unplugged secondary monitor falls back to None (center on primary).
+    let primary_only = vec![(0, 0, 1920, 1080)];
+    assert_eq!(clamp_window_bounds_to_monitors(&secondary, &primary_only), None);
+
+    // Barely peeking (<200px visible) also falls back to None.
+    let barely_visible = storage::MainWindowBounds {
+      x: 1800,
+      y: 100,
+      width: 1200,
+      height: 800,
+      maximized: false,
+    };
+    assert_eq!(clamp_window_bounds_to_monitors(&barely_visible, &primary_only), None);
+
+    // Oversized window is clamped to monitor work area and shifted in-bounds.
+    let small_mon = vec![(0, 0, 1280, 720)];
+    let oversized = storage::MainWindowBounds {
+      x: 100,
+      y: 80,
+      width: 2000,
+      height: 1200,
+      maximized: false,
+    };
+    assert_eq!(
+      clamp_window_bounds_to_monitors(&oversized, &small_mon),
+      Some((0, 0, 1280, 720))
+    );
+
+    // Undersized window is clamped up to 760x520 minimum.
+    let undersized = storage::MainWindowBounds {
+      x: 50,
+      y: 50,
+      width: 400,
+      height: 300,
+      maximized: false,
+    };
+    assert_eq!(
+      clamp_window_bounds_to_monitors(&undersized, &small_mon),
+      Some((50, 50, 760, 520))
+    );
   }
 }

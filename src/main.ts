@@ -96,10 +96,12 @@ import type {
   XiaodouQrState,
 } from "./state/uiTypes";
 import {
+  ACCOUNT_REMARK_PRESETS,
   computeAvatarText,
   findAccountPageError,
   findAccountRecord,
   findExternalAgent,
+  formatAccountEmail,
   formatBytes,
   formatChatDividerTime,
   formatGroupPickerHint,
@@ -115,6 +117,7 @@ import {
   isMobilePlatform,
   isSameKey,
   localizeAccountAlias,
+  matchesAccountSearch,
   sidebarAccountName,
   localizeProviderName,
   localizeProviderShortName,
@@ -1919,6 +1922,17 @@ let poolsClashSecretDraft = "";
 let poolsClashError = "";
 let poolsClashSwitchingGroup: string | null = null;
 let poolsAssigningAccountKey: string | null = null;
+let poolsBatchOpen = false;
+const poolsBatchSelectedKeys = new Set<string>();
+let poolsBatchTargetValue = "direct";
+let poolsBatchRunning = false;
+let poolsBatchProgress: { done: number; total: number } | null = null;
+let activeRemarkFilter: string | null = null;
+type SidebarSwitchTarget =
+  | { kind: "account"; providerId: ProviderId; uuid: string }
+  | { kind: "group"; groupId: string }
+  | { kind: "external"; providerId: ProviderId; uuid: string };
+let desktopVisibleSidebarTargets: SidebarSwitchTarget[] = [];
 let poolsAssignFeedback: { key: string; ok: boolean; text: string } | null = null;
 let poolsTestingAccountKey: string | null = null;
 const poolsAccountIpResultMap = new Map<string, ProxyTestResult>();
@@ -2021,10 +2035,30 @@ let lastDesktopNoticeText: string | null = null;
 let desktopNoticeTimer: number | undefined;
 let desktopNoticeHovering = false;
 let draggingAccountUuid: string | null = null;
-let suppressAccountClickUntil = 0;
+let postDragClickCleanup: (() => void) | null = null;
 let activeLongPressDragCleanup: (() => void) | null = null;
 let isAccountDragReordering = false;
 let deferredFullRenderAfterDrag = false;
+
+function suppressNextPostDragClick(): void {
+  postDragClickCleanup?.();
+  let done = false;
+  const cleanupClick = () => {
+    if (done) return;
+    done = true;
+    window.removeEventListener("click", onCaptureClick, true);
+    window.clearTimeout(timer);
+    if (postDragClickCleanup === cleanupClick) postDragClickCleanup = null;
+  };
+  const onCaptureClick = (ev: MouseEvent) => {
+    ev.preventDefault();
+    ev.stopPropagation();
+    cleanupClick();
+  };
+  const timer = window.setTimeout(cleanupClick, 320);
+  window.addEventListener("click", onCaptureClick, true);
+  postDragClickCleanup = cleanupClick;
+}
 
 function clearDesktopNoticeTimer(): void {
   if (desktopNoticeTimer !== undefined) {
@@ -2658,6 +2692,45 @@ function matchesChatFilterForHit(hit: GlobalSearchHit, filter: string): boolean 
   return hit.kind !== "group" && hit.providerId === filter;
 }
 
+function collectRemarkFilterTags(state: ManagerSnapshot): Array<{ tag: string; count: number }> {
+  const enabledSet = new Set(state.providers.filter((p) => p.enabled).map((p) => p.id));
+  const counts = new Map<string, number>();
+  let totalRemarked = 0;
+  for (const acc of state.accounts) {
+    if (!enabledSet.has(acc.providerId)) continue;
+    const tag = (acc.remark ?? "").trim();
+    if (!tag) continue;
+    totalRemarked += 1;
+    counts.set(tag, (counts.get(tag) ?? 0) + 1);
+  }
+  if (activeRemarkFilter && !counts.has(activeRemarkFilter)) {
+    activeRemarkFilter = null;
+  }
+  if (totalRemarked < 2) {
+    activeRemarkFilter = null;
+    return [];
+  }
+  return Array.from(counts.entries())
+    .map(([tag, count]) => ({ tag, count }))
+    .sort((a, b) => b.count - a.count || a.tag.localeCompare(b.tag));
+}
+
+function renderRemarkFilterBar(state: ManagerSnapshot, variant: "desktop" | "mobile"): string {
+  const tags = collectRemarkFilterTags(state);
+  if (tags.length === 0) return "";
+  return `
+    <div class="wx-remark-filter-bar ${variant === "mobile" ? "is-mobile" : ""}" role="tablist" aria-label="${tHtml("备注标签")}">
+      <button class="wx-remark-filter-pill ${activeRemarkFilter === null ? "active" : ""}" data-remark-filter="" role="tab" aria-selected="${activeRemarkFilter === null}" type="button">#${tHtml("全部")}</button>
+      ${tags
+        .map(({ tag }) => {
+          const active = activeRemarkFilter === tag;
+          return `<button class="wx-remark-filter-pill ${active ? "active" : ""}" data-remark-filter="${escapeHtml(tag)}" role="tab" aria-selected="${active}" type="button">#${escapeHtml(tag)}</button>`;
+        })
+        .join("")}
+    </div>
+  `;
+}
+
 function renderChatPlatformFilterBar(pills: ChatFilterPill[], variant: "desktop" | "mobile"): string {
   if (pills.length <= 2) return "";
   const activeId = resolveEffectiveChatFilter(pills);
@@ -2689,6 +2762,8 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
   const effectiveFilter = chatPlatformFilter === "all"
     ? "all"
     : resolveEffectiveChatFilter(buildChatPlatformFilterPills(state));
+  collectRemarkFilterTags(state);
+  const remarkFilter = activeRemarkFilter;
 
   type ChatEntry = {
     id: string;
@@ -2696,12 +2771,13 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
     active: boolean;
     orderRank: number;
     timeMs: number;
+    target: SidebarSwitchTarget;
     html: string;
   };
 
   const entries: ChatEntry[] = [];
 
-  if (effectiveFilter === "all" || effectiveFilter === "group") {
+  if (!remarkFilter && (effectiveFilter === "all" || effectiveFilter === "group")) {
     for (const g of state.groupChats) {
     if (q && !g.name.toLowerCase().includes(q)) {
       const memberNames = g.members
@@ -2730,6 +2806,7 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
       active,
       orderRank: 0,
       timeMs: lastTs,
+      target: { kind: "group", groupId: g.id },
       html: `
         <div class="wx-chat-row ${active ? "active" : ""} ${pinned ? "pinned" : ""}" data-select-group-id="${escapeHtml(g.id)}">
           <div class="wx-chat-avatar wx-group-avatar-wrap">
@@ -2755,14 +2832,12 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
 
   for (const acc of state.accounts) {
     if (effectiveFilter !== "all" && effectiveFilter !== acc.providerId) continue;
+    if (remarkFilter && (acc.remark ?? "").trim() !== remarkFilter) continue;
     const prov = providerMap.get(acc.providerId);
     if (!prov || !prov.enabled) continue;
     if (
       q &&
-      !acc.alias.toLowerCase().includes(q) &&
-      !acc.agentName?.toLowerCase().includes(q) &&
-      !prov.name.toLowerCase().includes(q) &&
-      !prov.shortName.toLowerCase().includes(q) &&
+      !matchesAccountSearch(acc, q, prov) &&
       !(acc.proxyUrl ?? "").toLowerCase().includes(q)
     ) {
       continue;
@@ -2824,6 +2899,7 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
       active,
       orderRank: 1,
       timeMs,
+      target: { kind: "account", providerId: acc.providerId, uuid: acc.uuid },
       html: `
         <div class="wx-chat-row ${active ? "active" : ""} ${switching ? "switching" : ""} ${isBusy ? "is-busy" : ""} ${isLowQuota ? "is-low-quota" : ""} ${pinned ? "pinned" : ""} ${presence.state === "limited" ? "is-limited" : ""}" data-provider-id="${escapeHtml(acc.providerId)}" data-switch-uuid="${escapeHtml(acc.uuid)}">
           <div class="wx-chat-avatar ${isAlertSub ? "warn" : ""}">
@@ -2838,6 +2914,11 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
           <div class="wx-chat-body">
             <div class="wx-chat-top">
               <span class="wx-chat-name" title="${escapeHtml(displayName)}">${escapeHtml(displayName)}</span>
+              ${
+                acc.remark?.trim()
+                  ? `<button type="button" class="wx-remark-badge" data-remark-edit-provider="${escapeHtml(acc.providerId)}" data-remark-edit-uuid="${escapeHtml(acc.uuid)}" title="${escapeHtml(acc.remark)} · ${tHtml("点击编辑备注")}">${escapeHtml(acc.remark)}</button>`
+                  : `<button type="button" class="wx-remark-add-btn" data-remark-edit-provider="${escapeHtml(acc.providerId)}" data-remark-edit-uuid="${escapeHtml(acc.uuid)}" title="${tHtml("添加备注标签")}" aria-label="${tHtml("添加备注标签")}">+</button>`
+              }
               ${(() => {
                 const kr = resolveAccountKeepReadyBadge(state, acc);
                 return kr ? `<span class="${kr.className}" title="${escapeHtml(kr.title)}">${escapeHtml(kr.label)}</span>` : "";
@@ -2861,6 +2942,7 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
   }
 
   for (const ext of state.externalAgents ?? []) {
+    if (remarkFilter) break;
     if (effectiveFilter !== "all" && effectiveFilter !== "external") continue;
     const pid: ProviderId = ext.kind === "openai_api" ? "api" : "cli";
     if (
@@ -2893,6 +2975,7 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
       active,
       orderRank: 2,
       timeMs,
+      target: { kind: "external", providerId: pid, uuid: ext.id },
       html: `
         <div class="wx-chat-row ${active ? "active" : ""} ${pinned ? "pinned" : ""}" data-desktop-ext-id="${escapeHtml(ext.id)}">
           <div class="wx-chat-avatar wx-ext-avatar">
@@ -2921,6 +3004,7 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
     if (a.orderRank === 0) return b.timeMs - a.timeMs;
     return 0;
   });
+  desktopVisibleSidebarTargets = entries.map((e) => e.target);
 
   const searchHits = q
     ? searchAllMessages(state, query).filter((h) => matchesChatFilterForHit(h, effectiveFilter))
@@ -3014,6 +3098,11 @@ function renderDesktopPoolsTab(state: ManagerSnapshot, query: string): string {
     nodeLatencyMap: poolsNodeLatencyMap,
     resolvePoolNodeDisplayName,
     resolveAccountPoolSummary,
+    batchOpen: poolsBatchOpen,
+    batchSelectedKeys: poolsBatchSelectedKeys,
+    batchTargetValue: poolsBatchTargetValue,
+    batchRunning: poolsBatchRunning,
+    batchProgress: poolsBatchProgress,
   });
 }
 
@@ -3030,6 +3119,232 @@ type RoutePickerOpenState = {
 };
 
 let activeRoutePicker: RoutePickerOpenState | null = null;
+
+type RemarkPopoverState = {
+  providerId: ProviderId;
+  uuid: string;
+  draft: string;
+  saving: boolean;
+  error: string;
+  anchorEl: HTMLElement;
+};
+
+let activeRemarkPopover: RemarkPopoverState | null = null;
+let drawerRemarkEditingKey: string | null = null;
+let drawerRemarkDraft = "";
+let drawerEmailEditingKey: string | null = null;
+let drawerEmailDraft = "";
+let drawerIdentitySaving = false;
+let renameRemarkDraft = "";
+let renameAccountEmailDraft = "";
+let renameAccountEmailInitial = "";
+let settingsMaskAccountEmailDraft = false;
+
+function closeRemarkPopover(): void {
+  activeRemarkPopover = null;
+  document.querySelector("#wx-remark-popover")?.remove();
+}
+
+function positionRemarkPopover(pop: HTMLElement, stateOpen: RemarkPopoverState): boolean {
+  const anchorRect = stateOpen.anchorEl.getBoundingClientRect();
+  if (anchorRect.width === 0 && anchorRect.height === 0) return false;
+  const midCol =
+    stateOpen.anchorEl.closest<HTMLElement>(".wx-middle-col") ??
+    document.querySelector<HTMLElement>(".wx-middle-col");
+  const colRect = midCol?.getBoundingClientRect();
+  let left = Math.max(8, Math.round(anchorRect.left));
+  let width = 248;
+  if (colRect && colRect.width > 120) {
+    // Keep strictly inside .wx-middle-col so desktop child WebViews never occlude it.
+    left = Math.max(8, Math.round(colRect.left + 6));
+    width = Math.max(210, Math.round(colRect.width - 12));
+  } else {
+    width = Math.min(260, window.innerWidth - 16);
+    left = Math.max(8, Math.min(left, window.innerWidth - width - 8));
+  }
+  pop.style.left = `${left}px`;
+  pop.style.width = `${width}px`;
+  const spaceBelow = window.innerHeight - anchorRect.bottom - 10;
+  const spaceAbove = anchorRect.top - 10;
+  if (spaceBelow < 185 && spaceAbove > spaceBelow) {
+    pop.style.top = "auto";
+    pop.style.bottom = `${Math.max(8, Math.round(window.innerHeight - anchorRect.top + 4))}px`;
+  } else {
+    pop.style.bottom = "auto";
+    pop.style.top = `${Math.round(anchorRect.bottom + 4)}px`;
+  }
+  return true;
+}
+
+async function saveAccountRemark(providerId: ProviderId, uuid: string, rawRemark: string): Promise<boolean> {
+  const clean = Array.from(rawRemark.trim()).slice(0, 32).join("");
+  try {
+    snapshot = await invoke<ManagerSnapshot>("rename_account", {
+      providerId,
+      uuid,
+      alias: "",
+      remark: clean,
+    });
+    rerenderPreservingScroll();
+    return true;
+  } catch (err) {
+    showInlineNotice(tBackend(String(err)));
+    return false;
+  }
+}
+
+async function saveAccountEmail(providerId: ProviderId, uuid: string, rawEmail: string): Promise<boolean> {
+  const clean = Array.from(rawEmail.trim()).slice(0, 120).join("");
+  try {
+    snapshot = await invoke<ManagerSnapshot>("rename_account", {
+      providerId,
+      uuid,
+      alias: "",
+      accountEmail: clean,
+    });
+    rerenderPreservingScroll();
+    return true;
+  } catch (err) {
+    showInlineNotice(tBackend(String(err)));
+    return false;
+  }
+}
+
+async function toggleMaskAccountEmailAction(): Promise<void> {
+  if (!snapshot) return;
+  const s = snapshot.settings;
+  const nextMasked = !Boolean(s.maskAccountEmail);
+  await callCommand("update_app_settings", {
+    minimizeToTray: s.minimizeToTray,
+    globalShortcut: s.globalShortcut,
+    autoApprove: Boolean(s.autoApprove),
+    isolateSameProxyKeepAlive: Boolean(s.isolateSameProxyKeepAlive),
+    maxWarmDesktopViews: s.maxWarmDesktopViews ?? 10,
+    idleReclaimMins: s.idleReclaimMins ?? 30,
+    silentSyncIntervalMins: s.silentSyncIntervalMins ?? 15,
+    enableProtocolTransport: s.enableProtocolTransport ?? true,
+    uiZoomPercent: clampUiZoomPercent(s.uiZoomPercent),
+    replyNotificationEnabled: s.replyNotificationEnabled ?? true,
+    replySoundEnabled: s.replySoundEnabled ?? true,
+    replySoundPreset: s.replySoundPreset ?? "chime",
+    replySoundVolume: s.replySoundVolume ?? 85,
+    replySoundCustomName: s.replySoundCustomName ?? null,
+    replySoundCustomDataUrl: s.replySoundCustomDataUrl ?? null,
+    clearReplySoundCustom: false,
+    notifyOnlyWhenBackground: Boolean(s.notifyOnlyWhenBackground),
+    persistentKeepAliveEnabled: s.persistentKeepAliveEnabled ?? true,
+    maskAccountEmail: nextMasked,
+  });
+}
+
+function renderRemarkPopover(): void {
+  document.querySelector("#wx-remark-popover")?.remove();
+  const cur = activeRemarkPopover;
+  if (!cur) return;
+  const pop = document.createElement("div");
+  pop.id = "wx-remark-popover";
+  pop.className = "wx-remark-popover";
+  pop.setAttribute("role", "dialog");
+  pop.setAttribute("aria-label", t("备注标签"));
+  const presetsHtml = ACCOUNT_REMARK_PRESETS.map((preset) => {
+    const label = t(preset);
+    const active = cur.draft.trim() === preset || cur.draft.trim() === label;
+    return `<button type="button" class="wx-remark-chip ${active ? "active" : ""}" data-remark-preset="${escapeHtml(label)}" ${cur.saving ? "disabled" : ""}>${escapeHtml(label)}</button>`;
+  }).join("");
+  pop.innerHTML = `
+    <div class="wx-remark-popover-head">
+      <span>${tHtml("备注标签")}</span>
+      <button type="button" id="wx-remark-popover-close" class="wx-drawer-close" aria-label="${tHtml("关闭")}">×</button>
+    </div>
+    <div class="wx-remark-presets">${presetsHtml}</div>
+    <input id="wx-remark-popover-input" class="modal-input" maxlength="32" placeholder="${tHtml("输入自定义备注（最多 32 字）")}" value="${escapeHtml(cur.draft)}" ${cur.saving ? "disabled" : ""} />
+    ${cur.error ? `<div class="update-error-box">${escapeHtml(tBackend(cur.error))}</div>` : ""}
+    <div class="wx-remark-popover-ops">
+      <button type="button" id="wx-remark-popover-clear" class="mini-btn" ${cur.saving ? "disabled" : ""}>${tHtml("清除")}</button>
+      <button type="button" id="wx-remark-popover-save" class="mini-btn primary" ${cur.saving ? "disabled" : ""}>${cur.saving ? tHtml("保存中...") : tHtml("保存")}</button>
+    </div>
+  `;
+  document.body.appendChild(pop);
+  if (!positionRemarkPopover(pop, cur)) {
+    closeRemarkPopover();
+    return;
+  }
+  const commit = async (val: string) => {
+    if (!activeRemarkPopover || activeRemarkPopover !== cur || cur.saving) return;
+    cur.saving = true;
+    cur.error = "";
+    renderRemarkPopover();
+    const ok = await saveAccountRemark(cur.providerId, cur.uuid, val);
+    if (ok) {
+      closeRemarkPopover();
+    } else if (activeRemarkPopover === cur) {
+      cur.saving = false;
+      renderRemarkPopover();
+    }
+  };
+  pop.addEventListener("click", (ev) => ev.stopPropagation());
+  pop.querySelector("#wx-remark-popover-close")?.addEventListener("click", () => closeRemarkPopover());
+  pop.querySelectorAll<HTMLButtonElement>("[data-remark-preset]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const preset = btn.dataset.remarkPreset ?? "";
+      cur.draft = preset;
+      void commit(preset);
+    });
+  });
+  const inputEl = pop.querySelector<HTMLInputElement>("#wx-remark-popover-input");
+  inputEl?.addEventListener("input", () => {
+    cur.draft = inputEl.value;
+    cur.error = "";
+  });
+  inputEl?.addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter") {
+      ev.preventDefault();
+      void commit(cur.draft);
+    } else if (ev.key === "Escape") {
+      ev.preventDefault();
+      ev.stopPropagation();
+      closeRemarkPopover();
+    }
+  });
+  pop.querySelector("#wx-remark-popover-clear")?.addEventListener("click", () => {
+    cur.draft = "";
+    void commit("");
+  });
+  pop.querySelector("#wx-remark-popover-save")?.addEventListener("click", () => {
+    void commit(cur.draft);
+  });
+  if (!cur.saving) {
+    inputEl?.focus();
+    inputEl?.select();
+  }
+}
+
+function openRemarkPopoverFromTrigger(trigger: HTMLElement): void {
+  if (!snapshot) return;
+  const providerId = trigger.dataset.remarkEditProvider as ProviderId | undefined;
+  const uuid = trigger.dataset.remarkEditUuid;
+  if (!providerId || !uuid) return;
+  if (
+    activeRemarkPopover &&
+    activeRemarkPopover.providerId === providerId &&
+    activeRemarkPopover.uuid === uuid
+  ) {
+    closeRemarkPopover();
+    return;
+  }
+  closeRoutePicker();
+  const acc = snapshot.accounts.find((a) => a.providerId === providerId && a.uuid === uuid);
+  if (!acc) return;
+  activeRemarkPopover = {
+    providerId,
+    uuid,
+    draft: acc.remark ?? "",
+    saving: false,
+    error: "",
+    anchorEl: trigger,
+  };
+  renderRemarkPopover();
+}
 
 function closeRoutePicker(): void {
   activeRoutePicker = null;
@@ -3496,6 +3811,7 @@ function renderDesktopMiddleColumn(state: ManagerSnapshot, _provider: ProviderIn
               <button id="sync-all-btn" class="wx-quick-action-btn" title="${tHtml("刷新全平台可用额度")}" type="button">${ICON_REFRESH}<span>${tHtml("刷新")}</span></button>
               <button id="open-dashboard-btn" data-alert-count="${alertCount}" class="wx-quick-action-btn ${alertCount > 0 ? "has-alert" : ""}" title="${tHtml("额度与登录态总览看板")}" type="button">${ICON_DASHBOARD}<span>${tHtml("总览")}</span>${alertCount > 0 ? `<span class="wx-icon-alert-dot"></span>` : ""}</button>
             </div>
+            ${renderRemarkFilterBar(state, "desktop")}
           `
           : ""
       }
@@ -3709,6 +4025,85 @@ function renderDesktopDetailDrawer(
             ${cookieExp ? `<span class="wx-drawer-pill ${cookieExp.tone === "critical" || cookieExp.tone === "expired" ? "warn" : ""}" title="${escapeHtml(cookieExp.tooltip)}">Cookie ${escapeHtml(cookieShortClean || cookieExp.shortText)}</span>` : ""}
           </div>
         </div>
+
+        ${(() => {
+          const idKey = `${acc.providerId}:${acc.uuid}`;
+          const remarkText = (acc.remark ?? "").trim();
+          const emailMasked = Boolean(state.settings.maskAccountEmail);
+          const rawEmail = (acc.accountEmail ?? "").trim();
+          const formattedEmail = formatAccountEmail(rawEmail, emailMasked);
+          const editingRemark = drawerRemarkEditingKey === idKey;
+          const editingEmail = drawerEmailEditingKey === idKey;
+          const emailSrcLabel = rawEmail
+            ? acc.accountEmailManual
+              ? t("手动填写")
+              : t("自动识别")
+            : "";
+          return `
+            <div class="wx-drawer-card wx-drawer-identity-card" data-drawer-identity-provider="${escapeHtml(acc.providerId)}" data-drawer-identity-uuid="${escapeHtml(acc.uuid)}">
+              <div class="wx-drawer-identity-row">
+                <div class="wx-drawer-identity-head">
+                  <span>${tHtml("备注标签")}</span>
+                  <button id="drawer-edit-remark-btn" class="wx-drawer-inline-link" type="button">${editingRemark ? tHtml("收起") : tHtml("编辑")}</button>
+                </div>
+                <div class="wx-drawer-identity-val-row">
+                  ${
+                    remarkText
+                      ? `<span class="wx-remark-badge" title="${escapeHtml(remarkText)}">${escapeHtml(remarkText)}</span>`
+                      : `<span class="wx-drawer-email-val is-empty">${tHtml("未设置")}</span>`
+                  }
+                </div>
+                ${
+                  editingRemark
+                    ? `
+                      <div class="wx-drawer-inline-editor">
+                        <div class="wx-remark-presets">
+                          ${ACCOUNT_REMARK_PRESETS.map((preset) => {
+                            const lbl = t(preset);
+                            const active = drawerRemarkDraft.trim() === preset || drawerRemarkDraft.trim() === lbl;
+                            return `<button type="button" class="wx-remark-chip ${active ? "active" : ""}" data-drawer-remark-preset="${escapeHtml(lbl)}" ${drawerIdentitySaving ? "disabled" : ""}>${escapeHtml(lbl)}</button>`;
+                          }).join("")}
+                        </div>
+                        <input id="drawer-remark-input" class="modal-input" maxlength="32" placeholder="${tHtml("输入自定义备注（最多 32 字）")}" value="${escapeHtml(drawerRemarkDraft)}" ${drawerIdentitySaving ? "disabled" : ""} />
+                        <div class="wx-remark-popover-ops">
+                          <button id="drawer-remark-clear-btn" class="mini-btn" type="button" ${drawerIdentitySaving ? "disabled" : ""}>${tHtml("清除")}</button>
+                          <button id="drawer-remark-save-btn" class="mini-btn primary" type="button" ${drawerIdentitySaving ? "disabled" : ""}>${tHtml("保存")}</button>
+                        </div>
+                      </div>
+                    `
+                    : ""
+                }
+              </div>
+              <div class="wx-drawer-identity-row">
+                <div class="wx-drawer-identity-head">
+                  <span>${tHtml("登录邮箱 / 账号标识")}</span>
+                  ${emailSrcLabel ? `<span class="wx-drawer-email-src">${escapeHtml(emailSrcLabel)}</span>` : ""}
+                </div>
+                <div class="wx-drawer-identity-val-row">
+                  <span class="wx-drawer-email-val ${formattedEmail ? "" : "is-empty"}" title="${escapeHtml(formattedEmail || t("未识别（可手动填写）"))}">${escapeHtml(formattedEmail || t("未识别（可手动填写）"))}</span>
+                </div>
+                <div class="wx-drawer-identity-ops">
+                  <button id="drawer-toggle-mask-email-btn" class="mini-btn" type="button">${emailMasked ? tHtml("显示") : tHtml("脱敏")}</button>
+                  ${rawEmail ? `<button id="drawer-copy-email-btn" class="mini-btn" type="button">${tHtml("复制")}</button>` : ""}
+                  <button id="drawer-edit-email-btn" class="mini-btn" type="button">${editingEmail ? tHtml("收起") : tHtml("编辑")}</button>
+                </div>
+                ${
+                  editingEmail
+                    ? `
+                      <div class="wx-drawer-inline-editor">
+                        <input id="drawer-email-input" class="modal-input" maxlength="120" placeholder="${tHtml("输入登录邮箱或账号标识（留空恢复自动识别）")}" value="${escapeHtml(drawerEmailDraft)}" ${drawerIdentitySaving ? "disabled" : ""} />
+                        <div class="wx-remark-popover-ops">
+                          <button id="drawer-email-clear-btn" class="mini-btn" type="button" ${drawerIdentitySaving ? "disabled" : ""}>${tHtml("清除")}</button>
+                          <button id="drawer-email-save-btn" class="mini-btn primary" type="button" ${drawerIdentitySaving ? "disabled" : ""}>${tHtml("保存")}</button>
+                        </div>
+                      </div>
+                    `
+                    : ""
+                }
+              </div>
+            </div>
+          `;
+        })()}
 
         ${
           acc.quotaDetail || drawerQuotaSummary
@@ -4676,6 +5071,7 @@ async function setModal(
     closeRoutePicker();
   }
   if (isActive) {
+    closeRemarkPopover();
     hideQuotaHoverPopover();
   }
   if (prevKind === "cue-auth" && next.kind !== "cue-auth") {
@@ -4961,6 +5357,7 @@ async function toggleNotificationSoundAction(): Promise<void> {
     clearReplySoundCustom: false,
     notifyOnlyWhenBackground: Boolean(s.notifyOnlyWhenBackground),
     persistentKeepAliveEnabled: s.persistentKeepAliveEnabled ?? true,
+    maskAccountEmail: Boolean(s.maskAccountEmail),
   });
 }
 
@@ -5035,13 +5432,22 @@ function buildCommandPaletteItems(state: ManagerSnapshot, query: string): Comman
         ? t("未登录")
         : "";
     const isCur = isSameKey(state.activeAccount, acc);
+    const remarkText = (acc.remark ?? "").trim();
+    const displayEmail = formatAccountEmail(acc.accountEmail, Boolean(state.settings.maskAccountEmail));
+    const subParts = [
+      provName,
+      remarkText ? `[${remarkText}]` : "",
+      displayEmail && displayEmail !== alias && (acc.accountEmail ?? "").trim() !== alias ? displayEmail : "",
+      acc.agentName && acc.agentName !== alias ? acc.agentName : "",
+      acc.proxyUrl ? sanitizeProxyDisplay(acc.proxyUrl) : "",
+    ].filter(Boolean);
     items.push({
       id: `acc:${acc.providerId}:${acc.uuid}`,
       group: t("账号直达"),
       label: `${alias}`,
-      sub: `${provName}${acc.agentName && acc.agentName !== alias ? ` · ${acc.agentName}` : ""}${acc.proxyUrl ? ` · ${sanitizeProxyDisplay(acc.proxyUrl)}` : ""}`,
+      sub: subParts.join(" · "),
       badge: isCur ? t("当前") : quotaSuffix || undefined,
-      searchText: `${alias} ${acc.alias} ${acc.agentName ?? ""} ${provName} ${prov.name} ${acc.providerId} ${acc.uuid} ${sanitizeProxyDisplay(acc.proxyUrl)}`.toLowerCase(),
+      searchText: `${alias} ${acc.alias} ${acc.agentName ?? ""} ${acc.remark ?? ""} ${acc.accountEmail ?? ""} ${provName} ${prov.name} ${acc.providerId} ${acc.uuid} ${sanitizeProxyDisplay(acc.proxyUrl)}`.toLowerCase(),
       run: async () => {
         await switchToAccountAction(acc.providerId, acc.uuid);
       },
@@ -5514,7 +5920,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
       });
     }
     const settingsSnapshotModal = modal;
-    return loadedSettingsModal.renderSettingsModalHtml(state, settingsSnapshotModal, modalOverlayClass(), {
+    const rawSettingsHtml = loadedSettingsModal.renderSettingsModalHtml(state, settingsSnapshotModal, modalOverlayClass(), {
       uiZoomMin: UI_ZOOM_MIN,
       uiZoomMax: UI_ZOOM_MAX,
       uiZoomStep: UI_ZOOM_STEP,
@@ -5523,6 +5929,15 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
       keepAliveNowFeedback,
       renderImCard: () => renderImChannelsSettingsCard(settingsSnapshotModal, state),
     });
+    const maskEmailRowHtml = `
+        <label class="setting-row" for="modal-mask-email-checkbox">
+          <span class="setting-label">${tHtml("邮箱脱敏显示")}</span>
+          <input id="modal-mask-email-checkbox" class="setting-checkbox" type="checkbox" ${settingsMaskAccountEmailDraft ? "checked" : ""} ${settingsSnapshotModal.saving ? "disabled" : ""} />
+        </label>`;
+    return rawSettingsHtml.replace(
+      /(<label class="setting-row" for="modal-language-select">[\s\S]*?<\/label>)/,
+      `$1${maskEmailRowHtml}`
+    );
   }
   if (modal.kind === "add" || modal.kind === "rename") {
     if (!loadedExtraModals) {
@@ -5532,12 +5947,45 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
         if (modal.kind === mKind) render();
       });
     }
-    return loadedExtraModals.renderAddRenameModalHtml(
+    const rawModalHtml = loadedExtraModals.renderAddRenameModalHtml(
       state,
       modal,
       provider,
       modalOverlayClass(),
       poolsNodeLatencyMap
+    );
+    if (modal.kind !== "rename") return rawModalHtml;
+    const renameModal = modal;
+    const renameAcc =
+      state.accounts.find(
+        (a) => a.providerId === renameModal.account.providerId && a.uuid === renameModal.account.uuid
+      ) ?? renameModal.account;
+    const saving = Boolean(modal.saving);
+    const emailHint = renameAcc.accountEmail?.trim()
+      ? renameAcc.accountEmailManual
+        ? t("手动填写")
+        : t("自动识别")
+      : t("留空则自动识别");
+    const extraFieldsHtml = `
+          <div class="wx-modal-remark-section">
+            <label class="modal-desc" for="modal-remark-input">${tHtml("备注标签")}</label>
+            <div class="wx-remark-presets">
+              ${ACCOUNT_REMARK_PRESETS.map((preset) => {
+                const lbl = t(preset);
+                const active = renameRemarkDraft.trim() === preset || renameRemarkDraft.trim() === lbl;
+                return `<button type="button" class="wx-remark-chip ${active ? "active" : ""}" data-modal-remark-preset="${escapeHtml(lbl)}" ${saving ? "disabled" : ""}>${escapeHtml(lbl)}</button>`;
+              }).join("")}
+            </div>
+            <input id="modal-remark-input" class="modal-input" maxlength="32" placeholder="${tHtml("输入自定义备注（最多 32 字）")}" value="${escapeHtml(renameRemarkDraft)}" ${saving ? "disabled" : ""} />
+            <div class="wx-modal-field-head">
+              <label class="modal-desc" for="modal-email-input">${tHtml("登录邮箱 / 账号标识")}</label>
+              <span class="wx-drawer-email-src">${escapeHtml(emailHint)}</span>
+            </div>
+            <input id="modal-email-input" class="modal-input" maxlength="120" placeholder="${tHtml("输入登录邮箱或账号标识（留空恢复自动识别）")}" value="${escapeHtml(renameAccountEmailDraft)}" autocomplete="off" spellcheck="false" ${saving ? "disabled" : ""} />
+          </div>`;
+    return rawModalHtml.replace(
+      /(<input id="modal-alias-input"[^>]*\/>)/,
+      `$1${extraFieldsHtml}`
     );
   }
   if (modal.kind === "group") {
@@ -6040,6 +6488,7 @@ function renderAccountRowHtml(
         <div class="account-meta">
           <div class="account-alias-row">
             <span class="account-alias" title="${escapeHtml(sidebarAccountName(acc))}">${escapeHtml(sidebarAccountName(acc))}</span>
+            ${acc.remark?.trim() ? `<span class="wx-remark-badge" title="${escapeHtml(acc.remark)}">${escapeHtml(acc.remark)}</span>` : ""}
             ${proxyBadgeHtml}
             ${(() => {
               const kr = resolveAccountKeepReadyBadge(state, acc);
@@ -6061,6 +6510,11 @@ function renderAccountRowHtml(
               <button class="reorder-btn" data-provider-id="${escapeHtml(acc.providerId)}" data-move-uuid="${escapeHtml(acc.uuid)}" data-move-dir="down" title="${tHtml("下移")}" aria-label="${tHtml("下移")}" type="button" ${idx === totalCount - 1 ? "disabled" : ""}>▼</button>
             </div>
           ` : ""}
+          ${isMobile ? (() => {
+            const pinId = `acc:${acc.providerId}:${acc.uuid}`;
+            const pinned = desktopPinnedIds.has(pinId);
+            return `<button class="action-icon-btn mobile-pin-btn ${pinned ? "active" : ""}" data-desktop-pin-id="${escapeHtml(pinId)}" title="${pinned ? t("取消置顶") : t("置顶会话")}" aria-label="${pinned ? t("取消置顶") : t("置顶会话")}" type="button">${ICON_PIN}</button>`;
+          })() : ""}
           ${!isMobile ? `
             <button class="action-icon-btn ${switching ? "spinning" : ""}" data-provider-id="${escapeHtml(acc.providerId)}" data-reload-uuid="${escapeHtml(acc.uuid)}" title="${tHtml("强制刷新页面")}" type="button" ${switching ? "disabled" : ""}>${ICON_REFRESH}</button>
           ` : ""}
@@ -6154,19 +6608,22 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
   const q = mobileMessagesQuery.trim().toLowerCase();
   const pills = buildChatPlatformFilterPills(state);
   const effectiveFilter = resolveEffectiveChatFilter(pills);
+  collectRemarkFilterTags(state);
+  const remarkFilter = activeRemarkFilter;
   const providerMap = new Map(state.providers.map((p) => [p.id, p]));
   const directChatMap = new Map(
     (state.cueDirectChats ?? []).map((c) => [`${c.providerId ?? "cue"}:${c.accountUuid}`, c])
   );
 
   type ImEntry = {
+    pinned: boolean;
     sortMs: number;
     rank: number;
     html: string;
   };
   const entries: ImEntry[] = [];
 
-  if (effectiveFilter === "all" || effectiveFilter === "group") {
+  if (!remarkFilter && (effectiveFilter === "all" || effectiveFilter === "group")) {
     for (const g of state.groupChats) {
     if (q && !g.name.toLowerCase().includes(q)) {
       const memberNames = g.members
@@ -6194,12 +6651,14 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
       : t("{0} 位成员 · 点击开始群聊", g.members.length);
     const timeText = lastMsg ? formatShortTime(lastMsg.createdAtMs) : "";
     const unread = getUnreadCount(unreadKeyForGroup(g.id));
+    const pinned = desktopPinnedIds.has(`group:${g.id}`);
 
     entries.push({
+      pinned,
       sortMs: lastMsg?.createdAtMs ?? g.createdAtMs,
       rank: lastMsg ? 0 : 1,
       html: `
-        <div class="wx-chat-row wx-mob-chat-row ${active ? "active" : ""}" data-select-group-id="${escapeHtml(g.id)}">
+        <div class="wx-chat-row wx-mob-chat-row ${active ? "active" : ""} ${pinned ? "pinned" : ""}" data-select-group-id="${escapeHtml(g.id)}">
           <div class="wx-chat-avatar wx-group-avatar-wrap">
             ${renderGroupAvatarGrid(state, g)}
             ${unread > 0 ? renderUnreadBadgeHtml(unread) : hasNeedsAuth ? `<span class="wx-presence-dot offline" title="${tHtml("部分成员需重新认证")}"></span>` : ""}
@@ -6207,6 +6666,7 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
           <div class="wx-chat-body">
             <div class="wx-chat-top">
               <span class="wx-chat-name">${escapeHtml(g.name)}</span>
+              ${pinned ? `<span class="wx-mob-pin-badge" title="${tHtml("已置顶")}" aria-label="${tHtml("已置顶")}">${ICON_PIN}</span>` : ""}
               <span class="wx-brand-tag group">${tHtml("群({0})", g.members.length)}</span>
               ${pending ? `<span class="loading-status-badge">${tHtml("回复中")}</span>` : ""}
               ${timeText ? `<span class="wx-chat-time">${escapeHtml(timeText)}</span>` : ""}
@@ -6223,14 +6683,12 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
 
   for (const acc of state.accounts) {
     if (effectiveFilter !== "all" && effectiveFilter !== acc.providerId) continue;
+    if (remarkFilter && (acc.remark ?? "").trim() !== remarkFilter) continue;
     const prov = providerMap.get(acc.providerId);
     if (!prov || !prov.enabled) continue;
     if (
       q &&
-      !acc.alias.toLowerCase().includes(q) &&
-      !sidebarAccountName(acc).toLowerCase().includes(q) &&
-      !prov.name.toLowerCase().includes(q) &&
-      !prov.shortName.toLowerCase().includes(q) &&
+      !matchesAccountSearch(acc, q, prov) &&
       !(acc.quotaText ?? "").toLowerCase().includes(q)
     ) {
       continue;
@@ -6266,12 +6724,14 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
 
     const timeText = lastMsg ? formatShortTime(lastMsg.createdAtMs) : "";
     const unread = getUnreadCount(unreadKeyForAccount(acc.providerId, acc.uuid));
+    const pinned = desktopPinnedIds.has(`acc:${acc.providerId}:${acc.uuid}`);
 
     entries.push({
+      pinned,
       sortMs: lastMsg?.createdAtMs ?? acc.createdAtMs,
       rank: lastMsg ? 0 : 2,
       html: `
-        <div class="wx-chat-row wx-mob-chat-row ${active ? "active" : ""} ${switching ? "switching" : ""} ${presence.state === "limited" ? "is-limited" : ""}" data-provider-id="${escapeHtml(acc.providerId)}" data-switch-uuid="${escapeHtml(acc.uuid)}">
+        <div class="wx-chat-row wx-mob-chat-row ${active ? "active" : ""} ${switching ? "switching" : ""} ${pinned ? "pinned" : ""} ${presence.state === "limited" ? "is-limited" : ""}" data-provider-id="${escapeHtml(acc.providerId)}" data-switch-uuid="${escapeHtml(acc.uuid)}">
           <div class="wx-chat-avatar ${isAlertSub ? "warn" : ""}">
             ${(() => {
               const av = resolveAccountAvatarUrl(acc);
@@ -6284,6 +6744,8 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
           <div class="wx-chat-body">
             <div class="wx-chat-top">
               <span class="wx-chat-name">${escapeHtml(displayName)}</span>
+              ${pinned ? `<span class="wx-mob-pin-badge" title="${tHtml("已置顶")}" aria-label="${tHtml("已置顶")}">${ICON_PIN}</span>` : ""}
+              ${acc.remark?.trim() ? `<span class="wx-remark-badge" title="${escapeHtml(acc.remark)}">${escapeHtml(acc.remark)}</span>` : ""}
               <span class="wx-mode-icon-badge ${lightweight ? "proto" : "web"}" role="img" aria-label="${escapeHtml(modeLabel)}" title="${escapeHtml(modeLabel)}">
                 ${lightweight ? ICON_BOLT : ICON_GLOBE}<span>${escapeHtml(providerLabel)}</span>
               </span>
@@ -6304,6 +6766,7 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
   }
 
   for (const ext of state.externalAgents ?? []) {
+    if (remarkFilter) break;
     if (effectiveFilter !== "all" && effectiveFilter !== "external") continue;
     const pid: ProviderId = ext.kind === "openai_api" ? "api" : "cli";
     if (
@@ -6326,12 +6789,14 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
         ? ext.model || ext.baseUrl || "OpenAI API"
         : `${ext.command} ${ext.args.join(" ")}`.trim() || t("本地 CLI");
     const timeText = lastMsg ? formatShortTime(lastMsg.createdAtMs) : "";
+    const pinned = desktopPinnedIds.has(`ext:${ext.id}`);
 
     entries.push({
+      pinned,
       sortMs: lastMsg?.createdAtMs ?? ext.createdAtMs,
       rank: lastMsg ? 0 : 3,
       html: `
-        <div class="wx-chat-row wx-mob-chat-row ${active ? "active" : ""}" data-mobile-ext-chat-id="${escapeHtml(ext.id)}">
+        <div class="wx-chat-row wx-mob-chat-row ${active ? "active" : ""} ${pinned ? "pinned" : ""}" data-mobile-ext-chat-id="${escapeHtml(ext.id)}">
           <div class="wx-chat-avatar wx-ext-avatar">
             <span>${escapeHtml(Array.from(ext.name.trim())[0] || "A")}</span>
           </div>
@@ -6351,6 +6816,7 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
   }
 
   entries.sort((a, b) => {
+    if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
     if (a.rank !== b.rank) return a.rank - b.rank;
     if (a.rank === 0) return b.sortMs - a.sortMs;
     return 0;
@@ -6421,6 +6887,7 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
   return `
     ${renderMobileListHeader(state, "messages")}
     ${renderChatPlatformFilterBar(pills, "mobile")}
+    ${renderRemarkFilterBar(state, "mobile")}
     ${conflictsHtml}
     <div class="mobile-im-scroll">${bodyHtml}</div>
   `;
@@ -6429,12 +6896,16 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
 function renderMobileContactsTab(state: ManagerSnapshot): string {
   const conflictsHtml = renderConflictsHtml(state);
   const query = mobileContactQuery.trim().toLowerCase();
-  const forceExpand = query.length > 0;
+  collectRemarkFilterTags(state);
+  const remarkFilter = activeRemarkFilter;
+  const forceExpand = query.length > 0 || Boolean(remarkFilter);
   const enabledProviders = state.providers.filter((p) => p.enabled);
 
-  const filteredGroups = query
-    ? state.groupChats.filter((g) => g.name.toLowerCase().includes(query))
-    : state.groupChats;
+  const filteredGroups = remarkFilter
+    ? []
+    : query
+      ? state.groupChats.filter((g) => g.name.toLowerCase().includes(query))
+      : state.groupChats;
   const groupsCollapsed = !forceExpand && mobileCollapsedGroups.has("groups");
   const groupsHtml = `
     <div class="qq-section">
@@ -6499,15 +6970,12 @@ function renderMobileContactsTab(state: ManagerSnapshot): string {
     .map((p) => {
       const groupKey = `provider:${p.id}`;
       const allProviderAccs = state.accounts.filter((a) => a.providerId === p.id);
-      const filteredAccs = query
-        ? allProviderAccs.filter(
-            (a) =>
-              a.alias.toLowerCase().includes(query) ||
-              sidebarAccountName(a).toLowerCase().includes(query) ||
-              (a.quotaText ?? "").toLowerCase().includes(query)
-          )
-        : allProviderAccs;
-      if (query && filteredAccs.length === 0) return "";
+      const filteredAccs = allProviderAccs.filter((a) => {
+        if (remarkFilter && (a.remark ?? "").trim() !== remarkFilter) return false;
+        if (!query) return true;
+        return matchesAccountSearch(a, query, p) || (a.quotaText ?? "").toLowerCase().includes(query);
+      });
+      if ((query || remarkFilter) && filteredAccs.length === 0) return "";
       const collapsed = !forceExpand && mobileCollapsedGroups.has(groupKey);
       const authedCount = allProviderAccs.filter((a) => a.authState === "authenticated").length;
       const countText =
@@ -6537,7 +7005,7 @@ function renderMobileContactsTab(state: ManagerSnapshot): string {
                               idx,
                               filteredAccs.length,
                               true,
-                              !query,
+                              !query && !remarkFilter,
                               false,
                               false
                             )
@@ -6552,13 +7020,15 @@ function renderMobileContactsTab(state: ManagerSnapshot): string {
     .join("");
 
   const extAgents = state.externalAgents ?? [];
-  const filteredExts = query
-    ? extAgents.filter(
-        (e) =>
-          e.name.toLowerCase().includes(query) ||
-          (e.model ?? "").toLowerCase().includes(query)
-      )
-    : extAgents;
+  const filteredExts = remarkFilter
+    ? []
+    : query
+      ? extAgents.filter(
+          (e) =>
+            e.name.toLowerCase().includes(query) ||
+            (e.model ?? "").toLowerCase().includes(query)
+        )
+      : extAgents;
   const extCollapsed = !forceExpand && mobileCollapsedGroups.has("external");
   const extSectionHtml =
     query && filteredExts.length === 0
@@ -6603,6 +7073,7 @@ function renderMobileContactsTab(state: ManagerSnapshot): string {
 
   return `
     ${renderMobileListHeader(state, "contacts")}
+    ${renderRemarkFilterBar(state, "mobile")}
     ${conflictsHtml}
     <div class="mobile-im-scroll">
       <div class="qq-group-list">
@@ -11822,6 +12293,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
 
   const openSettingsModal = async (initialTab: SettingsTab = "general", force = false) => {
     if (!force && modal.kind !== "none") return;
+    settingsMaskAccountEmailDraft = Boolean(state.settings.maskAccountEmail);
     const bridgeCfg = state.settings.browserBridge;
     const openingModal: ModalMode = {
       kind: "settings",
@@ -13082,6 +13554,103 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       relayBypassTunDraft: relayCfg?.bypassTun ?? true,
     });
   };
+
+  document.querySelector("#pools-batch-toggle-btn")?.addEventListener("click", () => {
+    if (poolsBatchRunning) return;
+    poolsBatchOpen = !poolsBatchOpen;
+    if (poolsBatchOpen && poolsBatchTargetValue === "direct" && (state.proxyPools ?? []).length > 0) {
+      const firstPool = state.proxyPools![0];
+      if (!isMobilePlatform(state.platform) || firstPool.proxies.length > 0) {
+        poolsBatchTargetValue = `pool:${firstPool.id}`;
+      }
+    }
+    rerenderPreservingScroll();
+  });
+
+  document.querySelector("#pools-batch-select-all")?.addEventListener("click", () => {
+    if (poolsBatchRunning) return;
+    document.querySelectorAll<HTMLInputElement>("[data-pools-batch-key]").forEach((cb) => {
+      if (cb.dataset.poolsBatchKey) poolsBatchSelectedKeys.add(cb.dataset.poolsBatchKey);
+    });
+    rerenderPreservingScroll();
+  });
+
+  document.querySelector("#pools-batch-select-none")?.addEventListener("click", () => {
+    if (poolsBatchRunning) return;
+    poolsBatchSelectedKeys.clear();
+    rerenderPreservingScroll();
+  });
+
+  document.querySelectorAll<HTMLInputElement>("[data-pools-batch-key]").forEach((cb) => {
+    cb.addEventListener("change", () => {
+      const k = cb.dataset.poolsBatchKey;
+      if (!k || poolsBatchRunning) return;
+      if (cb.checked) poolsBatchSelectedKeys.add(k);
+      else poolsBatchSelectedKeys.delete(k);
+      rerenderPreservingScroll();
+    });
+  });
+
+  document.querySelector<HTMLSelectElement>("#pools-batch-target-select")?.addEventListener("change", (ev) => {
+    poolsBatchTargetValue = (ev.currentTarget as HTMLSelectElement).value || "direct";
+  });
+
+  document.querySelector("#pools-batch-apply-btn")?.addEventListener("click", async () => {
+    if (!snapshot || poolsBatchRunning) return;
+    const targets = snapshot.accounts.filter((acc) =>
+      poolsBatchSelectedKeys.has(`${acc.providerId}:${acc.uuid}`)
+    );
+    if (targets.length === 0) return;
+    let proxyPoolId = "";
+    let proxyPoolNodeId = "";
+    let isPool = false;
+    if (poolsBatchTargetValue.startsWith("pool:")) {
+      isPool = true;
+      const rest = poolsBatchTargetValue.slice(5);
+      const sep = rest.indexOf("|");
+      proxyPoolId = sep < 0 ? rest : rest.slice(0, sep);
+      proxyPoolNodeId = sep < 0 ? "" : rest.slice(sep + 1);
+    }
+    poolsBatchRunning = true;
+    poolsBatchProgress = { done: 0, total: targets.length };
+    rerenderPreservingScroll();
+    let okCount = 0;
+    let failCount = 0;
+    try {
+      for (const acc of targets) {
+        try {
+          snapshot = await invoke<ManagerSnapshot>("rename_account", {
+            providerId: acc.providerId,
+            uuid: acc.uuid,
+            alias: "",
+            timezone: null,
+            proxyUrl: isPool ? null : "",
+            proxyPoolId: isPool ? proxyPoolId : "",
+            proxyPoolNodeId: isPool ? proxyPoolNodeId : "",
+            proxyViaRelay: false,
+          });
+          okCount += 1;
+        } catch {
+          failCount += 1;
+        }
+        poolsBatchProgress = { done: okCount + failCount, total: targets.length };
+        rerenderPreservingScroll();
+      }
+    } finally {
+      poolsBatchRunning = false;
+      poolsBatchProgress = null;
+      if (okCount > 0 && failCount === 0) {
+        poolsBatchSelectedKeys.clear();
+        poolsBatchOpen = false;
+      }
+      showInlineNotice(
+        failCount > 0
+          ? t("批量分配完成：成功 {0}，失败 {1}", okCount, failCount)
+          : t("已为 {0} 个账号更新线路", okCount)
+      );
+      rerenderPreservingScroll();
+    }
+  });
 
   document.querySelector("#proxy-pool-btn")?.addEventListener("click", () => {
     void openProxyPoolModal();
@@ -14730,6 +15299,9 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       const targetPid = resolveElementProviderId(btn, provider.id);
       const acc = state.accounts.find((a) => a.providerId === targetPid && a.uuid === uuid);
       if (acc) {
+        renameRemarkDraft = acc.remark ?? "";
+        renameAccountEmailDraft = acc.accountEmail ?? "";
+        renameAccountEmailInitial = acc.accountEmail ?? "";
         await setModal({
           kind: "rename",
           account: acc,
@@ -14954,8 +15526,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       }
     });
 
-    row.addEventListener("click", async () => {
-      if (Date.now() < suppressAccountClickUntil) return;
+    row.addEventListener("click", async (ev) => {
+      if ((ev.target as Element | null)?.closest("[data-remark-edit-uuid]")) return;
       clearHoverPrewarmTimer();
       const uuid = row.dataset.switchUuid;
       if (!uuid) return;
@@ -14977,7 +15549,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           return;
         }
         const hitEl = ev.target as Element | null;
-        if (hitEl?.closest("button, a, input")) return;
+        if (hitEl?.closest("button, a, input, .wx-remark-add-btn, .wx-remark-badge")) return;
         const srcUuid = row.dataset.switchUuid;
         if (!srcUuid) return;
         const srcPid = resolveElementProviderId(row, provider.id);
@@ -14988,6 +15560,10 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         if (listEl.querySelectorAll(peerSelector).length < 2) return;
 
         const srcPinned = row.classList.contains("pinned");
+        const isMouse = ev.pointerType === "mouse";
+        const holdDelayMs = isMouse ? 160 : 210;
+        const jitterLimitPx = isMouse ? 12 : 8;
+        const SWAP_DEADZONE_PX = 6;
         const pointerId = ev.pointerId;
         const startX = ev.clientX;
         const startY = ev.clientY;
@@ -15003,9 +15579,14 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         let dragHeight = 0;
         let originalNextSibling: ChildNode | null = null;
         let initialVisibleUuids: string[] = [];
+        let moveRafId: number | null = null;
         let autoScrollRafId: number | null = null;
         let settleTimer: number | null = null;
         let onExternalInterrupt: (() => void) | null = null;
+
+        const preventNativeDragNoise = (e: Event) => {
+          e.preventDefault();
+        };
 
         const detachListeners = () => {
           window.removeEventListener("pointermove", onMove);
@@ -15013,9 +15594,17 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           window.removeEventListener("pointercancel", onCancel);
           window.removeEventListener("keydown", onKey);
           window.removeEventListener("blur", onBlur);
+          listEl.removeEventListener("lostpointercapture", onLostPointerCapture);
+          window.removeEventListener("dragstart", preventNativeDragNoise, true);
+          document.removeEventListener("selectstart", preventNativeDragNoise, true);
+          window.removeEventListener("contextmenu", preventNativeDragNoise, true);
         };
 
-        const stopAutoScroll = () => {
+        const stopAnimationFrames = () => {
+          if (moveRafId !== null) {
+            cancelAnimationFrame(moveRafId);
+            moveRafId = null;
+          }
           if (autoScrollRafId !== null) {
             cancelAnimationFrame(autoScrollRafId);
             autoScrollRafId = null;
@@ -15027,6 +15616,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
             if (child instanceof HTMLElement) {
               child.style.transition = "";
               child.style.transform = "";
+              child.classList.remove("wx-drag-peer");
             }
           });
         };
@@ -15040,7 +15630,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
             window.clearTimeout(settleTimer);
             settleTimer = null;
           }
-          stopAutoScroll();
+          stopAnimationFrames();
           detachListeners();
           if (restoreDom && activeDrag && !settling) {
             if (originalNextSibling && originalNextSibling.parentNode === listEl) {
@@ -15057,7 +15647,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           document.body.classList.remove("wx-body-drag-reordering");
           clearSiblingTransforms();
           try {
-            if (row.hasPointerCapture(pointerId)) row.releasePointerCapture(pointerId);
+            if (listEl.hasPointerCapture(pointerId)) listEl.releasePointerCapture(pointerId);
           } catch {}
           if (activeLongPressDragCleanup === forceCleanup) activeLongPressDragCleanup = null;
           endAccountDragReordering(flushDeferred);
@@ -15137,7 +15727,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           for (let i = 0; i < curIdx; i += 1) {
             const p = peers[i];
             const mid = listTop + p.offsetTop + p.offsetHeight / 2;
-            if (mid > ghostCenterY) {
+            if (ghostCenterY < mid - SWAP_DEADZONE_PX) {
               swapBefore = p;
               break;
             }
@@ -15166,7 +15756,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
             for (let i = peers.length - 1; i > curIdx; i -= 1) {
               const p = peers[i];
               const mid = listTop + p.offsetTop + p.offsetHeight / 2;
-              if (mid < ghostCenterY) {
+              if (ghostCenterY > mid + SWAP_DEADZONE_PX) {
                 swapAfter = p;
                 break;
               }
@@ -15203,6 +15793,14 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           }
         };
 
+        const scheduleDragUpdate = () => {
+          if (moveRafId !== null) return;
+          moveRafId = requestAnimationFrame(() => {
+            moveRafId = null;
+            updateDragPosition(lastClientX, lastClientY);
+          });
+        };
+
         const stepAutoScroll = () => {
           autoScrollRafId = null;
           if (!activeDrag || settling || !scrollEl) return;
@@ -15226,35 +15824,75 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           autoScrollRafId = requestAnimationFrame(stepAutoScroll);
         };
 
-        const onMove = (e: PointerEvent) => {
-          if (e.pointerId !== pointerId) return;
-          lastClientX = e.clientX;
-          lastClientY = e.clientY;
-          if (!activeDrag) {
-            if (Math.hypot(e.clientX - startX, e.clientY - startY) > 8) {
-              cleanup(false, false);
-            }
-            return;
+        const startDrag = () => {
+          if (cleanedUp || activeDrag) return;
+          window.clearTimeout(pressFeedbackTimer);
+          window.clearTimeout(holdTimer);
+          row.classList.remove("wx-drag-pressing");
+          // Switch content-visibility to visible BEFORE measuring startRect so geometry never jumps.
+          listEl.classList.add("wx-drag-reordering");
+          listEl.querySelectorAll<HTMLElement>(peerSelector).forEach((el) => {
+            el.classList.add("wx-drag-peer");
+          });
+          const startRect = row.getBoundingClientRect();
+          ghostBaseLeft = startRect.left;
+          ghostBaseTop = startRect.top;
+          dragHeight = startRect.height;
+          originalNextSibling = row.nextSibling;
+          initialVisibleUuids = Array.from(listEl.querySelectorAll<HTMLElement>(peerSelector))
+            .map((el) => el.dataset.switchUuid)
+            .filter((u): u is string => Boolean(u));
+
+          const ghost = document.createElement("div");
+          ghost.className = "wx-drag-ghost";
+          ghost.style.left = `${ghostBaseLeft}px`;
+          ghost.style.top = `${ghostBaseTop}px`;
+          ghost.style.width = `${startRect.width}px`;
+          ghost.style.height = `${startRect.height}px`;
+          ghost.style.transform = "translate3d(0, 0, 0)";
+
+          const clone = row.cloneNode(true) as HTMLElement;
+          clone.removeAttribute("data-switch-uuid");
+          clone.removeAttribute("data-provider-id");
+          clone.removeAttribute("draggable");
+          clone.classList.remove("wx-drag-pressing", "wx-drag-placeholder", "dragging", "is-low-quota", "wx-drag-peer");
+          clone.classList.add("wx-drag-ghost-card");
+          clone.querySelectorAll(".wx-chat-sub-ops, .wx-remark-add-btn").forEach((el) => el.remove());
+
+          ghost.appendChild(clone);
+          const mountRoot =
+            document.querySelector<HTMLElement>(".desktop-shell.wx-desktop") ?? document.body;
+          mountRoot.appendChild(ghost);
+          ghostEl = ghost;
+          ghostCard = clone;
+
+          activeDrag = true;
+          clearHoverPrewarmTimer();
+          row.classList.add("wx-drag-placeholder");
+          document.body.classList.add("wx-body-drag-reordering");
+          try {
+            listEl.setPointerCapture(pointerId);
+          } catch {}
+
+          updateDragPosition(lastClientX, lastClientY);
+          if (scrollEl) {
+            autoScrollRafId = requestAnimationFrame(stepAutoScroll);
           }
-          if (settling) return;
-          e.preventDefault();
-          updateDragPosition(e.clientX, e.clientY);
         };
 
-        const onUp = (e: PointerEvent) => {
-          if (e.pointerId !== pointerId) return;
+        const finishDragDrop = () => {
+          if (settling || cleanedUp) return;
           if (!activeDrag) {
-            cleanup(false, false);
+            cleanup(false, true);
             return;
           }
-          if (settling) return;
           settling = true;
-          stopAutoScroll();
+          stopAnimationFrames();
           detachListeners();
           try {
-            if (row.hasPointerCapture(pointerId)) row.releasePointerCapture(pointerId);
+            if (listEl.hasPointerCapture(pointerId)) listEl.releasePointerCapture(pointerId);
           } catch {}
-          suppressAccountClickUntil = Date.now() + 320;
+          suppressNextPostDragClick();
 
           const finalPeers = Array.from(listEl.querySelectorAll<HTMLElement>(peerSelector));
           const visibleUuids = finalPeers
@@ -15340,28 +15978,70 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           }, 165);
         };
 
+        const onMove = (e: PointerEvent) => {
+          if (e.pointerId !== pointerId) return;
+          lastClientX = e.clientX;
+          lastClientY = e.clientY;
+          if (!activeDrag) {
+            const dx = e.clientX - startX;
+            const dy = e.clientY - startY;
+            if (isMouse && Math.abs(dy) >= 6 && Math.abs(dy) >= Math.abs(dx) * 1.25) {
+              e.preventDefault();
+              startDrag();
+              return;
+            }
+            if (Math.hypot(dx, dy) > jitterLimitPx) {
+              cleanup(false, true);
+            }
+            return;
+          }
+          if (settling) return;
+          if (isMouse && e.buttons === 0) {
+            finishDragDrop();
+            return;
+          }
+          e.preventDefault();
+          scheduleDragUpdate();
+        };
+
+        const onUp = (e: PointerEvent) => {
+          if (e.pointerId !== pointerId) return;
+          finishDragDrop();
+        };
+
+        const onLostPointerCapture = (e: PointerEvent) => {
+          if (e.pointerId !== pointerId || settling || cleanedUp) return;
+          if (activeDrag) {
+            finishDragDrop();
+          } else {
+            cleanup(false, true);
+          }
+        };
+
         const onCancel = (e: PointerEvent) => {
           if (e.pointerId !== pointerId) return;
           if (settling) return;
-          if (activeDrag) suppressAccountClickUntil = Date.now() + 300;
+          if (activeDrag) suppressNextPostDragClick();
           cleanup(true, true);
         };
 
         const onKey = (e: KeyboardEvent) => {
           if (e.key === "Escape" && !settling) {
-            if (activeDrag) suppressAccountClickUntil = Date.now() + 300;
+            if (activeDrag) suppressNextPostDragClick();
             cleanup(true, true);
           }
         };
 
         const onBlur = () => {
           if (settling) return;
-          if (activeDrag) suppressAccountClickUntil = Date.now() + 300;
+          if (activeDrag) suppressNextPostDragClick();
           cleanup(true, true);
         };
 
         activeLongPressDragCleanup?.();
         activeLongPressDragCleanup = forceCleanup;
+        // Defer background coalesced renders during BOTH pending press and active drag.
+        isAccountDragReordering = true;
 
         const pressFeedbackTimer = window.setTimeout(() => {
           if (!activeDrag && !cleanedUp) {
@@ -15370,61 +16050,18 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         }, 60);
 
         const holdTimer = window.setTimeout(() => {
-          if (cleanedUp) return;
-          row.classList.remove("wx-drag-pressing");
-          const startRect = row.getBoundingClientRect();
-          ghostBaseLeft = startRect.left;
-          ghostBaseTop = startRect.top;
-          dragHeight = startRect.height;
-          originalNextSibling = row.nextSibling;
-          initialVisibleUuids = Array.from(listEl.querySelectorAll<HTMLElement>(peerSelector))
-            .map((el) => el.dataset.switchUuid)
-            .filter((u): u is string => Boolean(u));
-
-          const ghost = document.createElement("div");
-          ghost.className = "wx-drag-ghost";
-          ghost.style.left = `${ghostBaseLeft}px`;
-          ghost.style.top = `${ghostBaseTop}px`;
-          ghost.style.width = `${startRect.width}px`;
-          ghost.style.height = `${startRect.height}px`;
-          ghost.style.transform = "translate3d(0, 0, 0)";
-
-          const clone = row.cloneNode(true) as HTMLElement;
-          clone.removeAttribute("data-switch-uuid");
-          clone.removeAttribute("data-provider-id");
-          clone.removeAttribute("draggable");
-          clone.classList.remove("wx-drag-pressing", "wx-drag-placeholder", "dragging", "is-low-quota");
-          clone.classList.add("wx-drag-ghost-card");
-          clone.querySelectorAll(".wx-chat-sub-ops").forEach((el) => el.remove());
-
-          ghost.appendChild(clone);
-          const mountRoot =
-            document.querySelector<HTMLElement>(".desktop-shell.wx-desktop") ?? document.body;
-          mountRoot.appendChild(ghost);
-          ghostEl = ghost;
-          ghostCard = clone;
-
-          activeDrag = true;
-          isAccountDragReordering = true;
-          clearHoverPrewarmTimer();
-          row.classList.add("wx-drag-placeholder");
-          listEl.classList.add("wx-drag-reordering");
-          document.body.classList.add("wx-body-drag-reordering");
-          try {
-            row.setPointerCapture(pointerId);
-          } catch {}
-
-          updateDragPosition(lastClientX, lastClientY);
-          if (scrollEl) {
-            autoScrollRafId = requestAnimationFrame(stepAutoScroll);
-          }
-        }, 210);
+          startDrag();
+        }, holdDelayMs);
 
         window.addEventListener("pointermove", onMove, { passive: false });
         window.addEventListener("pointerup", onUp);
         window.addEventListener("pointercancel", onCancel);
         window.addEventListener("keydown", onKey);
         window.addEventListener("blur", onBlur);
+        listEl.addEventListener("lostpointercapture", onLostPointerCapture);
+        window.addEventListener("dragstart", preventNativeDragNoise, true);
+        document.addEventListener("selectstart", preventNativeDragNoise, true);
+        window.addEventListener("contextmenu", preventNativeDragNoise, true);
       });
     }
   });
@@ -15603,6 +16240,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         clearReplySoundCustom: cur.clearReplySoundCustom,
         notifyOnlyWhenBackground: cur.notifyOnlyWhenBackground,
         persistentKeepAliveEnabled: checked,
+        maskAccountEmail: settingsMaskAccountEmailDraft,
       });
       invalidateCachedCustomReplySound();
       syncViewModeFromSnapshot(snapshot);
@@ -16895,6 +17533,140 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       });
     });
 
+  document.querySelector<HTMLInputElement>("#modal-mask-email-checkbox")?.addEventListener("change", (ev) => {
+    if (modal.kind === "settings") {
+      settingsMaskAccountEmailDraft = (ev.currentTarget as HTMLInputElement).checked;
+    }
+  });
+  document.querySelector<HTMLInputElement>("#modal-remark-input")?.addEventListener("input", (ev) => {
+    if (modal.kind === "rename") {
+      renameRemarkDraft = (ev.currentTarget as HTMLInputElement).value;
+    }
+  });
+  document.querySelectorAll<HTMLButtonElement>("[data-modal-remark-preset]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      if (modal.kind !== "rename" || modal.saving) return;
+      renameRemarkDraft = btn.dataset.modalRemarkPreset ?? "";
+      const inputEl = document.querySelector<HTMLInputElement>("#modal-remark-input");
+      if (inputEl) inputEl.value = renameRemarkDraft;
+      document.querySelectorAll<HTMLButtonElement>("[data-modal-remark-preset]").forEach((chip) => {
+        chip.classList.toggle("active", (chip.dataset.modalRemarkPreset ?? "") === renameRemarkDraft);
+      });
+    });
+  });
+  document.querySelector<HTMLInputElement>("#modal-email-input")?.addEventListener("input", (ev) => {
+    if (modal.kind === "rename") {
+      renameAccountEmailDraft = (ev.currentTarget as HTMLInputElement).value;
+    }
+  });
+
+  const drawerIdentityCard = document.querySelector<HTMLElement>(".wx-drawer-identity-card");
+  if (drawerIdentityCard) {
+    const idPid = drawerIdentityCard.dataset.drawerIdentityProvider as ProviderId | undefined;
+    const idUuid = drawerIdentityCard.dataset.drawerIdentityUuid;
+    const idKey = idPid && idUuid ? `${idPid}:${idUuid}` : "";
+    const drawerAcc = idPid && idUuid ? state.accounts.find((a) => a.providerId === idPid && a.uuid === idUuid) : undefined;
+    drawerIdentityCard.querySelector("#drawer-edit-remark-btn")?.addEventListener("click", () => {
+      if (!idKey || !drawerAcc) return;
+      if (drawerRemarkEditingKey === idKey) {
+        drawerRemarkEditingKey = null;
+      } else {
+        drawerRemarkEditingKey = idKey;
+        drawerRemarkDraft = drawerAcc.remark ?? "";
+      }
+      rerenderPreservingScroll();
+    });
+    const commitDrawerRemark = async (val: string) => {
+      if (!idPid || !idUuid || drawerIdentitySaving) return;
+      drawerIdentitySaving = true;
+      rerenderPreservingScroll();
+      const ok = await saveAccountRemark(idPid, idUuid, val);
+      drawerIdentitySaving = false;
+      if (ok) {
+        drawerRemarkEditingKey = null;
+      }
+      rerenderPreservingScroll();
+    };
+    drawerIdentityCard.querySelectorAll<HTMLButtonElement>("[data-drawer-remark-preset]").forEach((chip) => {
+      chip.addEventListener("click", () => {
+        const preset = chip.dataset.drawerRemarkPreset ?? "";
+        drawerRemarkDraft = preset;
+        void commitDrawerRemark(preset);
+      });
+    });
+    const drawerRemarkInput = drawerIdentityCard.querySelector<HTMLInputElement>("#drawer-remark-input");
+    drawerRemarkInput?.addEventListener("input", () => {
+      drawerRemarkDraft = drawerRemarkInput.value;
+    });
+    drawerRemarkInput?.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter") {
+        ev.preventDefault();
+        void commitDrawerRemark(drawerRemarkDraft);
+      } else if (ev.key === "Escape") {
+        ev.preventDefault();
+        drawerRemarkEditingKey = null;
+        rerenderPreservingScroll();
+      }
+    });
+    drawerIdentityCard.querySelector("#drawer-remark-clear-btn")?.addEventListener("click", () => {
+      drawerRemarkDraft = "";
+      void commitDrawerRemark("");
+    });
+    drawerIdentityCard.querySelector("#drawer-remark-save-btn")?.addEventListener("click", () => {
+      void commitDrawerRemark(drawerRemarkDraft);
+    });
+    drawerIdentityCard.querySelector("#drawer-toggle-mask-email-btn")?.addEventListener("click", () => {
+      void toggleMaskAccountEmailAction();
+    });
+    drawerIdentityCard.querySelector<HTMLButtonElement>("#drawer-copy-email-btn")?.addEventListener("click", (ev) => {
+      const fullEmail = (drawerAcc?.accountEmail ?? "").trim();
+      if (!fullEmail) return;
+      void copyTextWithFlash(fullEmail, ev.currentTarget as HTMLButtonElement);
+    });
+    drawerIdentityCard.querySelector("#drawer-edit-email-btn")?.addEventListener("click", () => {
+      if (!idKey || !drawerAcc) return;
+      if (drawerEmailEditingKey === idKey) {
+        drawerEmailEditingKey = null;
+      } else {
+        drawerEmailEditingKey = idKey;
+        drawerEmailDraft = drawerAcc.accountEmail ?? "";
+      }
+      rerenderPreservingScroll();
+    });
+    const commitDrawerEmail = async (val: string) => {
+      if (!idPid || !idUuid || drawerIdentitySaving) return;
+      drawerIdentitySaving = true;
+      rerenderPreservingScroll();
+      const ok = await saveAccountEmail(idPid, idUuid, val);
+      drawerIdentitySaving = false;
+      if (ok) {
+        drawerEmailEditingKey = null;
+      }
+      rerenderPreservingScroll();
+    };
+    const drawerEmailInput = drawerIdentityCard.querySelector<HTMLInputElement>("#drawer-email-input");
+    drawerEmailInput?.addEventListener("input", () => {
+      drawerEmailDraft = drawerEmailInput.value;
+    });
+    drawerEmailInput?.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter") {
+        ev.preventDefault();
+        void commitDrawerEmail(drawerEmailDraft);
+      } else if (ev.key === "Escape") {
+        ev.preventDefault();
+        drawerEmailEditingKey = null;
+        rerenderPreservingScroll();
+      }
+    });
+    drawerIdentityCard.querySelector("#drawer-email-clear-btn")?.addEventListener("click", () => {
+      drawerEmailDraft = "";
+      void commitDrawerEmail("");
+    });
+    drawerIdentityCard.querySelector("#drawer-email-save-btn")?.addEventListener("click", () => {
+      void commitDrawerEmail(drawerEmailDraft);
+    });
+  }
+
   document.querySelector("#modal-cancel-btn")?.addEventListener("click", async () => {
     if (isModalCloseBlocked(modal)) return;
     await closeCurrentModal();
@@ -16954,6 +17726,11 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
             keepReady: !isMobilePlatform(state.platform)
               ? Boolean(currentModal.keepReady)
               : null,
+            remark: renameRemarkDraft.trim(),
+            accountEmail:
+              renameAccountEmailDraft.trim() !== renameAccountEmailInitial.trim()
+                ? renameAccountEmailDraft.trim()
+                : undefined,
           });
       } finally {
         currentModal.saving = false;
@@ -16999,6 +17776,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           clearReplySoundCustom: currentModal.clearReplySoundCustom,
           notifyOnlyWhenBackground: currentModal.notifyOnlyWhenBackground,
           persistentKeepAliveEnabled: currentModal.persistentKeepAliveEnabled,
+          maskAccountEmail: settingsMaskAccountEmailDraft,
         });
         if (saved && !isMobilePlatform(snapshot?.platform ?? "macos")) {
           try {
@@ -18951,9 +19729,16 @@ async function bootstrap(): Promise<void> {
     if (!acc) return;
     const renamedMuse = acc.providerId === "muse" &&
       (acc.alias !== patch.alias || acc.agentName !== (patch.agentName ?? null));
+    const remarkOrEmailChanged =
+      (patch.remark !== undefined && (acc.remark ?? null) !== (patch.remark ?? null)) ||
+      (patch.accountEmail !== undefined && (acc.accountEmail ?? null) !== (patch.accountEmail ?? null)) ||
+      (patch.accountEmailManual !== undefined && Boolean(acc.accountEmailManual) !== Boolean(patch.accountEmailManual));
     acc.alias = patch.alias;
     acc.autoAlias = patch.autoAlias ?? acc.autoAlias;
     acc.agentName = patch.agentName ?? null;
+    if (patch.remark !== undefined) acc.remark = patch.remark ?? null;
+    if (patch.accountEmail !== undefined) acc.accountEmail = patch.accountEmail ?? null;
+    if (patch.accountEmailManual !== undefined) acc.accountEmailManual = patch.accountEmailManual;
     acc.avatarUrl = patch.avatarUrl ?? null;
     acc.quotaText = patch.quotaText ?? null;
     acc.quotaPercent = patch.quotaPercent ?? null;
@@ -18975,7 +19760,9 @@ async function bootstrap(): Promise<void> {
     snapshot.accountErrors = restErrors;
     patchRouteStates();
     scheduleMetaPatch(patch);
-    if (renamedMuse && (desktopSearchQuery.trim() || musePluginPanelOpen)) scheduleCoalescedRender();
+    if ((renamedMuse && (desktopSearchQuery.trim() || musePluginPanelOpen)) || remarkOrEmailChanged) {
+      scheduleCoalescedRender();
+    }
   });
 
   let stateEventSeq = 0;
@@ -19484,6 +20271,22 @@ async function bootstrap(): Promise<void> {
       }
       return;
     }
+    const remarkFilterBtn = target?.closest<HTMLElement>("[data-remark-filter]");
+    if (remarkFilterBtn) {
+      ev.stopPropagation();
+      activeRemarkFilter = remarkFilterBtn.dataset.remarkFilter?.trim() || null;
+      rerenderPreservingScroll();
+      return;
+    }
+    const remarkTrigger = target?.closest<HTMLElement>("[data-remark-edit-uuid]");
+    if (remarkTrigger) {
+      ev.stopPropagation();
+      openRemarkPopoverFromTrigger(remarkTrigger);
+      return;
+    }
+    if (activeRemarkPopover && !target?.closest("#wx-remark-popover")) {
+      closeRemarkPopover();
+    }
     const routeTrigger = target?.closest<HTMLElement>("[data-route-picker-trigger]");
     if (routeTrigger) {
       ev.stopPropagation();
@@ -19575,6 +20378,11 @@ async function bootstrap(): Promise<void> {
         return;
       }
     }
+    if (ev.key === "Escape" && activeRemarkPopover) {
+      ev.preventDefault();
+      closeRemarkPopover();
+      return;
+    }
     if (ev.key === "Escape" && activeRoutePicker) {
       ev.preventDefault();
       closeRoutePicker();
@@ -19628,26 +20436,56 @@ async function bootstrap(): Promise<void> {
     ) {
       return;
     }
+    const activateSidebarTarget = async (item: SidebarSwitchTarget): Promise<void> => {
+      if (!snapshot) return;
+      if (item.kind === "group") {
+        if (viewMode === "groups" && snapshot.activeGroupId === item.groupId) return;
+        clearUnreadForTarget(unreadKeyForGroup(item.groupId));
+        viewMode = "groups";
+        desktopTab = "chats";
+        await callCommand("select_group_chat", { groupId: item.groupId });
+        return;
+      }
+      if (
+        viewMode === "provider" &&
+        snapshot.activeAccount?.providerId === item.providerId &&
+        snapshot.activeAccount?.uuid === item.uuid
+      ) {
+        return;
+      }
+      clearUnreadForTarget(unreadKeyForAccount(item.providerId, item.uuid));
+      viewMode = "provider";
+      directTopicsOpen = false;
+      desktopTab = "chats";
+      if (item.kind === "external") {
+        await callCommand("switch_account", { providerId: item.providerId, uuid: item.uuid }, null);
+        return;
+      }
+      const alreadyWarm = snapshot.warmAccounts.some(
+        (k) => k.providerId === item.providerId && k.uuid === item.uuid
+      );
+      await callCommand(
+        "switch_account",
+        { providerId: item.providerId, uuid: item.uuid },
+        alreadyWarm ? null : { providerId: item.providerId, uuid: item.uuid }
+      );
+    };
+    const resolveVisibleTargets = (): SidebarSwitchTarget[] => {
+      if (!snapshot) return [];
+      if (desktopVisibleSidebarTargets.length > 0) return desktopVisibleSidebarTargets;
+      return snapshot.accounts
+        .filter((a) => a.providerId === snapshot!.selectedProviderId)
+        .map((a) => ({ kind: "account" as const, providerId: a.providerId, uuid: a.uuid }));
+    };
     if ((ev.metaKey || ev.ctrlKey) && !ev.shiftKey && !ev.altKey) {
       const digit = parseInt(ev.key, 10);
       if (!isNaN(digit) && digit >= 1 && digit <= 9) {
         ev.preventDefault();
         if (!snapshot) return;
-        const providerAccounts = snapshot.accounts.filter(
-          (a) => a.providerId === snapshot!.selectedProviderId
-        );
-        const targetAcc = providerAccounts[digit - 1];
-        if (targetAcc && !isSameKey(snapshot.activeAccount, targetAcc)) {
-          clearUnreadForTarget(unreadKeyForAccount(targetAcc.providerId, targetAcc.uuid));
-          const alreadyWarm = snapshot.warmAccounts.some(
-            (k) =>
-              k.providerId === targetAcc.providerId && k.uuid === targetAcc.uuid
-          );
-          await callCommand(
-            "switch_account",
-            { providerId: targetAcc.providerId, uuid: targetAcc.uuid },
-            alreadyWarm ? null : { providerId: targetAcc.providerId, uuid: targetAcc.uuid }
-          );
+        const visibleTargets = resolveVisibleTargets();
+        const targetItem = visibleTargets[digit - 1];
+        if (targetItem) {
+          await activateSidebarTarget(targetItem);
         }
         return;
       }
@@ -19659,28 +20497,23 @@ async function bootstrap(): Promise<void> {
       ) {
         ev.preventDefault();
         if (!snapshot) return;
-        const providerAccounts = snapshot.accounts.filter(
-          (a) => a.providerId === snapshot!.selectedProviderId
-        );
-        if (providerAccounts.length <= 1) return;
-        const curIdx = providerAccounts.findIndex((a) =>
-          isSameKey(snapshot!.activeAccount, a)
+        const visibleTargets = resolveVisibleTargets();
+        if (visibleTargets.length <= 1) return;
+        const curIdx = visibleTargets.findIndex((item) =>
+          item.kind === "group"
+            ? viewMode === "groups" && snapshot!.activeGroupId === item.groupId
+            : viewMode === "provider" &&
+              snapshot!.activeAccount?.providerId === item.providerId &&
+              snapshot!.activeAccount?.uuid === item.uuid
         );
         const delta = ev.key === "ArrowUp" || ev.key === "[" ? -1 : 1;
         const nextIdx =
-          (curIdx + delta + providerAccounts.length) % providerAccounts.length;
-        const targetAcc = providerAccounts[nextIdx];
-        if (targetAcc && !isSameKey(snapshot.activeAccount, targetAcc)) {
-          clearUnreadForTarget(unreadKeyForAccount(targetAcc.providerId, targetAcc.uuid));
-          const alreadyWarm = snapshot.warmAccounts.some(
-            (k) =>
-              k.providerId === targetAcc.providerId && k.uuid === targetAcc.uuid
-          );
-          await callCommand(
-            "switch_account",
-            { providerId: targetAcc.providerId, uuid: targetAcc.uuid },
-            alreadyWarm ? null : { providerId: targetAcc.providerId, uuid: targetAcc.uuid }
-          );
+          curIdx === -1
+            ? delta > 0 ? 0 : visibleTargets.length - 1
+            : (curIdx + delta + visibleTargets.length) % visibleTargets.length;
+        const targetItem = visibleTargets[nextIdx];
+        if (targetItem) {
+          await activateSidebarTarget(targetItem);
         }
       }
     }
