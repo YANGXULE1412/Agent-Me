@@ -184,6 +184,8 @@ impl LocalTeamTask {
       max_relay_hops: 1,
       commander: self.commander.clone(),
       thread_bindings: vec![],
+      mcp_server_ids: Vec::new(),
+      mcp_allowed_tools: Vec::new(),
     })
   }
 }

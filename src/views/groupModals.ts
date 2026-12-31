@@ -15,10 +15,16 @@ import {
 import { formatCookieExpiry } from "../utils/quota";
 import { GROUP_WORKFLOW_PRESETS } from "./groupWorkflowPresets";
 
+export interface GroupMcpDraft {
+  serverIds: string[];
+  allowedTools: string[];
+}
+
 export function renderGroupModalHtml(
   state: ManagerSnapshot,
   gModal: Extract<ModalMode, { kind: "group" }>,
-  overlayClass: string
+  overlayClass: string,
+  mcpDraft?: GroupMcpDraft
 ): string {
   const editing = Boolean(gModal.group);
   const saving = Boolean(gModal.saving);
@@ -172,6 +178,33 @@ export function renderGroupModalHtml(
         </div>`
     : "";
 
+  const enabledMcpServers = (state.mcpClientServers ?? []).filter((s) => s.enabled);
+  const selectedMcpIds = new Set(mcpDraft?.serverIds ?? gModal.group?.mcpServerIds ?? []);
+  const mcpToolsText = (mcpDraft?.allowedTools ?? gModal.group?.mcpAllowedTools ?? []).join(", ");
+  const mcpBindingHtml =
+    enabledMcpServers.length > 0
+      ? `
+        <details class="modal-collapsible group-mcp-section" ${selectedMcpIds.size > 0 ? "open" : ""}>
+          <summary class="modal-collapsible-summary">${tHtml("MCP 工具服务绑定（可选，已选 {0} 个）", selectedMcpIds.size)}</summary>
+          <div class="modal-collapsible-body">
+            <div class="group-mcp-server-list">
+              ${enabledMcpServers
+                .map(
+                  (srv) => `
+                  <label class="local-scope-check">
+                    <input type="checkbox" data-group-mcp-server-id="${escapeHtml(srv.id)}" ${selectedMcpIds.has(srv.id) ? "checked" : ""} ${saving ? "disabled" : ""} />
+                    <span>${escapeHtml(srv.name)} <small>(${srv.transport === "stdio" ? "STDIO" : "HTTP"})</small></span>
+                  </label>
+                `
+                )
+                .join("")}
+            </div>
+            <input id="modal-group-mcp-tools-input" class="modal-input" maxlength="400" placeholder="${tHtml("允许的工具白名单（可选，逗号分隔；留空按服务配置）")}" value="${escapeHtml(mcpToolsText)}" ${saving ? "disabled" : ""} />
+          </div>
+        </details>
+      `
+      : "";
+
   return `
       <div class="${overlayClass}" role="dialog" aria-modal="true">
         <div class="modal-card group-modal-card">
@@ -185,6 +218,7 @@ export function renderGroupModalHtml(
           <div class="group-member-picker">
             ${pickerContent || `<div class="group-picker-empty">${tHtml("当前没有可用成员，可登录网页或点击右上角添加 API / CLI")}</div>`}
           </div>
+          ${mcpBindingHtml}
           <div id="modal-group-hint" class="modal-hint">${escapeHtml(hintText)}</div>
           ${gModal.error ? `<div id="modal-error-box" class="update-error-box" role="alert">${escapeHtml(tBackend(gModal.error))}</div>` : ""}
           <div class="modal-footer">

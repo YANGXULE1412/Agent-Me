@@ -192,20 +192,14 @@ function renderPlugin(active, overrides = {}) {
     },
   });
 }
-assert.match(renderPlugin(0), /id="bb-translate-btn"[^>]*aria-pressed="false"[^>]*Google[\s\S]*?id="bb-reload-btn"/);
+const rendered = renderPlugin(0);
+assert.match(rendered, /id="bb-reload-btn"/);
+assert.match(rendered, /class="bb-more-menu"[\s\S]*?id="bb-translate-btn"[^>]*aria-pressed="false"[^>]*Google/);
+assert.match(rendered, /id="bb-open-chrome-profile-btn"[^>]*data-open-chrome-profile="1"/);
 const offline = renderPlugin(2);
-assert.match(offline, /id="bb-muse-share"[^>]*has-error/);
-assert.match(offline, /2\/3 在线/);
-assert.match(offline, /代理隧道不可用/);
-assert.match(offline, /当前账号无法通过代理连接 Muse/);
-assert.doesNotMatch(offline, /正在连接…/);
-assert.deepEqual(offline.match(/data-bb-reconnect-account="[^"]*"/g), ['data-bb-reconnect-account="three"']);
-assert.match(renderPlugin(0), /id="bb-muse-share"[^>]*is-online/);
-assert.match(renderPlugin(2, { nativeErrors: {}, lastError: null }), /当前账号 · 连接中/);
-const recovered = renderPlugin(2, { nativeConnectedUuids: ["one", "two", "three"], nativeErrors: {}, lastError: null });
-assert.match(recovered, /3\/3 在线/);
-assert.doesNotMatch(recovered, /data-bb-reconnect-account|has-error|代理隧道/);
-console.log("Per-account Muse connection state and retry controls passed.");
+assert.doesNotMatch(offline, /id="bb-muse-plugin-panel"|id="bb-muse-share"|data-bb-reconnect-account/);
+assert.match(offline, /id="bb-open-chrome-profile-btn"[^>]*data-open-chrome-profile="1"/);
+console.log("Built-in browser toolbar, overflow menu and Real Chrome CTA checks passed.");
 
 const { AccountRouteChecks } = await loadModule("src/utils/routeChecks.ts");
 const checks = new AccountRouteChecks();
@@ -822,3 +816,56 @@ console.log("Drag listEl capture, remark filter and visible shortcut order check
   }
 }
 console.log("Wave 2 platform split, windowing, delegation and i18n checks passed.");
+
+// Wave B regression checks: floating-ball & quick-ask entry modes, pin top, clip webview,
+// multi-format export, MCP client wiring, mobile share receiver, and Wave B EN keys.
+{
+  const { readFileSync } = await import("node:fs");
+  const path = await import("node:path");
+  const mainSrc = readFileSync(path.join(process.cwd(), "src/main.ts"), "utf8");
+  const { english } = await loadModule("src/locales/en.ts");
+
+  for (const marker of [
+    'entryMode === "floating-ball"',
+    'entryMode === "quick-ask"',
+    "mountFloatingBallHost",
+    "mountQuickAskHost",
+    "set_main_window_always_on_top",
+    "open_quick_ask_window",
+    "set_floating_ball_enabled",
+    "clip_active_webview_to_note",
+    "export_note_bundle",
+    "save_mcp_client_server",
+    "delete_mcp_client_server",
+    "import_mcp_client_servers",
+    "test_mcp_client_server",
+    "list_mcp_pending_approvals",
+    "resolve_mcp_tool_approval",
+    "plugin:account-session|takeSharedPayload",
+    "sharedPayload",
+    "data-export-chat-fmt",
+    "data-note-export-fmt",
+    "data-mobile-share-action",
+  ]) {
+    assert.ok(mainSrc.includes(marker), `missing Wave B wiring in src/main.ts: ${marker}`);
+  }
+
+  for (const key of [
+    "全局快问",
+    "剪贴板总结",
+    "剪贴板翻译",
+    "窗口置顶",
+    "剪藏网页",
+    "导出 Markdown (.md)",
+    "导出 PDF (打印)",
+    "生成分享长图 (PNG)",
+    "MCP 外部工具服务（MCP Client）",
+    "收到分享内容",
+    "AI 一键总结",
+    "直接存为笔记",
+    "发送给指定账号",
+  ]) {
+    assert.ok(typeof english[key] === "string" && english[key].length > 0, `missing Wave B EN key: ${key}`);
+  }
+}
+console.log("Wave B entry modes, MCP client, export, clip, mobile share and i18n checks passed.");

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-save-mcp-client-server"
+description = "Enables the save_mcp_client_server command without any pre-configured scope."
+commands.allow = ["save_mcp_client_server"]
+
+[[permission]]
+identifier = "deny-save-mcp-client-server"
+description = "Denies the save_mcp_client_server command without any pre-configured scope."
+commands.deny = ["save_mcp_client_server"]

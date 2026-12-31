@@ -1,8 +1,7 @@
 #[cfg(desktop)]
 use crate::browser_bridge::{BrowserAction, PageElementInfo, PageSnapshot};
 use serde::{Deserialize, Serialize};
-#[cfg(desktop)]
-use serde_json::Value;
+use serde_json::{json, Value};
 #[cfg(desktop)]
 use std::collections::HashMap;
 #[cfg(desktop)]
@@ -13,6 +12,11 @@ use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::Duration;
 #[cfg(desktop)]
 use tauri::{AppHandle, Emitter, Manager};
+
+#[allow(dead_code)]
+pub const MAX_SCREENSHOT_BYTES: usize = 1_500_000;
+#[allow(dead_code)]
+pub const MAX_SCREENSHOT_BASE64_LEN: usize = 2_200_000;
 
 #[allow(dead_code)]
 pub const BUILTIN_BROWSER_LABEL: &str = "builtin_browser";
@@ -1456,9 +1460,375 @@ const BUILTIN_BROWSER_SNAPSHOT_JS: &str = r#"(() => {
     }
   })()"#;
 
+#[allow(dead_code)]
+pub fn validate_screenshot_payload(b64: &str, mime: &str) -> Option<(String, String)> {
+  let clean = b64.trim();
+  if clean.is_empty() || clean.len() > MAX_SCREENSHOT_BASE64_LEN {
+    return None;
+  }
+  let norm_mime = mime.trim().to_ascii_lowercase();
+  if norm_mime != "image/jpeg" && norm_mime != "image/png" {
+    return None;
+  }
+  Some((clean.to_string(), norm_mime))
+}
+
+#[allow(dead_code)]
+pub fn build_cdp_capture_screenshot_params(quality: u8) -> Value {
+  json!({
+    "format": "jpeg",
+    "quality": quality.clamp(30, 95),
+    "fromSurface": true
+  })
+}
+
+#[allow(dead_code)]
+pub fn parse_cdp_screenshot_response(raw_json: &str) -> Option<(String, String)> {
+  let parsed: Value = serde_json::from_str(raw_json).ok()?;
+  let data = parsed.get("data").and_then(Value::as_str)?;
+  validate_screenshot_payload(data, "image/jpeg")
+}
+
+#[allow(dead_code)]
+pub fn build_cdp_mouse_event(
+  event_type: &str,
+  x: f64,
+  y: f64,
+  button: &str,
+  click_count: i32,
+  delta_x: Option<f64>,
+  delta_y: Option<f64>,
+) -> Value {
+  let cx = if x.is_finite() { x.clamp(0.0, 16384.0) } else { 0.0 };
+  let cy = if y.is_finite() { y.clamp(0.0, 16384.0) } else { 0.0 };
+  let mut payload = json!({
+    "type": event_type,
+    "x": cx,
+    "y": cy,
+    "button": button,
+    "clickCount": click_count.max(0)
+  });
+  if let Some(dx) = delta_x.filter(|v| v.is_finite()) {
+    payload["deltaX"] = json!(dx.clamp(-10000.0, 10000.0));
+  }
+  if let Some(dy) = delta_y.filter(|v| v.is_finite()) {
+    payload["deltaY"] = json!(dy.clamp(-10000.0, 10000.0));
+  }
+  payload
+}
+
+#[allow(dead_code)]
+pub fn build_cdp_insert_text(text: &str) -> Value {
+  json!({ "text": text })
+}
+
+#[allow(dead_code)]
+pub fn build_cdp_key_event(event_type: &str, raw_key: &str) -> Option<Value> {
+  let trimmed = raw_key.trim();
+  if trimmed.is_empty() {
+    return None;
+  }
+  let (key, code, vk, text): (&str, &str, i32, Option<&str>) = match trimmed.to_ascii_lowercase().as_str() {
+    "enter" | "return" => ("Enter", "Enter", 13, Some("\r")),
+    "tab" => ("Tab", "Tab", 9, Some("\t")),
+    "escape" | "esc" => ("Escape", "Escape", 27, None),
+    "backspace" => ("Backspace", "Backspace", 8, None),
+    "delete" => ("Delete", "Delete", 46, None),
+    "arrowup" | "up" => ("ArrowUp", "ArrowUp", 38, None),
+    "arrowdown" | "down" => ("ArrowDown", "ArrowDown", 40, None),
+    "arrowleft" | "left" => ("ArrowLeft", "ArrowLeft", 37, None),
+    "arrowright" | "right" => ("ArrowRight", "ArrowRight", 39, None),
+    "home" => ("Home", "Home", 36, None),
+    "end" => ("End", "End", 35, None),
+    "pageup" => ("PageUp", "PageUp", 33, None),
+    "pagedown" => ("PageDown", "PageDown", 34, None),
+    "space" | " " => (" ", "Space", 32, Some(" ")),
+    _ => {
+      let mut chars = trimmed.chars();
+      let ch = chars.next()?;
+      if chars.next().is_some() {
+        return None;
+      }
+      let vk = if ch.is_ascii() {
+        ch.to_ascii_uppercase() as i32
+      } else {
+        0
+      };
+      let mut payload = json!({
+        "type": event_type,
+        "key": trimmed,
+        "windowsVirtualKeyCode": vk,
+        "nativeVirtualKeyCode": vk
+      });
+      if event_type == "keyDown" {
+        payload["text"] = json!(trimmed);
+        payload["unmodifiedText"] = json!(trimmed);
+      }
+      return Some(payload);
+    }
+  };
+  let mut payload = json!({
+    "type": event_type,
+    "key": key,
+    "code": code,
+    "windowsVirtualKeyCode": vk,
+    "nativeVirtualKeyCode": vk
+  });
+  if event_type == "keyDown" {
+    if let Some(t) = text {
+      payload["text"] = json!(t);
+      payload["unmodifiedText"] = json!(t);
+    }
+  }
+  Some(payload)
+}
+
+#[cfg(windows)]
+pub async fn call_webview2_cdp(
+  wv: &tauri::Webview,
+  method: &str,
+  params_json: &str,
+) -> Result<String, String> {
+  let method_owned = method.to_string();
+  let params_owned = params_json.to_string();
+  let (tx, rx) = tokio::sync::oneshot::channel::<Result<String, String>>();
+  let tx_slot = Arc::new(StdMutex::new(Some(tx)));
+
+  wv.with_webview(move |platform_wv| unsafe {
+    use webview2_com::CallDevToolsProtocolMethodCompletedHandler;
+    use windows::core::{HSTRING, PCWSTR};
+
+    let send_outcome =
+      |slot: &Arc<StdMutex<Option<tokio::sync::oneshot::Sender<Result<String, String>>>>>,
+       outcome: Result<String, String>| {
+        if let Some(sender) = slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
+          let _ = sender.send(outcome);
+        }
+      };
+
+    let core = match platform_wv.controller().CoreWebView2() {
+      Ok(c) => c,
+      Err(e) => {
+        send_outcome(&tx_slot, Err(format!("获取 CoreWebView2 失败: {e}")));
+        return;
+      }
+    };
+
+    let method_w = HSTRING::from(method_owned);
+    let params_w = HSTRING::from(params_owned);
+    let tx_cb = Arc::clone(&tx_slot);
+    let handler =
+      CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |err_code, res_json| {
+        let outcome = if err_code.is_ok() {
+          Ok(res_json)
+        } else {
+          Err(format!("WebView2 CDP 调用失败: {err_code:?}"))
+        };
+        if let Some(sender) = tx_cb.lock().unwrap_or_else(|e| e.into_inner()).take() {
+          let _ = sender.send(outcome);
+        }
+        Ok(())
+      }));
+
+    let method_ptr = PCWSTR(method_w.as_ptr());
+    let params_ptr = PCWSTR(params_w.as_ptr());
+    if let Err(e) = core.CallDevToolsProtocolMethod(method_ptr, params_ptr, &handler) {
+      send_outcome(&tx_slot, Err(format!("发起 WebView2 CDP 调用失败: {e}")));
+    }
+  })
+  .map_err(|e| format!("访问 Windows WebView2 失败: {e}"))?;
+
+  match tokio::time::timeout(Duration::from_secs(3), rx).await {
+    Ok(Ok(res)) => res,
+    Ok(Err(_)) => Err("Windows WebView2 CDP 回调中断".to_string()),
+    Err(_) => Err("Windows WebView2 CDP 调用超时".to_string()),
+  }
+}
+
+#[cfg(windows)]
+pub async fn cdp_click_at(wv: &tauri::Webview, x: f64, y: f64) -> Result<(), String> {
+  let mv = build_cdp_mouse_event("mouseMoved", x, y, "none", 0, None, None).to_string();
+  let down = build_cdp_mouse_event("mousePressed", x, y, "left", 1, None, None).to_string();
+  let up = build_cdp_mouse_event("mouseReleased", x, y, "left", 1, None, None).to_string();
+  call_webview2_cdp(wv, "Input.dispatchMouseEvent", &mv).await?;
+  call_webview2_cdp(wv, "Input.dispatchMouseEvent", &down).await?;
+  call_webview2_cdp(wv, "Input.dispatchMouseEvent", &up).await?;
+  Ok(())
+}
+
+#[cfg(windows)]
+pub async fn cdp_hover_at(wv: &tauri::Webview, x: f64, y: f64) -> Result<(), String> {
+  let mv = build_cdp_mouse_event("mouseMoved", x, y, "none", 0, None, None).to_string();
+  call_webview2_cdp(wv, "Input.dispatchMouseEvent", &mv).await?;
+  Ok(())
+}
+
+#[cfg(windows)]
+pub async fn cdp_scroll_at(
+  wv: &tauri::Webview,
+  x: f64,
+  y: f64,
+  delta_x: f64,
+  delta_y: f64,
+) -> Result<(), String> {
+  let wheel =
+    build_cdp_mouse_event("mouseWheel", x, y, "none", 0, Some(delta_x), Some(delta_y)).to_string();
+  call_webview2_cdp(wv, "Input.dispatchMouseEvent", &wheel).await?;
+  Ok(())
+}
+
+#[cfg(windows)]
+pub async fn cdp_insert_text(wv: &tauri::Webview, text: &str) -> Result<(), String> {
+  let payload = build_cdp_insert_text(text).to_string();
+  call_webview2_cdp(wv, "Input.insertText", &payload).await?;
+  Ok(())
+}
+
+#[cfg(windows)]
+pub async fn cdp_press_key(wv: &tauri::Webview, key: &str) -> Result<(), String> {
+  let down = build_cdp_key_event("keyDown", key)
+    .ok_or_else(|| format!("不支持的 CDP 按键: {key}"))?
+    .to_string();
+  let up = build_cdp_key_event("keyUp", key)
+    .ok_or_else(|| format!("不支持的 CDP 按键: {key}"))?
+    .to_string();
+  call_webview2_cdp(wv, "Input.dispatchKeyEvent", &down).await?;
+  call_webview2_cdp(wv, "Input.dispatchKeyEvent", &up).await?;
+  Ok(())
+}
+
+#[cfg(desktop)]
+pub async fn capture_webview_screenshot_base64(wv: &tauri::Webview) -> Option<(String, String)> {
+  #[cfg(target_os = "macos")]
+  {
+    use base64::Engine as _;
+    use objc2::rc::autoreleasepool;
+    use objc2::runtime::{AnyClass, AnyObject, Bool};
+    use objc2::{msg_send, sel};
+
+    let (tx, rx) = tokio::sync::oneshot::channel::<Option<(String, String)>>();
+    let tx_slot = Arc::new(StdMutex::new(Some(tx)));
+    let tx_submit = Arc::clone(&tx_slot);
+
+    let dispatched = wv.with_webview(move |platform_wv| unsafe {
+      let send =
+        |slot: &Arc<StdMutex<Option<tokio::sync::oneshot::Sender<Option<(String, String)>>>>>,
+         val: Option<(String, String)>| {
+          if let Some(sender) = slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = sender.send(val);
+          }
+        };
+
+      let wk: *mut AnyObject = platform_wv.inner().cast();
+      if wk.is_null() {
+        send(&tx_submit, None);
+        return;
+      }
+      let snap_sel = sel!(takeSnapshotWithConfiguration:completionHandler:);
+      let responds: Bool = msg_send![wk, respondsToSelector: snap_sel];
+      if !responds.as_bool() {
+        send(&tx_submit, None);
+        return;
+      }
+
+      let tx_cb = Arc::clone(&tx_submit);
+      let block = block2::RcBlock::new(move |image: *mut AnyObject, err: *mut AnyObject| {
+        let captured = autoreleasepool(|_| -> Option<(String, String)> {
+          if !err.is_null() || image.is_null() {
+            return None;
+          }
+          let tiff: *mut AnyObject = msg_send![image, TIFFRepresentation];
+          if tiff.is_null() {
+            return None;
+          }
+          let rep_cls = AnyClass::get(c"NSBitmapImageRep")?;
+          let rep: *mut AnyObject = msg_send![rep_cls, imageRepWithData: tiff];
+          if rep.is_null() {
+            return None;
+          }
+          // Prefer compact JPEG (NSBitmapImageFileTypeJPEG = 3, quality 0.72), fallback to PNG (4).
+          let (data, mime) = {
+            let mut jpeg_data: *mut AnyObject = std::ptr::null_mut();
+            if let (Some(num_cls), Some(dict_cls)) =
+              (AnyClass::get(c"NSNumber"), AnyClass::get(c"NSDictionary"))
+            {
+              let factor: *mut AnyObject = msg_send![num_cls, numberWithDouble: 0.72f64];
+              let key = objc2_foundation::NSString::from_str("NSImageCompressionFactor");
+              let props: *mut AnyObject = msg_send![
+                dict_cls,
+                dictionaryWithObject: factor,
+                forKey: (&*key as *const objc2_foundation::NSString).cast::<AnyObject>()
+              ];
+              jpeg_data = msg_send![rep, representationUsingType: 3usize, properties: props];
+            }
+            if !jpeg_data.is_null() {
+              (jpeg_data, "image/jpeg")
+            } else {
+              let png_data: *mut AnyObject = msg_send![
+                rep,
+                representationUsingType: 4usize,
+                properties: std::ptr::null::<AnyObject>()
+              ];
+              (png_data, "image/png")
+            }
+          };
+          if data.is_null() {
+            return None;
+          }
+          let len: usize = msg_send![data, length];
+          let ptr: *const u8 = msg_send![data, bytes];
+          if ptr.is_null() || len == 0 || len > MAX_SCREENSHOT_BYTES {
+            return None;
+          }
+          let slice = std::slice::from_raw_parts(ptr, len);
+          let encoded = base64::engine::general_purpose::STANDARD.encode(slice);
+          validate_screenshot_payload(&encoded, mime)
+        });
+        if let Some(sender) = tx_cb.lock().unwrap_or_else(|e| e.into_inner()).take() {
+          let _ = sender.send(captured);
+        }
+      });
+
+      let _: () = msg_send![
+        wk,
+        takeSnapshotWithConfiguration: std::ptr::null::<AnyObject>(),
+        completionHandler: &*block
+      ];
+    });
+
+    if dispatched.is_err() {
+      return None;
+    }
+    tokio::time::timeout(Duration::from_millis(2500), rx)
+      .await
+      .ok()
+      .and_then(|r| r.ok())
+      .flatten()
+  }
+
+  #[cfg(windows)]
+  {
+    let params = build_cdp_capture_screenshot_params(72).to_string();
+    let raw = call_webview2_cdp(wv, "Page.captureScreenshot", &params)
+      .await
+      .ok()?;
+    parse_cdp_screenshot_response(&raw)
+  }
+
+  #[cfg(all(not(target_os = "macos"), not(windows)))]
+  {
+    let _ = wv;
+    None
+  }
+}
+
 #[cfg(desktop)]
 pub async fn capture_builtin_browser_snapshot(wv: &tauri::Webview) -> Result<PageSnapshot, String> {
-  let dom_val = eval_webview_json(wv, BUILTIN_BROWSER_SNAPSHOT_JS, 2500).await?;
+  let (dom_res, shot_opt) = tokio::join!(
+    eval_webview_json(wv, BUILTIN_BROWSER_SNAPSHOT_JS, 2500),
+    capture_webview_screenshot_base64(wv)
+  );
+  let dom_val = dom_res?;
   let elements: Vec<PageElementInfo> = dom_val
     .get("elements")
     .and_then(|v| serde_json::from_value(v.clone()).ok())
@@ -1474,6 +1844,10 @@ pub async fn capture_builtin_browser_snapshot(wv: &tauri::Webview) -> Result<Pag
     .and_then(|v| v.as_str())
     .unwrap_or("")
     .to_string();
+  let (screenshot_base64, screenshot_mime) = match shot_opt {
+    Some((b64, mime)) => (Some(b64), Some(mime)),
+    None => (None, None),
+  };
 
   Ok(PageSnapshot {
     tab_id: None,
@@ -1495,8 +1869,8 @@ pub async fn capture_builtin_browser_snapshot(wv: &tauri::Webview) -> Result<Pag
     viewport_height: dom_val.get("viewportHeight").and_then(|v| v.as_i64()).unwrap_or(760),
     elements,
     tabs: Vec::new(),
-    screenshot_base64: None,
-    screenshot_mime: None,
+    screenshot_base64,
+    screenshot_mime,
   })
 }
 
@@ -1517,6 +1891,32 @@ pub async fn execute_builtin_browser_action(
     BrowserAction::SwitchTab { .. } => Ok("内置浏览器使用单页视图，无需切换标签".to_string()),
     BrowserAction::Click { element_id } => {
       let id_lit = serde_json::to_string(element_id).unwrap_or_else(|_| "\"\"".to_string());
+      #[cfg(windows)]
+      {
+        let locate_js = format!(
+          r#"(() => {{
+            const el = document.querySelector('[data-maam-id=' + {id_lit} + ']');
+            if (!el) return JSON.stringify({{ ok: false, err: '未找到目标元素' }});
+            el.scrollIntoView({{ block: 'center', inline: 'center' }});
+            const anchor = el.closest ? el.closest('a[target]') : null;
+            if (anchor) anchor.removeAttribute('target');
+            const r = el.getBoundingClientRect();
+            return JSON.stringify({{ ok: true, x: r.left + r.width / 2, y: r.top + r.height / 2, w: r.width, h: r.height }});
+          }})()"#
+        );
+        if let Ok(loc) = eval_webview_json(wv, &locate_js, 1800).await {
+          if loc.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+            let x = loc.get("x").and_then(|v| v.as_f64()).unwrap_or(-1.0);
+            let y = loc.get("y").and_then(|v| v.as_f64()).unwrap_or(-1.0);
+            let w = loc.get("w").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let h = loc.get("h").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            if w > 0.5 && h > 0.5 && x >= 0.0 && y >= 0.0 && cdp_click_at(wv, x, y).await.is_ok() {
+              wait_for_webview_ready(wv, 110, 560).await;
+              return Ok(format!("已点击 [{element_id}]"));
+            }
+          }
+        }
+      }
       let js = format!(
         r#"(() => {{
           const el = document.querySelector('[data-maam-id=' + {id_lit} + ']');
@@ -1552,6 +1952,42 @@ pub async fn execute_builtin_browser_action(
       let txt_lit = serde_json::to_string(text).unwrap_or_else(|_| "\"\"".to_string());
       let clear_lit = if *clear { "true" } else { "false" };
       let enter_lit = if *press_enter { "true" } else { "false" };
+      #[cfg(windows)]
+      {
+        let focus_js = format!(
+          r#"(() => {{
+            const el = document.querySelector('[data-maam-id=' + {id_lit} + ']');
+            if (!el) return JSON.stringify({{ ok: false }});
+            el.scrollIntoView({{ block: 'center', inline: 'center' }});
+            el.focus();
+            if ({clear_lit}) {{
+              if (el.isContentEditable) {{
+                el.textContent = '';
+              }} else if (typeof el.select === 'function') {{
+                el.select();
+              }} else {{
+                el.value = '';
+              }}
+            }}
+            return JSON.stringify({{ ok: true }});
+          }})()"#
+        );
+        if eval_webview_json(wv, &focus_js, 1800)
+          .await
+          .ok()
+          .and_then(|v| v.get("ok").and_then(|b| b.as_bool()))
+          == Some(true)
+          && cdp_insert_text(wv, text).await.is_ok()
+        {
+          if *press_enter {
+            let _ = cdp_press_key(wv, "Enter").await;
+            wait_for_webview_ready(wv, 130, 760).await;
+          } else {
+            tokio::time::sleep(Duration::from_millis(90)).await;
+          }
+          return Ok(format!("已在 [{element_id}] 输入内容"));
+        }
+      }
       let js = format!(
         r#"(() => {{
           const el = document.querySelector('[data-maam-id=' + {id_lit} + ']');
@@ -1634,6 +2070,31 @@ pub async fn execute_builtin_browser_action(
     BrowserAction::Scroll { direction, amount } => {
       let px = amount.unwrap_or(560).clamp(100, 3000);
       let dir = direction.trim().to_ascii_lowercase();
+      #[cfg(windows)]
+      if matches!(dir.as_str(), "up" | "down") {
+        let dy = if dir == "up" { -(px as f64) } else { px as f64 };
+        let vp = eval_webview_json(
+          wv,
+          "JSON.stringify({w: window.innerWidth || 800, h: window.innerHeight || 600})",
+          600,
+        )
+        .await
+        .ok();
+        let cx = vp
+          .as_ref()
+          .and_then(|v| v.get("w").and_then(|n| n.as_f64()))
+          .unwrap_or(800.0)
+          / 2.0;
+        let cy = vp
+          .as_ref()
+          .and_then(|v| v.get("h").and_then(|n| n.as_f64()))
+          .unwrap_or(600.0)
+          / 2.0;
+        if cdp_scroll_at(wv, cx, cy, 0.0, dy).await.is_ok() {
+          tokio::time::sleep(Duration::from_millis(80)).await;
+          return Ok(format!("已滚动页面（{direction}）"));
+        }
+      }
       let js = match dir.as_str() {
         "up" => format!(
           r#"(() => {{
@@ -1713,6 +2174,11 @@ pub async fn execute_builtin_browser_action(
       Ok(format!("已等待 {clamped} ms"))
     }
     BrowserAction::PressKey { key, .. } => {
+      #[cfg(windows)]
+      if cdp_press_key(wv, key).await.is_ok() {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        return Ok(format!("已按下按键 {key}"));
+      }
       let key_lit = serde_json::to_string(key).unwrap_or_else(|_| "\"Enter\"".to_string());
       let js = format!(
         r#"(() => {{
@@ -2562,5 +3028,61 @@ mod tests {
     );
     assert!(infer_direct_search_url("总结当前网页内容").is_none());
     assert!(infer_direct_search_url("点击第2个链接").is_none());
+  }
+
+  #[test]
+  fn screenshot_and_cdp_payload_builders_validate_and_clamp() {
+    assert_eq!(
+      validate_screenshot_payload(" /9j/4AAQ ", "IMAGE/JPEG"),
+      Some(("/9j/4AAQ".to_string(), "image/jpeg".to_string()))
+    );
+    assert_eq!(
+      validate_screenshot_payload("iVBORw0KGgo=", "image/png"),
+      Some(("iVBORw0KGgo=".to_string(), "image/png".to_string()))
+    );
+    assert!(validate_screenshot_payload("", "image/jpeg").is_none());
+    assert!(validate_screenshot_payload("abc", "image/gif").is_none());
+    assert!(
+      validate_screenshot_payload(&"A".repeat(MAX_SCREENSHOT_BASE64_LEN + 1), "image/jpeg")
+        .is_none()
+    );
+
+    let cap_params = build_cdp_capture_screenshot_params(10);
+    assert_eq!(cap_params["format"], "jpeg");
+    assert_eq!(cap_params["quality"], 30);
+    assert_eq!(cap_params["fromSurface"], true);
+    assert_eq!(build_cdp_capture_screenshot_params(100)["quality"], 95);
+
+    let parsed = parse_cdp_screenshot_response(r#"{"data":"/9j/4AAQ"}"#);
+    assert_eq!(
+      parsed,
+      Some(("/9j/4AAQ".to_string(), "image/jpeg".to_string()))
+    );
+    assert!(parse_cdp_screenshot_response(r#"{"data":""}"#).is_none());
+    assert!(parse_cdp_screenshot_response("not-json").is_none());
+
+    let wheel = build_cdp_mouse_event("mouseWheel", -50.0, 200.0, "none", 0, Some(0.0), Some(420.0));
+    assert_eq!(wheel["type"], "mouseWheel");
+    assert_eq!(wheel["x"], 0.0);
+    assert_eq!(wheel["y"], 200.0);
+    assert_eq!(wheel["deltaY"], 420.0);
+
+    let ins = build_cdp_insert_text("hello 世界");
+    assert_eq!(ins["text"], "hello 世界");
+
+    let enter_down = build_cdp_key_event("keyDown", "Enter").expect("Enter keyDown");
+    assert_eq!(enter_down["key"], "Enter");
+    assert_eq!(enter_down["windowsVirtualKeyCode"], 13);
+    assert_eq!(enter_down["text"], "\r");
+
+    let enter_up = build_cdp_key_event("keyUp", "Enter").expect("Enter keyUp");
+    assert!(enter_up.get("text").is_none());
+
+    let char_down = build_cdp_key_event("keyDown", "a").expect("char keyDown");
+    assert_eq!(char_down["key"], "a");
+    assert_eq!(char_down["windowsVirtualKeyCode"], 65);
+
+    assert!(build_cdp_key_event("keyDown", "").is_none());
+    assert!(build_cdp_key_event("keyDown", "UnknownMultiCharKey").is_none());
   }
 }

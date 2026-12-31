@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-list-account-chrome-profiles"
+description = "Enables the list_account_chrome_profiles command without any pre-configured scope."
+commands.allow = ["list_account_chrome_profiles"]
+
+[[permission]]
+identifier = "deny-list-account-chrome-profiles"
+description = "Denies the list_account_chrome_profiles command without any pre-configured scope."
+commands.deny = ["list_account_chrome_profiles"]

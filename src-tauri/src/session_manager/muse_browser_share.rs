@@ -6,12 +6,230 @@ use crate::builtin_browser::{
 use crate::storage::{
   is_valid_muse_plugin_secret, normalize_muse_plugin_relay_mode, MuseBrowserPluginConfig,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::{Mutex as StdMutex, OnceLock};
 use std::time::Duration;
 use tokio::sync::watch;
 use tokio::time::Instant;
+
+pub const MAX_TAKEOVER_RECENT_STEPS: usize = 30;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MuseTakeoverState {
+  pub takeover_paused: bool,
+  pub needs_fresh_observe: bool,
+  pub recent_steps: Vec<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub last_diagnostic: Option<crate::protocol_muse::MuseConnectDiagnostic>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub active_proxy_label: Option<String>,
+}
+
+static MUSE_TAKEOVER_STATES: OnceLock<StdMutex<HashMap<String, MuseTakeoverState>>> =
+  OnceLock::new();
+
+fn sanitize_takeover_step(raw: &str) -> String {
+  let redacted = super::redact_proxy_credentials_in_text(raw);
+  let collapsed = redacted.split_whitespace().collect::<Vec<_>>().join(" ");
+  let mut out = collapsed;
+  for marker in ["Bearer ", "cookie=", "Cookie:", "token="] {
+    if let Some(pos) = out.find(marker) {
+      out.truncate(pos);
+      out.push_str("[REDACTED]");
+    }
+  }
+  out.trim().chars().take(180).collect()
+}
+
+fn push_takeover_step_locked(state: &mut MuseTakeoverState, raw: &str) {
+  let clean = sanitize_takeover_step(raw);
+  if clean.is_empty() {
+    return;
+  }
+  if state.recent_steps.len() >= MAX_TAKEOVER_RECENT_STEPS {
+    let overflow = state.recent_steps.len() + 1 - MAX_TAKEOVER_RECENT_STEPS;
+    state.recent_steps.drain(0..overflow);
+  }
+  state.recent_steps.push(clean);
+}
+
+#[allow(dead_code)]
+pub fn pause_muse_browser_for_takeover(account_uuid: &str) {
+  let key = account_uuid.trim();
+  if key.is_empty() {
+    return;
+  }
+  let map = MUSE_TAKEOVER_STATES.get_or_init(|| StdMutex::new(HashMap::new()));
+  if let Ok(mut guard) = map.lock() {
+    let entry = guard.entry(key.to_string()).or_default();
+    entry.takeover_paused = true;
+    push_takeover_step_locked(entry, "用户接管：已暂停 Muse 自动操作");
+  }
+}
+
+#[allow(dead_code)]
+pub fn resume_muse_browser_after_takeover(account_uuid: &str) {
+  let key = account_uuid.trim();
+  if key.is_empty() {
+    return;
+  }
+  let map = MUSE_TAKEOVER_STATES.get_or_init(|| StdMutex::new(HashMap::new()));
+  if let Ok(mut guard) = map.lock() {
+    let entry = guard.entry(key.to_string()).or_default();
+    entry.takeover_paused = false;
+    entry.needs_fresh_observe = true;
+    push_takeover_step_locked(entry, "用户交还控制权：恢复前将重新截图核验页面");
+  }
+}
+
+#[allow(dead_code)]
+pub fn is_muse_browser_takeover_paused(account_uuid: &str) -> bool {
+  let key = account_uuid.trim();
+  if key.is_empty() {
+    return false;
+  }
+  let Some(map) = MUSE_TAKEOVER_STATES.get() else {
+    return false;
+  };
+  map
+    .lock()
+    .ok()
+    .and_then(|g| g.get(key).map(|s| s.takeover_paused))
+    .unwrap_or(false)
+}
+
+#[allow(dead_code)]
+pub fn muse_browser_needs_fresh_observe(account_uuid: &str) -> bool {
+  let key = account_uuid.trim();
+  if key.is_empty() {
+    return false;
+  }
+  let Some(map) = MUSE_TAKEOVER_STATES.get() else {
+    return false;
+  };
+  map
+    .lock()
+    .ok()
+    .and_then(|g| g.get(key).map(|s| s.needs_fresh_observe))
+    .unwrap_or(false)
+}
+
+#[allow(dead_code)]
+pub fn mark_muse_browser_fresh_observe_done(account_uuid: &str) {
+  let key = account_uuid.trim();
+  if key.is_empty() {
+    return;
+  }
+  if let Some(map) = MUSE_TAKEOVER_STATES.get() {
+    if let Ok(mut guard) = map.lock() {
+      if let Some(entry) = guard.get_mut(key) {
+        entry.needs_fresh_observe = false;
+      }
+    }
+  }
+}
+
+#[allow(dead_code)]
+pub fn record_muse_browser_step(account_uuid: &str, raw_step: &str) {
+  let key = account_uuid.trim();
+  if key.is_empty() {
+    return;
+  }
+  let map = MUSE_TAKEOVER_STATES.get_or_init(|| StdMutex::new(HashMap::new()));
+  if let Ok(mut guard) = map.lock() {
+    let entry = guard.entry(key.to_string()).or_default();
+    push_takeover_step_locked(entry, raw_step);
+  }
+}
+
+#[allow(dead_code)]
+pub fn record_muse_connect_diagnostic(
+  account_uuid: &str,
+  diag: Option<crate::protocol_muse::MuseConnectDiagnostic>,
+  active_proxy_label: Option<String>,
+) {
+  let key = account_uuid.trim();
+  if key.is_empty() {
+    return;
+  }
+  let map = MUSE_TAKEOVER_STATES.get_or_init(|| StdMutex::new(HashMap::new()));
+  if let Ok(mut guard) = map.lock() {
+    let entry = guard.entry(key.to_string()).or_default();
+    entry.last_diagnostic = diag;
+    if let Some(lbl) = active_proxy_label {
+      entry.active_proxy_label = Some(lbl);
+    }
+  }
+}
+
+#[allow(dead_code)]
+pub fn get_muse_takeover_state(account_uuid: &str) -> MuseTakeoverState {
+  let key = account_uuid.trim();
+  if key.is_empty() {
+    return MuseTakeoverState::default();
+  }
+  let Some(map) = MUSE_TAKEOVER_STATES.get() else {
+    return MuseTakeoverState::default();
+  };
+  map
+    .lock()
+    .ok()
+    .and_then(|g| g.get(key).cloned())
+    .unwrap_or_default()
+}
+
+#[cfg(test)]
+fn clear_muse_takeover_state(account_uuid: &str) {
+  if let Some(map) = MUSE_TAKEOVER_STATES.get() {
+    if let Ok(mut guard) = map.lock() {
+      guard.remove(account_uuid.trim());
+    }
+  }
+}
+
+impl SessionManager {
+  #[allow(dead_code)]
+  pub fn pause_muse_browser_for_takeover(account_uuid: &str) {
+    pause_muse_browser_for_takeover(account_uuid);
+  }
+
+  #[allow(dead_code)]
+  pub fn resume_muse_browser_after_takeover(account_uuid: &str) {
+    resume_muse_browser_after_takeover(account_uuid);
+  }
+
+  pub fn is_muse_browser_takeover_paused(account_uuid: &str) -> bool {
+    is_muse_browser_takeover_paused(account_uuid)
+  }
+
+  pub fn muse_browser_needs_fresh_observe(account_uuid: &str) -> bool {
+    muse_browser_needs_fresh_observe(account_uuid)
+  }
+
+  pub fn mark_muse_browser_fresh_observe_done(account_uuid: &str) {
+    mark_muse_browser_fresh_observe_done(account_uuid);
+  }
+
+  pub fn record_muse_browser_step(account_uuid: &str, raw_step: &str) {
+    record_muse_browser_step(account_uuid, raw_step);
+  }
+
+  pub fn record_muse_connect_diagnostic(
+    account_uuid: &str,
+    diag: Option<crate::protocol_muse::MuseConnectDiagnostic>,
+    active_proxy_label: Option<String>,
+  ) {
+    record_muse_connect_diagnostic(account_uuid, diag, active_proxy_label);
+  }
+
+  #[allow(dead_code)]
+  pub fn get_muse_takeover_state_json(account_uuid: &str) -> Value {
+    serde_json::to_value(get_muse_takeover_state(account_uuid)).unwrap_or_else(|_| json!({}))
+  }
+}
 
 const PAGE: &str = include_str!("../muse_browser_page.js");
 const ENDED: &str = "当前标签页的共享已结束";
@@ -142,6 +360,8 @@ fn native_connection_issue(error: &str) -> &'static str {
     "代理认证失败"
   } else if lower.contains("tunnel") || lower.contains("代理隧道") {
     "代理隧道不可用"
+  } else if lower.contains("unexpected eof") || lower.contains("handshake") || lower.contains("握手") {
+    "节点握手断连"
   } else if lower.contains("超时") || lower.contains("timeout") || lower.contains("timed out") {
     "连接超时"
   } else if lower.contains("页面确认") {
@@ -2015,5 +2235,45 @@ mod tests {
     assert!(extract_poll_jobs(&idle).unwrap().is_empty());
 
     assert!(extract_poll_jobs(&json!({})).is_err());
+  }
+
+  #[test]
+  fn takeover_resume_gating_and_bounded_recent_steps_work() {
+    let acc = format!("takeover-test-{}", Uuid::new_v4().simple());
+    clear_muse_takeover_state(&acc);
+    assert!(!is_muse_browser_takeover_paused(&acc));
+    assert!(!muse_browser_needs_fresh_observe(&acc));
+
+    pause_muse_browser_for_takeover(&acc);
+    assert!(is_muse_browser_takeover_paused(&acc));
+    assert!(!muse_browser_needs_fresh_observe(&acc));
+
+    resume_muse_browser_after_takeover(&acc);
+    assert!(!is_muse_browser_takeover_paused(&acc));
+    assert!(muse_browser_needs_fresh_observe(&acc));
+
+    mark_muse_browser_fresh_observe_done(&acc);
+    assert!(!muse_browser_needs_fresh_observe(&acc));
+
+    // Bounded ring buffer and credential redaction
+    for i in 0..(MAX_TAKEOVER_RECENT_STEPS + 10) {
+      record_muse_browser_step(
+        &acc,
+        &format!("step-{i} http://user:secretpass@127.0.0.1:7890 Bearer tok123"),
+      );
+    }
+    let st = get_muse_takeover_state(&acc);
+    assert_eq!(st.recent_steps.len(), MAX_TAKEOVER_RECENT_STEPS);
+    assert!(st.recent_steps.last().unwrap().contains(&format!("step-{}", MAX_TAKEOVER_RECENT_STEPS + 9)));
+    assert!(!st.recent_steps.last().unwrap().contains("secretpass"));
+    assert!(!st.recent_steps.last().unwrap().contains("tok123"));
+
+    let diag = crate::protocol_muse::classify_muse_connect_error("unexpected EOF handshake");
+    record_muse_connect_diagnostic(&acc, Some(diag.clone()), Some("JP-Node-2".into()));
+    let st2 = get_muse_takeover_state(&acc);
+    assert_eq!(st2.last_diagnostic, Some(diag));
+    assert_eq!(st2.active_proxy_label.as_deref(), Some("JP-Node-2"));
+
+    clear_muse_takeover_state(&acc);
   }
 }

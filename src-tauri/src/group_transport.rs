@@ -386,6 +386,187 @@ where
   Ok(final_text)
 }
 
+#[derive(Debug, Clone, PartialEq)]
+struct ParsedOpenAiToolCall {
+  id: String,
+  name: String,
+  arguments_raw: String,
+}
+
+fn parse_openai_tool_calls_from_message(msg: &Value) -> Vec<ParsedOpenAiToolCall> {
+  let Some(arr) = msg.get("tool_calls").and_then(|v| v.as_array()) else {
+    return Vec::new();
+  };
+  let mut out = Vec::new();
+  for (idx, item) in arr.iter().take(8).enumerate() {
+    let func = match item.get("function") {
+      Some(f) => f,
+      None => continue,
+    };
+    let Some(name) = func
+      .get("name")
+      .and_then(|v| v.as_str())
+      .map(str::trim)
+      .filter(|s| !s.is_empty())
+    else {
+      continue;
+    };
+    let id = item
+      .get("id")
+      .and_then(|v| v.as_str())
+      .map(str::trim)
+      .filter(|s| !s.is_empty())
+      .map(str::to_string)
+      .unwrap_or_else(|| format!("call_{idx}"));
+    let arguments_raw = match func.get("arguments") {
+      Some(Value::String(s)) => s.clone(),
+      Some(other) => other.to_string(),
+      None => "{}".to_string(),
+    };
+    out.push(ParsedOpenAiToolCall {
+      id,
+      name: name.to_string(),
+      arguments_raw,
+    });
+  }
+  out
+}
+
+#[allow(dead_code)]
+pub async fn execute_openai_api_turn_with_tools<P, E, Fut>(
+  agent: &ExternalAgentRecord,
+  system_prompt: &str,
+  user_prompt: &str,
+  tools: &[Value],
+  mut on_progress: P,
+  mut execute_tool: E,
+) -> Result<String, String>
+where
+  P: FnMut(String),
+  E: FnMut(String, Value) -> Fut,
+  Fut: std::future::Future<Output = Result<String, String>>,
+{
+  if tools.is_empty() {
+    return execute_openai_api_turn(agent, system_prompt, user_prompt, on_progress).await;
+  }
+
+  const MAX_TOOL_ROUNDS: usize = 4;
+  let endpoint = build_openai_endpoint(&agent.base_url);
+  let client = shared_openai_api_client()?;
+
+  let mut messages: Vec<Value> = Vec::new();
+  if !system_prompt.trim().is_empty() {
+    messages.push(serde_json::json!({
+      "role": "system",
+      "content": system_prompt.trim()
+    }));
+  }
+  messages.push(serde_json::json!({
+    "role": "user",
+    "content": user_prompt
+  }));
+
+  for round in 0..=MAX_TOOL_ROUNDS {
+    let allow_tools = round < MAX_TOOL_ROUNDS;
+    let body = if allow_tools {
+      serde_json::json!({
+        "model": agent.model,
+        "stream": false,
+        "messages": messages,
+        "tools": tools,
+      })
+    } else {
+      serde_json::json!({
+        "model": agent.model,
+        "stream": false,
+        "messages": messages,
+      })
+    };
+
+    let body_bytes =
+      serde_json::to_vec(&body).map_err(|e| format!("序列化 API 工具请求失败: {e}"))?;
+    let mut req = client
+      .post(&endpoint)
+      .header(reqwest::header::CONTENT_TYPE, "application/json")
+      .body(body_bytes);
+    if !agent.api_key.trim().is_empty() {
+      req = req.bearer_auth(agent.api_key.trim());
+    }
+
+    let resp = req
+      .send()
+      .await
+      .map_err(|e| format!("请求模型 API 失败: {e}"))?;
+    let status = resp.status();
+    let raw_text = resp
+      .text()
+      .await
+      .map_err(|e| format!("读取模型响应失败: {e}"))?;
+    if !status.is_success() {
+      let msg = serde_json::from_str::<Value>(&raw_text)
+        .ok()
+        .and_then(|v| {
+          v.get("error")
+            .and_then(|e| e.get("message"))
+            .and_then(|m| m.as_str())
+            .map(|s| s.to_string())
+        })
+        .unwrap_or_else(|| raw_text.chars().take(240).collect());
+      return Err(format!("HTTP {}: {}", status.as_u16(), msg.trim()));
+    }
+
+    let parsed: Value =
+      serde_json::from_str(&raw_text).map_err(|e| format!("解析模型 JSON 失败: {e}"))?;
+    let msg = parsed
+      .get("choices")
+      .and_then(|c| c.get(0))
+      .and_then(|c0| c0.get("message"))
+      .cloned()
+      .ok_or_else(|| "API 返回的 JSON 中缺少 message 字段".to_string())?;
+
+    let tool_calls = if allow_tools {
+      parse_openai_tool_calls_from_message(&msg)
+    } else {
+      Vec::new()
+    };
+
+    if tool_calls.is_empty() {
+      let reply = msg
+        .get("content")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "模型 API 未返回有效回复文本".to_string())?;
+      on_progress(reply.clone());
+      return Ok(reply);
+    }
+
+    messages.push(msg);
+    for call in tool_calls {
+      on_progress(format!("正在调用工具：{}…", call.name));
+      let parsed_args = if call.arguments_raw.trim().is_empty() {
+        Ok(serde_json::json!({}))
+      } else {
+        serde_json::from_str::<Value>(&call.arguments_raw)
+      };
+      let tool_output = match parsed_args {
+        Ok(args_val) => match execute_tool(call.name.clone(), args_val).await {
+          Ok(text) => text.chars().take(16_000).collect::<String>(),
+          Err(err_text) => format!("Tool error: {}", err_text.chars().take(2000).collect::<String>()),
+        },
+        Err(err) => format!("Tool arguments JSON parse error: {err}"),
+      };
+      messages.push(serde_json::json!({
+        "role": "tool",
+        "tool_call_id": call.id,
+        "content": tool_output,
+      }));
+    }
+  }
+
+  Err("模型工具调用轮次超过上限且未生成最终回复".to_string())
+}
+
 #[cfg(desktop)]
 fn build_augmented_path() -> Option<String> {
   #[cfg(unix)]
@@ -783,5 +964,28 @@ mod tests {
     );
     let event = rx.try_recv().expect("watcher should report Finished event");
     assert!(matches!(event, super::CliStreamEvent::Finished(Err(_))));
+  }
+
+  #[test]
+  fn parse_openai_tool_calls_extracts_id_name_and_arguments() {
+    let msg = serde_json::json!({
+      "role": "assistant",
+      "content": null,
+      "tool_calls": [
+        {
+          "id": "call_abc",
+          "type": "function",
+          "function": {
+            "name": "search_docs",
+            "arguments": "{\"query\":\"mcp\"}"
+          }
+        }
+      ]
+    });
+    let calls = super::parse_openai_tool_calls_from_message(&msg);
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].id, "call_abc");
+    assert_eq!(calls[0].name, "search_docs");
+    assert_eq!(calls[0].arguments_raw, "{\"query\":\"mcp\"}");
   }
 }

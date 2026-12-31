@@ -463,6 +463,20 @@ impl SessionManager {
     task.account_uuid = clean_uuid;
     task.monitor_url = clean_monitor_url;
     task.monitor_condition = clean_monitor_condition;
+    task.mcp_server_ids = task
+      .mcp_server_ids
+      .into_iter()
+      .map(|s| s.trim().to_string())
+      .filter(|s| !s.is_empty())
+      .take(32)
+      .collect();
+    task.mcp_allowed_tools = task
+      .mcp_allowed_tools
+      .into_iter()
+      .map(|s| s.trim().to_string())
+      .filter(|s| !s.is_empty())
+      .take(128)
+      .collect();
     task.schedule = match task.schedule {
       ScheduledTaskSchedule::Daily { hour, minute } => ScheduledTaskSchedule::Daily {
         hour: hour.min(23),
@@ -524,6 +538,8 @@ impl SessionManager {
         existing.monitor_url = task.monitor_url;
         existing.monitor_condition = task.monitor_condition;
         existing.notify_im_channels = task.notify_im_channels;
+        existing.mcp_server_ids = task.mcp_server_ids;
+        existing.mcp_allowed_tools = task.mcp_allowed_tools;
         if monitor_changed {
           existing.last_content_hash = None;
           existing.last_excerpt = None;
@@ -574,6 +590,62 @@ impl SessionManager {
     self.persist_store_serialized(save_rev).await?;
     self.emit_snapshot(app, &snap);
     Ok(snap)
+  }
+
+  async fn execute_scheduled_account_prompt_with_mcp(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    key: &AccountKey,
+    prompt: &str,
+    mcp_server_ids: &[String],
+    mcp_allowed_tools: &[String],
+  ) -> Result<String, String> {
+    if key.provider_id.is_external() && !mcp_server_ids.is_empty() {
+      let ext_opt = {
+        let locked = self.inner.lock().await;
+        locked
+          .store
+          .external_agents
+          .iter()
+          .find(|e| e.account_key() == *key)
+          .cloned()
+      };
+      if let Some(ext) = ext_opt {
+        if ext.kind == ExternalAgentKind::OpenaiApi {
+          let (openai_tools, fn_map) = self
+            .collect_mcp_openai_tools_for_ids(mcp_server_ids, mcp_allowed_tools, true)
+            .await;
+          if !openai_tools.is_empty() {
+            let fn_map = Arc::new(fn_map);
+            return crate::group_transport::execute_openai_api_turn_with_tools(
+              &ext,
+              "你是运行在多智能体工作台中的定时巡检助手，请用简洁清晰的结果直接答复任务指令。仅可使用提供的只读 MCP 工具查询实时信息。",
+              prompt,
+              &openai_tools,
+              |_| {},
+              move |fn_name, args_val| {
+                let fn_map = Arc::clone(&fn_map);
+                async move {
+                  let Some((server, tool)) = fn_map.get(&fn_name).cloned() else {
+                    return Err(format!("未找到已授权的只读 MCP 工具：{fn_name}"));
+                  };
+                  if tool.is_write_like {
+                    return Err("定时任务禁止自动执行写入/敏感类 MCP 工具".to_string());
+                  }
+                  crate::mcp_client::call_tool_on_server(&server, &tool.name, args_val)
+                    .await
+                    .map(|r| r.content)
+                }
+              },
+            )
+            .await;
+          }
+        }
+      }
+    }
+    self
+      .execute_scheduled_account_prompt(app, key, prompt)
+      .await
   }
 
   async fn execute_scheduled_account_prompt(
@@ -856,7 +928,13 @@ impl SessionManager {
 
     let started = std::time::Instant::now();
     let mut run_res = self
-      .execute_scheduled_account_prompt(app, &chosen_key, &task.prompt)
+      .execute_scheduled_account_prompt_with_mcp(
+        app,
+        &chosen_key,
+        &task.prompt,
+        &task.mcp_server_ids,
+        &task.mcp_allowed_tools,
+      )
       .await;
     self
       .record_usage_sample(
@@ -883,7 +961,13 @@ impl SessionManager {
         used_failover = true;
         let retry_started = std::time::Instant::now();
         run_res = self
-          .execute_scheduled_account_prompt(app, &chosen_key, &task.prompt)
+          .execute_scheduled_account_prompt_with_mcp(
+            app,
+            &chosen_key,
+            &task.prompt,
+            &task.mcp_server_ids,
+            &task.mcp_allowed_tools,
+          )
           .await;
         self
           .record_usage_sample(
@@ -1391,6 +1475,8 @@ mod scheduler_tests {
       last_excerpt: None,
       prev_excerpt: None,
       notify_im_channels: false,
+      mcp_server_ids: Vec::new(),
+      mcp_allowed_tools: Vec::new(),
       created_at_ms: 1_000,
     }
   }

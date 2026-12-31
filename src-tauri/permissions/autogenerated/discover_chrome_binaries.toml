@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-discover-chrome-binaries"
+description = "Enables the discover_chrome_binaries command without any pre-configured scope."
+commands.allow = ["discover_chrome_binaries"]
+
+[[permission]]
+identifier = "deny-discover-chrome-binaries"
+description = "Denies the discover_chrome_binaries command without any pre-configured scope."
+commands.deny = ["discover_chrome_binaries"]

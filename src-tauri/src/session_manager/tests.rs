@@ -475,6 +475,7 @@
       notes: Vec::new(),
       scheduled_tasks: Vec::new(),
       usage_metrics: Vec::new(),
+      mcp_client_servers: Vec::new(),
       settings: AppSettings::default(),
     };
     save_store_atomic(&store_path, &initial).unwrap();
@@ -574,6 +575,7 @@
       notes: Vec::new(),
       scheduled_tasks: Vec::new(),
       usage_metrics: Vec::new(),
+      mcp_client_servers: Vec::new(),
       settings: AppSettings::default(),
     };
     save_store_atomic(&store_path, &initial).unwrap();
@@ -761,6 +763,8 @@
       max_relay_hops: 2,
       commander: None,
       thread_bindings: Vec::new(),
+      mcp_server_ids: Vec::new(),
+      mcp_allowed_tools: Vec::new(),
       messages: vec![
         GroupChatMessage {
           id: "msg-old-removed".to_string(),
@@ -853,6 +857,7 @@
       notes: Vec::new(),
       scheduled_tasks: Vec::new(),
       usage_metrics: Vec::new(),
+      mcp_client_servers: Vec::new(),
       settings: AppSettings::default(),
     };
     save_store_atomic(&store_path, &initial).unwrap();
@@ -1075,6 +1080,8 @@
           thread_url: "https://muse.ai/c/bound-1".to_string(),
           updated_at_ms: 1,
         }],
+        mcp_server_ids: Vec::new(),
+        mcp_allowed_tools: Vec::new(),
       });
     }
 
@@ -1515,6 +1522,8 @@
       max_relay_hops: 2,
       commander: None,
       thread_bindings: Vec::new(),
+      mcp_server_ids: Vec::new(),
+      mcp_allowed_tools: Vec::new(),
     });
     let eligible = SessionManager::collect_group_eligible_members_locked(&locked, 0);
 
@@ -1641,6 +1650,8 @@
       max_relay_hops: 2,
       commander: None,
       thread_bindings: Vec::new(),
+      mcp_server_ids: Vec::new(),
+      mcp_allowed_tools: Vec::new(),
     });
     let eligible = SessionManager::collect_group_eligible_members_locked(&locked, 0);
 
@@ -1770,6 +1781,8 @@
         max_relay_hops: 2,
         commander: None,
         thread_bindings: vec![],
+        mcp_server_ids: Vec::new(),
+        mcp_allowed_tools: Vec::new(),
       }].into(),
       external_agents: Vec::new(),
       cue_direct_chats: Default::default(),
@@ -1780,6 +1793,7 @@
       notes: Vec::new(),
       scheduled_tasks: Vec::new(),
       usage_metrics: Vec::new(),
+      mcp_client_servers: Vec::new(),
       settings: AppSettings::default(),
     };
     save_store_atomic(&store_path, &initial).unwrap();
@@ -1950,6 +1964,7 @@
       notes: Vec::new(),
       scheduled_tasks: Vec::new(),
       usage_metrics: Vec::new(),
+      mcp_client_servers: Vec::new(),
       settings: AppSettings::default(),
     };
     save_store_atomic(&store_path, &initial).unwrap();
@@ -2179,6 +2194,7 @@
       notes: Vec::new(),
       scheduled_tasks: Vec::new(),
       usage_metrics: Vec::new(),
+      mcp_client_servers: Vec::new(),
       settings: AppSettings::default(),
     };
     save_store_atomic(&store_path, &initial).unwrap();
@@ -2314,6 +2330,8 @@
       max_relay_hops: 2,
       commander: Some(k_arch.clone()),
       thread_bindings: Vec::new(),
+      mcp_server_ids: Vec::new(),
+      mcp_allowed_tools: Vec::new(),
     });
 
     let eligible = SessionManager::collect_group_eligible_members_locked(&locked, 0);
@@ -2414,6 +2432,8 @@
       max_relay_hops: 2,
       commander: None,
       thread_bindings: Vec::new(),
+      mcp_server_ids: Vec::new(),
+      mcp_allowed_tools: Vec::new(),
     });
 
     // 撤销 append 恢复原文
@@ -2698,6 +2718,7 @@
       notes: Vec::new(),
       scheduled_tasks: Vec::new(),
       usage_metrics: Vec::new(),
+      mcp_client_servers: Vec::new(),
       settings: AppSettings::default(),
     };
     save_store_atomic(&store_path, &initial).unwrap();
@@ -3226,6 +3247,7 @@
         proxy_pools: Vec::new(),
         scheduled_tasks: Vec::new(),
         usage_metrics: Vec::new(),
+        mcp_client_servers: Vec::new(),
         settings,
       },
     )
@@ -3458,6 +3480,7 @@
         proxy_pools: Vec::new(),
         scheduled_tasks: Vec::new(),
         usage_metrics: Vec::new(),
+        mcp_client_servers: Vec::new(),
         settings: AppSettings::default(),
       },
     )
@@ -3873,6 +3896,7 @@
       proxy_pools: vec![pool],
       scheduled_tasks: Vec::new(),
       usage_metrics: Vec::new(),
+      mcp_client_servers: Vec::new(),
       settings,
     };
 
@@ -3927,6 +3951,7 @@
       proxy_pools: Vec::new(),
       scheduled_tasks: Vec::new(),
       usage_metrics: Vec::new(),
+      mcp_client_servers: Vec::new(),
       settings,
     };
 
@@ -4701,6 +4726,8 @@
       max_relay_hops: 2,
       commander: None,
       thread_bindings: vec![],
+      mcp_server_ids: Vec::new(),
+      mcp_allowed_tools: Vec::new(),
     };
 
     {
@@ -4943,4 +4970,91 @@
     assert!(SessionManager::recently_reclaimed(&reclaimed, &key, now));
     reclaimed.insert(key.clone(), now - 15 * 60_000);
     assert!(!SessionManager::recently_reclaimed(&reclaimed, &key, now), "cooldown is over");
+  }
+
+  #[tokio::test]
+  async fn route_account_by_tag_prefers_exact_remark_and_highest_quota() {
+    let temp_dir =
+      std::env::temp_dir().join(format!("maam-tag-route-{}", Uuid::new_v4().simple()));
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    std::fs::create_dir_all(&temp_dir).unwrap();
+    let mgr = SessionManager::new(temp_dir.clone());
+
+    let mut a_low = make_test_account(ProviderId::muse(), "00000000-0000-4000-8000-000000000101", "一号");
+    a_low.auth_state = AuthState::Authenticated;
+    a_low.remark = Some("编程".to_string());
+    a_low.quota_percent = Some(25);
+
+    let mut a_high = make_test_account(ProviderId::muse(), "00000000-0000-4000-8000-000000000102", "二号");
+    a_high.auth_state = AuthState::Authenticated;
+    a_high.remark = Some("编程".to_string());
+    a_high.quota_percent = Some(92);
+
+    let mut a_depleted = make_test_account(ProviderId::muse(), "00000000-0000-4000-8000-000000000103", "三号");
+    a_depleted.auth_state = AuthState::Authenticated;
+    a_depleted.remark = Some("编程".to_string());
+    a_depleted.quota_percent = Some(0);
+
+    let mut a_other = make_test_account(ProviderId::hark(), "00000000-0000-4000-8000-000000000104", "编程备用");
+    a_other.auth_state = AuthState::Authenticated;
+    a_other.remark = Some("翻译".to_string());
+    a_other.quota_percent = Some(99);
+
+    {
+      let mut locked = mgr.inner.lock().await;
+      locked.store.accounts = vec![a_low, a_high.clone(), a_depleted, a_other.clone()];
+    }
+
+    let picked = mgr.route_account_by_tag("#编程", None).await.expect("should route");
+    assert_eq!(picked.uuid, a_high.uuid);
+
+    let picked_hark = mgr.route_account_by_tag("翻译", Some("hark")).await.expect("should route hark");
+    assert_eq!(picked_hark.uuid, a_other.uuid);
+
+    assert!(mgr.route_account_by_tag("不存在的标签", None).await.is_none());
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+  }
+
+  #[tokio::test]
+  async fn muse_approval_mode_fallback_and_local_kb_search_work() {
+    let mut settings = AppSettings::default();
+    assert_eq!(
+      resolve_effective_muse_approval_mode(&settings),
+      crate::protocol_muse::MuseApprovalMode::Manual
+    );
+    settings.auto_approve = true;
+    assert_eq!(
+      resolve_effective_muse_approval_mode(&settings),
+      crate::protocol_muse::MuseApprovalMode::SmartSafe
+    );
+    settings.muse_approval_mode = Some("approveAll".to_string());
+    assert_eq!(
+      resolve_effective_muse_approval_mode(&settings),
+      crate::protocol_muse::MuseApprovalMode::ApproveAll
+    );
+
+    let temp_dir =
+      std::env::temp_dir().join(format!("maam-kb-test-{}", Uuid::new_v4().simple()));
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    std::fs::create_dir_all(&temp_dir).unwrap();
+    let mgr = SessionManager::new(temp_dir.clone());
+    {
+      let mut locked = mgr.inner.lock().await;
+      locked.store.notes.push(NoteRecord {
+        id: "n-kb-1".to_string(),
+        title: "Rust 异步并发规范".to_string(),
+        content: "使用 tokio::sync::Mutex 时避免跨网络 IO 持锁，优先 buffer_unordered 限制并发。".to_string(),
+        tags: vec!["rust".to_string()],
+        pinned: false,
+        source_label: Some("研发文档".to_string()),
+        created_at_ms: 100,
+        updated_at_ms: 200,
+      });
+    }
+    let ctx = mgr.search_local_kb("buffer_unordered 并发", Some(3), Some(1200)).await;
+    assert!(ctx.contains("Rust 异步并发规范"));
+    assert!(ctx.contains("buffer_unordered"));
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
   }

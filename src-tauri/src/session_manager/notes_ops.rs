@@ -1,5 +1,96 @@
 use super::*;
 
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+#[allow(dead_code)]
+pub struct NoteExportBundle {
+  pub filename: String,
+  pub mime_type: String,
+  pub content: String,
+}
+
+fn escape_html_text(raw: &str) -> String {
+  let mut out = String::with_capacity(raw.len());
+  for ch in raw.chars() {
+    match ch {
+      '&' => out.push_str("&amp;"),
+      '<' => out.push_str("&lt;"),
+      '>' => out.push_str("&gt;"),
+      '"' => out.push_str("&quot;"),
+      '\'' => out.push_str("&#39;"),
+      _ => out.push(ch),
+    }
+  }
+  out
+}
+
+fn format_note_export_bundle(note: &NoteRecord, format: &str) -> Result<NoteExportBundle, String> {
+  let safe_stem: String = note
+    .title
+    .trim()
+    .chars()
+    .map(|c| match c {
+      '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+      _ => c,
+    })
+    .take(60)
+    .collect();
+  let stem = if safe_stem.trim().is_empty() {
+    "note".to_string()
+  } else {
+    safe_stem.trim().to_string()
+  };
+
+  match format.trim().to_ascii_lowercase().as_str() {
+    "md" | "markdown" => {
+      let mut md = format!("# {}\n\n", note.title.trim());
+      if !note.tags.is_empty() {
+        md.push_str(&format!("Tags: {}\n\n", note.tags.join(", ")));
+      }
+      if let Some(ref src) = note.source_label {
+        md.push_str(&format!("Source: {src}\n\n"));
+      }
+      md.push_str(&note.content);
+      Ok(NoteExportBundle {
+        filename: format!("{stem}.md"),
+        mime_type: "text/markdown; charset=utf-8".to_string(),
+        content: md,
+      })
+    }
+    "html" | "print" => {
+      let title_esc = escape_html_text(note.title.trim());
+      let tags_html = if note.tags.is_empty() {
+        String::new()
+      } else {
+        let pills = note
+          .tags
+          .iter()
+          .map(|t| format!("<span class=\"tag\">#{}</span>", escape_html_text(t)))
+          .collect::<Vec<_>>()
+          .join(" ");
+        format!("<div class=\"tags\">{pills}</div>")
+      };
+      let source_html = note
+        .source_label
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("<div class=\"source\">来源：{}</div>", escape_html_text(s)))
+        .unwrap_or_default();
+      let body_esc = escape_html_text(&note.content);
+      let html = format!(
+        "<!doctype html>\n<html lang=\"zh-CN\">\n<head>\n<meta charset=\"utf-8\" />\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\" />\n<title>{title_esc}</title>\n<style>\nbody{{font-family:-apple-system,BlinkMacSystemFont,\"Segoe UI\",\"PingFang SC\",sans-serif;max-width:780px;margin:32px auto;padding:0 20px;color:#111827;line-height:1.7;}}\nh1{{font-size:24px;margin:0 0 12px;}}\n.tags{{margin:0 0 10px;display:flex;flex-wrap:wrap;gap:6px;}}\n.tag{{font-size:12px;padding:2px 8px;border-radius:999px;background:#eef2ff;color:#3730a3;}}\n.source{{font-size:12px;color:#6b7280;margin:0 0 16px;}}\npre.body{{white-space:pre-wrap;word-break:break-word;font-family:inherit;font-size:15px;margin:0;}}\n@media print{{body{{margin:0;max-width:none;}}}}\n</style>\n</head>\n<body>\n<h1>{title_esc}</h1>\n{tags_html}\n{source_html}\n<pre class=\"body\">{body_esc}</pre>\n</body>\n</html>\n"
+      );
+      Ok(NoteExportBundle {
+        filename: format!("{stem}.html"),
+        mime_type: "text/html; charset=utf-8".to_string(),
+        content: html,
+      })
+    }
+    other => Err(format!("不支持的笔记导出格式：{other}")),
+  }
+}
+
 impl SessionManager {
   pub async fn upsert_note(
     &self,
@@ -1137,9 +1228,106 @@ impl SessionManager {
       (save_rev, Self::snapshot_from_locked(&locked))
     };
     let (save_rev, snap) = snap;
-    self.persist_store_serialized(save_rev).await?;
+    let _ = self.persist_store_serialized(save_rev).await;
     self.emit_snapshot(app, &snap);
     Ok(snap)
   }
 
+  #[allow(dead_code)]
+  pub async fn save_clipped_webview_note(
+    &self,
+    app: &AppHandle,
+    raw_title: &str,
+    raw_content: &str,
+    raw_source_url: Option<&str>,
+    raw_tags: Vec<String>,
+  ) -> Result<ManagerSnapshot, String> {
+    let clean_url = raw_source_url
+      .map(str::trim)
+      .filter(|u| !u.is_empty())
+      .and_then(|u| Url::parse(u).ok())
+      .filter(|u| matches!(u.scheme(), "http" | "https"));
+    let source_label = clean_url
+      .as_ref()
+      .and_then(|u| u.host_str())
+      .map(|h| format!("网页剪藏 · {h}"))
+      .unwrap_or_else(|| "网页剪藏".to_string());
+    let body = raw_content.trim();
+    let combined_content = match clean_url {
+      Some(ref u) if !body.contains(u.as_str()) => {
+        if body.is_empty() {
+          format!("> 来源：{u}")
+        } else {
+          format!("> 来源：{u}\n\n{body}")
+        }
+      }
+      _ => body.to_string(),
+    };
+    let mut tags = raw_tags;
+    if !tags.iter().any(|t| t.trim() == "剪藏") {
+      tags.insert(0, "剪藏".to_string());
+    }
+    self
+      .upsert_note(
+        app,
+        None,
+        raw_title,
+        &combined_content,
+        tags,
+        false,
+        Some(&source_label),
+      )
+      .await
+  }
+
+  #[allow(dead_code)]
+  pub async fn build_note_export_bundle(
+    &self,
+    note_id: &str,
+    format: &str,
+  ) -> Result<NoteExportBundle, String> {
+    let note = {
+      let locked = self.inner.lock().await;
+      locked
+        .store
+        .notes
+        .iter()
+        .find(|n| n.id == note_id.trim())
+        .cloned()
+        .ok_or_else(|| "未找到对应的笔记".to_string())?
+    };
+    format_note_export_bundle(&note, format)
+  }
+
+}
+
+#[cfg(test)]
+mod notes_export_tests {
+  use super::*;
+
+  #[test]
+  fn format_note_export_bundle_escapes_html_and_builds_markdown() {
+    let note = NoteRecord {
+      id: "n-1".to_string(),
+      title: "Clip <script>alert(1)</script>".to_string(),
+      content: "Hello <b>world</b> & \"quotes\"".to_string(),
+      tags: vec!["剪藏".to_string(), "a<b".to_string()],
+      pinned: false,
+      source_label: Some("网页剪藏 · example.com".to_string()),
+      created_at_ms: 100,
+      updated_at_ms: 200,
+    };
+
+    let md = format_note_export_bundle(&note, "md").expect("md export");
+    assert!(md.filename.ends_with(".md"));
+    assert!(md.content.contains("# Clip <script>alert(1)</script>"));
+    assert!(md.content.contains("Source: 网页剪藏 · example.com"));
+
+    let html = format_note_export_bundle(&note, "html").expect("html export");
+    assert!(html.filename.ends_with(".html"));
+    assert!(!html.content.contains("<script>"));
+    assert!(html.content.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+    assert!(html.content.contains("&amp; &quot;quotes&quot;"));
+    assert!(format_note_export_bundle(&note, "exe").is_err());
+  }
 }

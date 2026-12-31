@@ -527,6 +527,14 @@ pub struct AppSettings {
   pub mask_account_email: bool,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub main_window_bounds: Option<MainWindowBounds>,
+  #[serde(default)]
+  pub auto_quota_relay_enabled: bool,
+  #[serde(default)]
+  pub quick_ask_shortcut: String,
+  #[serde(default)]
+  pub floating_ball_enabled: bool,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub muse_approval_mode: Option<String>,
 }
 
 impl Default for AppSettings {
@@ -561,6 +569,10 @@ impl Default for AppSettings {
       muse_browser_plugin: MuseBrowserPluginConfig::default(),
       mask_account_email: false,
       main_window_bounds: None,
+      auto_quota_relay_enabled: false,
+      quick_ask_shortcut: String::new(),
+      floating_ball_enabled: false,
+      muse_approval_mode: None,
     }
   }
 }
@@ -1014,6 +1026,10 @@ pub struct GroupChatRecord {
   pub commander: Option<AccountKey>,
   #[serde(default)]
   pub thread_bindings: Vec<GroupThreadBinding>,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub mcp_server_ids: Vec<String>,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub mcp_allowed_tools: Vec<String>,
 }
 
 // A confirmed task stays on this device. Only an explicit save creates a GroupChatRecord.
@@ -1095,13 +1111,19 @@ pub struct DirectChatTopic {
   pub messages: Vec<GroupChatMessage>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PromptTemplate {
   pub id: String,
   pub shortcut: String,
   pub title: String,
   pub content: String,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub tags: Vec<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub persona_prompt: Option<String>,
+  #[serde(default)]
+  pub updated_at_ms: u64,
 }
 
 pub fn default_prompt_templates() -> Vec<PromptTemplate> {
@@ -1111,24 +1133,36 @@ pub fn default_prompt_templates() -> Vec<PromptTemplate> {
       shortcut: "sum".to_string(),
       title: "总结核心要点".to_string(),
       content: "请用条理清晰的分点方式总结以上内容的核心结论、关键数据与待办事项：\n".to_string(),
+      tags: vec!["总结".to_string()],
+      persona_prompt: None,
+      updated_at_ms: 0,
     },
     PromptTemplate {
       id: "builtin-tr".to_string(),
       shortcut: "tr".to_string(),
       title: "中英专业翻译".to_string(),
       content: "请将以下内容自然准确地翻译为简体中文（如原文已是中文则译为地道英文），保留专业术语：\n".to_string(),
+      tags: vec!["翻译".to_string()],
+      persona_prompt: None,
+      updated_at_ms: 0,
     },
     PromptTemplate {
       id: "builtin-code".to_string(),
       shortcut: "code".to_string(),
       title: "代码审查与优化".to_string(),
       content: "请审查以下代码或报错信息，指出潜在 bug、性能隐患并给出直接可运行的修改方案：\n".to_string(),
+      tags: vec!["代码".to_string()],
+      persona_prompt: None,
+      updated_at_ms: 0,
     },
     PromptTemplate {
       id: "builtin-polish".to_string(),
       shortcut: "polish".to_string(),
       title: "润色与精简表达".to_string(),
       content: "请在不改变原意的前提下润色以下文案，使表达更简洁、专业且重点突出：\n".to_string(),
+      tags: vec!["写作".to_string()],
+      persona_prompt: None,
+      updated_at_ms: 0,
     },
   ]
 }
@@ -1223,6 +1257,45 @@ pub struct ScheduledTaskRecord {
   pub prev_excerpt: Option<String>,
   #[serde(default)]
   pub notify_im_channels: bool,
+  #[serde(default)]
+  pub created_at_ms: u64,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub mcp_server_ids: Vec<String>,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub mcp_allowed_tools: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpClientTransport {
+  #[default]
+  Stdio,
+  Http,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpClientServerRecord {
+  pub id: String,
+  pub name: String,
+  #[serde(default = "default_true")]
+  pub enabled: bool,
+  #[serde(default)]
+  pub transport: McpClientTransport,
+  #[serde(default)]
+  pub command: String,
+  #[serde(default)]
+  pub args: Vec<String>,
+  #[serde(default)]
+  pub env: std::collections::BTreeMap<String, String>,
+  #[serde(default)]
+  pub url: String,
+  #[serde(default)]
+  pub headers: std::collections::BTreeMap<String, String>,
+  #[serde(default)]
+  pub allowed_tools: Vec<String>,
+  #[serde(default = "default_true")]
+  pub require_approval_for_writes: bool,
   #[serde(default)]
   pub created_at_ms: u64,
 }
@@ -1343,6 +1416,8 @@ pub struct AccountsStoreFile {
   #[serde(default)]
   pub usage_metrics: Vec<AccountUsageSample>,
   #[serde(default)]
+  pub mcp_client_servers: Vec<McpClientServerRecord>,
+  #[serde(default)]
   pub settings: AppSettings,
 }
 
@@ -1380,6 +1455,7 @@ impl Default for AccountsStoreFile {
       notes: Vec::new(),
       scheduled_tasks: Vec::new(),
       usage_metrics: Vec::new(),
+      mcp_client_servers: Vec::new(),
       settings: AppSettings::default(),
     }
   }
@@ -2061,6 +2137,42 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
       .and_then(|v| v.as_bool())
     {
       settings.persistent_keep_alive_enabled = v;
+    }
+    if let Some(v) = settings_obj
+      .get("autoQuotaRelayEnabled")
+      .or_else(|| settings_obj.get("auto_quota_relay_enabled"))
+      .and_then(|v| v.as_bool())
+    {
+      settings.auto_quota_relay_enabled = v;
+    }
+    if let Some(v) = settings_obj
+      .get("quickAskShortcut")
+      .or_else(|| settings_obj.get("quick_ask_shortcut"))
+      .and_then(|v| v.as_str())
+    {
+      settings.quick_ask_shortcut = v.trim().chars().take(64).collect();
+    }
+    if let Some(v) = settings_obj
+      .get("floatingBallEnabled")
+      .or_else(|| settings_obj.get("floating_ball_enabled"))
+      .and_then(|v| v.as_bool())
+    {
+      settings.floating_ball_enabled = v;
+    }
+    if let Some(raw_mode) = settings_obj
+      .get("museApprovalMode")
+      .or_else(|| settings_obj.get("muse_approval_mode"))
+      .and_then(|v| v.as_str())
+    {
+      let normalized = match raw_mode.trim().to_ascii_lowercase().as_str() {
+        "manual" => Some("manual".to_string()),
+        "smartsafe" | "smart_safe" | "smart-safe" => Some("smartSafe".to_string()),
+        "approveall" | "approve_all" | "approve-all" | "all" => Some("approveAll".to_string()),
+        _ => None,
+      };
+      if let Some(m) = normalized {
+        settings.muse_approval_mode = Some(m);
+      }
     }
     if let Some(relay_val) = settings_obj
       .get("relayProxy")
@@ -2808,6 +2920,25 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
         }
       }
 
+      let mcp_server_ids: Vec<String> = item_obj
+        .get("mcpServerIds")
+        .or_else(|| item_obj.get("mcp_server_ids"))
+        .and_then(|v| serde_json::from_value::<Vec<String>>(v.clone()).ok())
+        .unwrap_or_default()
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+      let mcp_allowed_tools: Vec<String> = item_obj
+        .get("mcpAllowedTools")
+        .or_else(|| item_obj.get("mcp_allowed_tools"))
+        .and_then(|v| serde_json::from_value::<Vec<String>>(v.clone()).ok())
+        .unwrap_or_default()
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+
       group_chats.push(GroupChatRecord {
         id,
         name,
@@ -2821,6 +2952,8 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
         max_relay_hops,
         commander,
         thread_bindings,
+        mcp_server_ids,
+        mcp_allowed_tools,
       });
     }
   }
@@ -2983,6 +3116,21 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
     }
   }
 
+  let mut seen_mcp_ids = std::collections::HashSet::new();
+  let mcp_client_servers: Vec<McpClientServerRecord> = root
+    .get("mcpClientServers")
+    .or_else(|| root.get("mcp_client_servers"))
+    .and_then(|v| v.as_array())
+    .map(|arr| {
+      arr
+        .iter()
+        .filter_map(|item| serde_json::from_value::<McpClientServerRecord>(item.clone()).ok())
+        .filter(|s| !s.id.trim().is_empty() && seen_mcp_ids.insert(s.id.clone()))
+        .take(64)
+        .collect()
+    })
+    .unwrap_or_default();
+
   Ok((
     AccountsStoreFile {
       version: STORE_VERSION,
@@ -3000,6 +3148,7 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
       notes,
       scheduled_tasks,
       usage_metrics,
+      mcp_client_servers,
       settings,
     },
     dirty,
@@ -4236,5 +4385,38 @@ mod tests {
     assert!(reloaded.accounts[1].account_email_manual);
 
     let _ = std::fs::remove_dir_all(&dir);
+  }
+
+  #[test]
+  fn migrate_and_roundtrip_mcp_client_servers_prompt_extensions_and_settings() {
+    let legacy = serde_json::json!({
+      "version": 1,
+      "accounts": [],
+      "promptTemplates": [
+        { "id": "tpl-old", "shortcut": "old", "title": "旧模板", "content": "内容" }
+      ],
+      "settings": {
+        "autoQuotaRelayEnabled": true,
+        "quickAskShortcut": "CommandOrControl+Shift+Space"
+      },
+      "mcpClientServers": [
+        {
+          "id": "11111111-1111-4111-8111-111111111111",
+          "name": "LocalFS",
+          "transport": "stdio",
+          "command": "npx",
+          "args": ["-y", "@modelcontextprotocol/server-filesystem", "/tmp"]
+        }
+      ]
+    });
+    let (store, _) = super::migrate_from_value(legacy).expect("migrate legacy ok");
+    assert!(store.settings.auto_quota_relay_enabled);
+    assert_eq!(store.settings.quick_ask_shortcut, "CommandOrControl+Shift+Space");
+    assert_eq!(store.prompt_templates.len(), 1);
+    assert!(store.prompt_templates[0].tags.is_empty());
+    assert_eq!(store.prompt_templates[0].persona_prompt, None);
+    assert_eq!(store.mcp_client_servers.len(), 1);
+    assert_eq!(store.mcp_client_servers[0].transport, super::McpClientTransport::Stdio);
+    assert!(store.mcp_client_servers[0].require_approval_for_writes);
   }
 }

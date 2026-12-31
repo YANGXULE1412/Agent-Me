@@ -2552,6 +2552,64 @@ pub async fn download_webdav_bundle(
   }
 }
 
+#[allow(dead_code)]
+pub fn merge_prompt_templates(
+  local: &mut Vec<PromptTemplate>,
+  incoming: Vec<PromptTemplate>,
+) -> usize {
+  let mut changed = 0usize;
+  for mut tpl in incoming {
+    tpl.id = tpl.id.trim().to_string();
+    tpl.shortcut = tpl.shortcut.trim().to_string();
+    tpl.title = tpl.title.trim().to_string();
+    tpl.tags = tpl
+      .tags
+      .into_iter()
+      .map(|t| t.trim().chars().take(24).collect::<String>())
+      .filter(|t| !t.is_empty())
+      .take(10)
+      .collect();
+    tpl.persona_prompt = tpl
+      .persona_prompt
+      .map(|p| p.trim().chars().take(4000).collect::<String>())
+      .filter(|p| !p.is_empty());
+    if tpl.id.is_empty() || tpl.shortcut.is_empty() || tpl.title.is_empty() {
+      continue;
+    }
+    if let Some(existing) = local
+      .iter_mut()
+      .find(|e| e.id == tpl.id || e.shortcut.eq_ignore_ascii_case(&tpl.shortcut))
+    {
+      if tpl.updated_at_ms > existing.updated_at_ms {
+        existing.shortcut = tpl.shortcut;
+        existing.title = tpl.title;
+        existing.content = tpl.content;
+        existing.tags = tpl.tags;
+        existing.persona_prompt = tpl.persona_prompt;
+        existing.updated_at_ms = tpl.updated_at_ms;
+        changed += 1;
+      } else if tpl.updated_at_ms == existing.updated_at_ms {
+        let mut backfilled = false;
+        if existing.tags.is_empty() && !tpl.tags.is_empty() {
+          existing.tags = tpl.tags;
+          backfilled = true;
+        }
+        if existing.persona_prompt.is_none() && tpl.persona_prompt.is_some() {
+          existing.persona_prompt = tpl.persona_prompt;
+          backfilled = true;
+        }
+        if backfilled {
+          changed += 1;
+        }
+      }
+    } else {
+      local.push(tpl);
+      changed += 1;
+    }
+  }
+  changed
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;
@@ -2663,6 +2721,57 @@ mod tests {
       dec.account_cookies["muse:11111111-1111-4111-8111-111111111111"][0].value,
       "secret-val"
     );
+  }
+
+  #[test]
+  fn prompt_template_extended_fields_roundtrip_and_merge() {
+    let mut payload: SyncBundlePayload = serde_json::from_value(serde_json::json!({
+      "schemaVersion": 1,
+      "exportedAtMs": 1700000000000u64,
+      "sourcePlatform": "macos",
+      "accounts": [],
+      "promptTemplates": [{
+        "id": "tpl-arch",
+        "shortcut": "arch",
+        "title": "架构评审",
+        "content": "请评审该架构：",
+        "tags": ["架构", "后端"],
+        "personaPrompt": "你是资深系统架构师",
+        "updatedAtMs": 2000
+      }]
+    }))
+    .unwrap();
+    let enc = encrypt_sync_bundle(&payload, "pass1234").expect("encrypt ok");
+    let dec = decrypt_sync_bundle(&enc, "pass1234").expect("decrypt ok");
+    assert_eq!(dec.prompt_templates.len(), 1);
+    assert_eq!(dec.prompt_templates[0].tags, vec!["架构", "后端"]);
+    assert_eq!(
+      dec.prompt_templates[0].persona_prompt.as_deref(),
+      Some("你是资深系统架构师")
+    );
+    assert_eq!(dec.prompt_templates[0].updated_at_ms, 2000);
+
+    let mut local = vec![PromptTemplate {
+      id: "tpl-arch".to_string(),
+      shortcut: "arch".to_string(),
+      title: "旧标题".to_string(),
+      content: "旧内容".to_string(),
+      tags: vec![],
+      persona_prompt: None,
+      updated_at_ms: 1000,
+    }];
+    let merged = merge_prompt_templates(&mut local, dec.prompt_templates);
+    assert_eq!(merged, 1);
+    assert_eq!(local[0].title, "架构评审");
+    assert_eq!(local[0].tags, vec!["架构", "后端"]);
+    assert_eq!(
+      local[0].persona_prompt.as_deref(),
+      Some("你是资深系统架构师")
+    );
+    payload.prompt_templates[0].updated_at_ms = 500;
+    payload.prompt_templates[0].title = "更旧标题".to_string();
+    assert_eq!(merge_prompt_templates(&mut local, payload.prompt_templates), 0);
+    assert_eq!(local[0].title, "架构评审");
   }
 
   #[test]

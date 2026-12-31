@@ -346,30 +346,118 @@ export function renderCustomProviderModalHtml(
     `;
 }
 
+export interface PromptTemplateModalExtras {
+  tagsDraft?: string;
+  personaDraft?: string;
+  tagFilter?: string;
+}
+
+export function parsePromptTemplateTags(raw: string): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const part of raw.split(/[\s,，;；]+/)) {
+    const clean = part.replace(/^#+/, "").trim();
+    if (!clean) continue;
+    const key = clean.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(clean.slice(0, 24));
+    if (out.length >= 8) break;
+  }
+  return out;
+}
+
 export function renderPromptTemplatesModalHtml(
   state: ManagerSnapshot,
   tModal: Extract<ModalMode, { kind: "prompt-templates" }>,
-  overlayClass: string
+  overlayClass: string,
+  extras?: PromptTemplateModalExtras
 ): string {
   const saving = Boolean(tModal.saving);
   const templates: PromptTemplate[] = state.promptTemplates ?? [];
+  const editingTpl = tModal.editingId
+    ? templates.find((item) => item.id === tModal.editingId)
+    : undefined;
+  const tagsDraft =
+    extras?.tagsDraft !== undefined
+      ? extras.tagsDraft
+      : (editingTpl?.tags ?? []).map((tg) => `#${tg}`).join(" ");
+  const personaDraft =
+    extras?.personaDraft !== undefined
+      ? extras.personaDraft
+      : editingTpl?.personaPrompt ?? "";
+  const activeTagFilter = (extras?.tagFilter ?? "").trim();
+
+  const tagCounts = new Map<string, number>();
+  for (const tpl of templates) {
+    for (const tg of tpl.tags ?? []) {
+      const clean = tg.trim();
+      if (!clean) continue;
+      tagCounts.set(clean, (tagCounts.get(clean) ?? 0) + 1);
+    }
+  }
+  const allTags = Array.from(tagCounts.entries())
+    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+    .map(([tg]) => tg);
+  const effectiveTagFilter = activeTagFilter && tagCounts.has(activeTagFilter) ? activeTagFilter : "";
+  const visibleTemplates = effectiveTagFilter
+    ? templates.filter((tpl) =>
+        (tpl.tags ?? []).some((tg) => tg.trim().toLowerCase() === effectiveTagFilter.toLowerCase())
+      )
+    : templates;
+
+  const cloudSyncActive = Boolean(
+    state.settings.webdav?.autoSyncEnabled ||
+      state.selfHostedSyncStatus?.connected ||
+      state.settings.webdav?.url?.trim()
+  );
+
   return `
       <div class="${overlayClass}" role="dialog" aria-modal="true">
         <div class="modal-card group-knowledge-modal-card">
           <div class="modal-title">${tHtml("Prompt 快捷指令模板")}</div>
-          <div class="modal-desc">${tHtml("在直聊或群聊输入框键入")} <code>/</code> ${tHtml("即可按指令缩写过滤并一键插入模板内容。")}</div>
+          <div class="modal-desc">${tHtml("在直聊、群聊或全局快问输入框键入")} <code>/</code> ${tHtml("即可按指令缩写、名称或标签过滤并一键插入模板内容。")}</div>
+          <div class="tpl-sync-hint ${cloudSyncActive ? "is-synced" : ""}">
+            ${
+              cloudSyncActive
+                ? tHtml("已接入云同步 · 模板、标签与角色设定将随配置自动跨设备同步")
+                : tHtml("本地保存 · 在「多端同步」中开启云同步后可跨设备共享模板")
+            }
+          </div>
+          ${
+            allTags.length > 0
+              ? `
+            <div class="tpl-tag-filter-bar" role="tablist" aria-label="${tHtml("按标签筛选模板")}">
+              <button class="wx-remark-filter-pill ${!effectiveTagFilter ? "active" : ""}" data-tpl-tag-filter="" type="button">#${tHtml("全部")} (${templates.length})</button>
+              ${allTags
+                .map(
+                  (tg) =>
+                    `<button class="wx-remark-filter-pill ${effectiveTagFilter === tg ? "active" : ""}" data-tpl-tag-filter="${escapeHtml(tg)}" type="button">#${escapeHtml(tg)}</button>`
+                )
+                .join("")}
+            </div>
+          `
+              : ""
+          }
           <div class="tpl-list">
             ${
-              templates.length === 0
-                ? `<div class="modal-hint">${tHtml("暂无模板，可在下方新增。")}</div>`
-                : templates
-                    .map(
-                      (tpl) => `
+              visibleTemplates.length === 0
+                ? `<div class="modal-hint">${effectiveTagFilter ? tHtml("当前标签下暂无模板。") : tHtml("暂无模板，可在下方新增。")}</div>`
+                : visibleTemplates
+                    .map((tpl) => {
+                      const tagsHtml = (tpl.tags ?? [])
+                        .filter((tg) => tg.trim())
+                        .map((tg) => `<span class="tpl-tag-pill">#${escapeHtml(tg.trim())}</span>`)
+                        .join("");
+                      const persona = (tpl.personaPrompt ?? "").trim();
+                      return `
                     <div class="tpl-item">
                       <div class="tpl-item-main">
                         <div class="tpl-item-head">
                           <code class="tpl-shortcut">/${escapeHtml(tpl.shortcut)}</code>
                           <span class="tpl-title">${escapeHtml(tpl.title)}</span>
+                          ${tagsHtml}
+                          ${persona ? `<span class="tpl-persona-badge" title="${escapeHtml(persona)}">${tHtml("含角色设定")}</span>` : ""}
                         </div>
                         <div class="tpl-preview">${escapeHtml(tpl.content)}</div>
                       </div>
@@ -378,8 +466,8 @@ export function renderPromptTemplatesModalHtml(
                         <button class="mini-btn danger" data-delete-tpl-id="${escapeHtml(tpl.id)}" type="button" ${saving ? "disabled" : ""}>${tHtml("删除")}</button>
                       </div>
                     </div>
-                  `
-                    )
+                  `;
+                    })
                     .join("")
             }
           </div>
@@ -391,6 +479,8 @@ export function renderPromptTemplatesModalHtml(
               <input id="tpl-shortcut-input" class="modal-input" maxlength="24" placeholder="${tHtml("指令缩写（如 sum / tr / code）")}" value="${escapeHtml(tModal.shortcutDraft)}" ${saving ? "disabled" : ""} />
               <input id="tpl-title-input" class="modal-input" maxlength="40" placeholder="${tHtml("模板名称（如 总结要点）")}" value="${escapeHtml(tModal.titleDraft)}" ${saving ? "disabled" : ""} />
             </div>
+            <input id="tpl-tags-input" class="modal-input" maxlength="120" placeholder="${tHtml("标签（可选，空格或逗号分隔，如 #写作 #代码 #翻译）")}" value="${escapeHtml(tagsDraft)}" ${saving ? "disabled" : ""} />
+            <textarea id="tpl-persona-input" class="modal-textarea" rows="2" maxlength="1000" placeholder="${tHtml("角色 / 系统设定（可选，如：你是一名资深架构师，先给结论再列依据）…")}" ${saving ? "disabled" : ""}>${escapeHtml(personaDraft)}</textarea>
             <textarea id="tpl-content-input" class="modal-textarea" rows="3" maxlength="2000" placeholder="${tHtml("输入提示词正文内容（支持 {{clipboard}} / {{date}} / {{time}} 动态变量）…")}" ${saving ? "disabled" : ""}>${escapeHtml(tModal.contentDraft)}</textarea>
             <div class="skill-editor-actions">
               ${tModal.editingId ? `<button id="tpl-cancel-edit-btn" class="mini-btn" type="button" ${saving ? "disabled" : ""}>${tHtml("取消编辑")}</button>` : ""}

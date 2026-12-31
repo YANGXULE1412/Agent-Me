@@ -8,8 +8,15 @@ use tauri::{AppHandle, Manager};
 use tokio::sync::{mpsc, watch, Mutex};
 use uuid::Uuid;
 
-use crate::builtin_browser::{eval_webview_json, normalize_browser_url, MuseTabPhase};
-use crate::protocol_muse::{MuseExtensionConnectOutcome, MuseExtensionNoiseConn};
+use crate::builtin_browser::{
+  capture_builtin_browser_snapshot, capture_webview_screenshot_base64, eval_webview_json,
+  normalize_browser_url, MuseTabPhase,
+};
+#[cfg(windows)]
+use crate::builtin_browser::{cdp_click_at, cdp_hover_at, cdp_press_key, cdp_scroll_at};
+use crate::protocol_muse::{
+  classify_muse_connect_error, MuseExtensionConnectOutcome, MuseExtensionNoiseConn,
+};
 use crate::session_manager::SessionManager;
 
 const NATIVE_PAGE_JS: &str = include_str!("muse_native_page.js");
@@ -532,6 +539,22 @@ pub(crate) fn host_inventory_and_caps() -> Value {
   map.insert("pointer_hold".into(), json!({ "contract_version": 1 }));
   map.insert("desktop_defaults".into(), json!({ "contract_version": 1 }));
   map.insert("input_parity".into(), json!({ "contract_version": 1 }));
+  map.insert(
+    "visual_capture".into(),
+    json!({
+      "contract_version": 1,
+      "formats": ["image/jpeg", "image/png"],
+      "supported": cfg!(any(target_os = "macos", windows))
+    }),
+  );
+  map.insert(
+    "trusted_input".into(),
+    json!({
+      "contract_version": 1,
+      "native_cdp": cfg!(windows),
+      "dom_fallback": true
+    }),
+  );
   Value::Object(map)
 }
 
@@ -793,12 +816,114 @@ fn failed_page_phase(err: &PageExecErr, blank: bool) -> MuseTabPhase {
 fn activity_kind(cmd: &str) -> &'static str {
   match cmd {
     "navigate" | "reload" | "history" => "navigate",
-    "observe" | "readPage" | "readElement" => "read",
+    "observe" | "readPage" | "readElement" | "capture" | "captureScreenshot" | "screenshot" => {
+      "read"
+    }
     "click" | "clickAt" => "click",
     "fill" | "fillAt" | "press" | "select" | "setChecked" => "input",
     "scroll" | "scrollAt" => "scroll",
     "wait" => "wait",
     _ => "interact",
+  }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+#[allow(dead_code)]
+enum NativeCdpInputPlan {
+  ClickAt { x: f64, y: f64 },
+  Hover { x: f64, y: f64 },
+  ScrollAt { x: f64, y: f64, delta_x: f64, delta_y: f64 },
+  Press { key: String },
+}
+
+#[allow(dead_code)]
+fn extract_point_xy(command: &Value) -> Option<(f64, f64)> {
+  let pt = command.get("point")?;
+  let x = pt.get("x").and_then(Value::as_f64)?;
+  let y = pt.get("y").and_then(Value::as_f64)?;
+  if x.is_finite() && y.is_finite() && x >= 0.0 && y >= 0.0 {
+    Some((x, y))
+  } else {
+    None
+  }
+}
+
+#[allow(dead_code)]
+fn extract_native_cdp_input_plan(command: &Value) -> Option<NativeCdpInputPlan> {
+  let kind = command.get("kind").and_then(Value::as_str)?;
+  match kind {
+    "clickAt" => {
+      let (x, y) = extract_point_xy(command)?;
+      Some(NativeCdpInputPlan::ClickAt { x, y })
+    }
+    "hover" => {
+      let (x, y) = extract_point_xy(command)?;
+      Some(NativeCdpInputPlan::Hover { x, y })
+    }
+    "scrollAt" => {
+      let (x, y) = extract_point_xy(command)?;
+      let delta_x = command
+        .get("deltaX")
+        .or_else(|| command.get("delta").and_then(|d| d.get("x")))
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite())
+        .unwrap_or(0.0);
+      let delta_y = command
+        .get("deltaY")
+        .or_else(|| command.get("delta").and_then(|d| d.get("y")))
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite())
+        .unwrap_or(0.0);
+      if delta_x == 0.0 && delta_y == 0.0 {
+        return None;
+      }
+      Some(NativeCdpInputPlan::ScrollAt {
+        x,
+        y,
+        delta_x,
+        delta_y,
+      })
+    }
+    "press" => {
+      if command.get("target").is_some_and(|t| !t.is_null()) {
+        return None;
+      }
+      let key = command
+        .get("key")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+      Some(NativeCdpInputPlan::Press {
+        key: key.to_string(),
+      })
+    }
+    _ => None,
+  }
+}
+
+fn wants_observation_screenshot(command: &Value, observe_after: &Value) -> bool {
+  let truthy = |obj: &Value, key: &str| obj.get(key).and_then(Value::as_bool) == Some(true);
+  truthy(command, "includeScreenshot")
+    || truthy(command, "screenshot")
+    || truthy(observe_after, "includeScreenshot")
+    || truthy(observe_after, "screenshot")
+}
+
+fn annotate_action_receipt(receipt: &mut Value, cmd_kind: &str, is_trusted: bool, input_mode: &str) {
+  if !matches!(
+    cmd_kind,
+    "click" | "clickAt" | "hover" | "fill" | "fillAt" | "press" | "select" | "setChecked" | "scroll" | "scrollAt"
+  ) {
+    return;
+  }
+  if let Some(obj) = receipt.as_object_mut() {
+    obj.insert(
+      "inputParity".to_string(),
+      json!({
+        "isTrusted": is_trusted,
+        "inputMode": input_mode
+      }),
+    );
   }
 }
 
@@ -2159,10 +2284,9 @@ async fn handle_page_command(
     return endpoint_error_payload(request_id, "invalid_page_command", false);
   };
   let cmd_kind = command.get("kind").and_then(|v| v.as_str()).unwrap_or("");
-  if cmd_kind == "capture" {
-    return endpoint_error_payload(request_id, "unsupported_operation", false);
-  }
-  if method == "page.observe" && cmd_kind != "observe" {
+  if method == "page.observe"
+    && !matches!(cmd_kind, "observe" | "capture" | "captureScreenshot" | "screenshot")
+  {
     return endpoint_error_payload(request_id, "invalid_page_command", false);
   }
   let task_ref = req_params.get("task").cloned().unwrap_or(Value::Null);
@@ -2202,7 +2326,7 @@ async fn handle_page_command(
     return endpoint_error_payload(request_id, "page_unavailable", false);
   };
 
-  let (app, mgr, target, task, runtime_id, generation, caller, blocked_rules, trace_dir) = {
+  let (app, mgr, target, task, runtime_id, generation, caller, account_uuid, blocked_rules, trace_dir) = {
     let st = state_arc.lock().await;
     if st.is_ambiguous_op(binding_id, &op_id) {
       return endpoint_error_payload(request_id, "ambiguous_mutation", true);
@@ -2269,6 +2393,7 @@ async fn handle_page_command(
       st.runtime_id.clone(),
       st.generation,
       st.caller_key.clone(),
+      st._account_uuid.clone(),
       st.blocked_rules.clone(),
       st.trace_dir.clone(),
     )
@@ -2318,6 +2443,56 @@ async fn handle_page_command(
     return wrap_rejected_report(
       state_arc, request_id, &op_id, &page_lifecycle_ref, &task_ref, "unavailable",
     ).await;
+  }
+  // Human Takeover & Resume gate: block mutating commands while user has taken over,
+  // and enforce a fresh visual snapshot before the first mutation after resume.
+  if is_mutating_page_command(cmd_kind) {
+    if SessionManager::is_muse_browser_takeover_paused(&account_uuid) {
+      SessionManager::record_muse_browser_step(
+        &account_uuid,
+        &format!("已暂停自动操作（用户接管中）：{}", activity_kind(cmd_kind)),
+      );
+      return wrap_rejected_report(
+        state_arc,
+        request_id,
+        &op_id,
+        &page_lifecycle_ref,
+        &task_ref,
+        "user_takeover_paused",
+      )
+      .await;
+    }
+    if SessionManager::muse_browser_needs_fresh_observe(&account_uuid) {
+      match capture_builtin_browser_snapshot(&wv).await {
+        Ok(fresh_snap) => {
+          SessionManager::mark_muse_browser_fresh_observe_done(&account_uuid);
+          let shot_hint = if fresh_snap.screenshot_base64.is_some() {
+            "含截图"
+          } else {
+            "仅DOM"
+          };
+          SessionManager::record_muse_browser_step(
+            &account_uuid,
+            &format!("交还恢复：已完成最新页面核验（{shot_hint}）"),
+          );
+        }
+        Err(_) => {
+          SessionManager::record_muse_browser_step(
+            &account_uuid,
+            "交还恢复核验失败，已阻止过时操作",
+          );
+          return wrap_rejected_report(
+            state_arc,
+            request_id,
+            &op_id,
+            &page_lifecycle_ref,
+            &task_ref,
+            "unavailable",
+          )
+          .await;
+        }
+      }
+    }
   }
   let activity = mgr.begin_muse_tab_action(
     &app, &caller, &target.tab_id, &target.tab_label, activity_kind(cmd_kind),
@@ -2477,39 +2652,171 @@ async fn handle_page_command(
       }
     }
 
-    _ => {
-      let env = page_driver_envelope(command, &observe_after, target.doc_id.as_deref());
-      match run_page_driver_json(&wv, &env, remaining().min(12000)).await {
-        Ok(mut v) if confirmed_document(&v, None) => {
+    "capture" | "captureScreenshot" | "screenshot" => {
+      let (doc_opt, shot_opt) = tokio::join!(
+        read_ready_document(&wv, None, &observe_after, remaining().min(2500), target.ready),
+        capture_webview_screenshot_base64(&wv)
+      );
+      match (doc_opt, shot_opt) {
+        (Some(mut doc), Some((b64, mime))) => {
+          let doc_id = doc["document"].as_str().unwrap_or_default().to_owned();
+          let metadata = doc["metadata"].take();
+          let bytes_approx = (b64.len() / 4) * 3;
           Ok(PageExecOk {
-            receipt: v.get_mut("receipt").map(Value::take).unwrap_or_default(),
-            observation: v.get_mut("observation").filter(|o| o.is_object()).map(Value::take),
-            doc_id: v["document"].as_str().unwrap_or_default().to_owned(),
-            metadata: v["metadata"].take(),
+            receipt: json!({
+              "kind": "capture",
+              "mimeType": mime,
+              "data": b64,
+              "encoding": "base64",
+              "bytesApprox": bytes_approx,
+              "document": doc_id,
+              "metadata": metadata,
+            }),
+            observation: doc
+              .get_mut("observation")
+              .filter(|o| o.is_object())
+              .map(Value::take),
+            doc_id,
+            metadata,
           })
         }
-        Ok(v) => {
-          let code = v
-            .get("code")
-            .and_then(|s| s.as_str())
-            .unwrap_or("unavailable");
-          let msg = v
-            .get("message")
-            .and_then(|s| s.as_str())
-            .unwrap_or("页面执行被拒绝")
-            .to_string();
-          let ambiguous = v.get("ambiguous").and_then(|b| b.as_bool()).unwrap_or(false);
-          Err(PageExecErr {
-            code: map_driver_failure_code(code),
-            detail: msg,
-            ambiguous,
-          })
-        }
-        Err(err_msg) => Err(PageExecErr {
+        (_, None) => Err(PageExecErr {
           code: "unavailable",
-          detail: err_msg,
-          ambiguous: is_mutating_page_command(cmd_kind),
+          detail: "当前视图暂无法截取屏幕截图".into(),
+          ambiguous: false,
         }),
+        (None, Some(_)) => Err(PageExecErr {
+          code: "unavailable",
+          detail: PAGE_READY_TIMEOUT.into(),
+          ambiguous: false,
+        }),
+      }
+    }
+
+    _ => {
+      #[cfg(windows)]
+      let cdp_outcome: Option<PageExecResult> = if let Some(plan) = extract_native_cdp_input_plan(command) {
+        let dispatched = match plan {
+          NativeCdpInputPlan::ClickAt { x, y } => cdp_click_at(&wv, x, y).await,
+          NativeCdpInputPlan::Hover { x, y } => cdp_hover_at(&wv, x, y).await,
+          NativeCdpInputPlan::ScrollAt {
+            x,
+            y,
+            delta_x,
+            delta_y,
+          } => cdp_scroll_at(&wv, x, y, delta_x, delta_y).await,
+          NativeCdpInputPlan::Press { ref key } => cdp_press_key(&wv, key).await,
+        };
+        if dispatched.is_ok() {
+          tokio::time::sleep(Duration::from_millis(60)).await;
+          if let Some(mut v) =
+            read_ready_document(&wv, None, &observe_after, remaining().min(3000), target.ready)
+              .await
+          {
+            let doc_id = v["document"].as_str().unwrap_or_default().to_owned();
+            let metadata = v["metadata"].take();
+            let mut receipt = json!({
+              "kind": cmd_kind,
+              "document": doc_id,
+            });
+            annotate_action_receipt(&mut receipt, cmd_kind, true, "cdp");
+            let mut obs = v
+              .get_mut("observation")
+              .filter(|o| o.is_object())
+              .map(Value::take);
+            if wants_observation_screenshot(command, &observe_after) {
+              if let (Some(Value::Object(obs_map)), Some((b64, mime))) =
+                (obs.as_mut(), capture_webview_screenshot_base64(&wv).await)
+              {
+                obs_map.insert(
+                  "screenshot".to_string(),
+                  json!({
+                    "mimeType": mime,
+                    "data": b64,
+                    "encoding": "base64"
+                  }),
+                );
+              }
+            }
+            Some(Ok(PageExecOk {
+              receipt,
+              observation: obs,
+              doc_id,
+              metadata,
+            }))
+          } else {
+            // CDP already dispatched the input; never replay via DOM fallback.
+            Some(Err(PageExecErr {
+              code: "unavailable",
+              detail: PAGE_READY_TIMEOUT.into(),
+              ambiguous: is_mutating_page_command(cmd_kind),
+            }))
+          }
+        } else {
+          None
+        }
+      } else {
+        None
+      };
+      #[cfg(not(windows))]
+      let cdp_outcome: Option<PageExecResult> = None;
+
+      if let Some(res) = cdp_outcome {
+        res
+      } else {
+        let env = page_driver_envelope(command, &observe_after, target.doc_id.as_deref());
+        match run_page_driver_json(&wv, &env, remaining().min(12000)).await {
+          Ok(mut v) if confirmed_document(&v, None) => {
+            let mut receipt = v.get_mut("receipt").map(Value::take).unwrap_or_default();
+            annotate_action_receipt(&mut receipt, cmd_kind, false, "dom_fallback");
+            let mut obs = v
+              .get_mut("observation")
+              .filter(|o| o.is_object())
+              .map(Value::take);
+            if wants_observation_screenshot(command, &observe_after) {
+              if let (Some(Value::Object(obs_map)), Some((b64, mime))) =
+                (obs.as_mut(), capture_webview_screenshot_base64(&wv).await)
+              {
+                obs_map.insert(
+                  "screenshot".to_string(),
+                  json!({
+                    "mimeType": mime,
+                    "data": b64,
+                    "encoding": "base64"
+                  }),
+                );
+              }
+            }
+            Ok(PageExecOk {
+              receipt,
+              observation: obs,
+              doc_id: v["document"].as_str().unwrap_or_default().to_owned(),
+              metadata: v["metadata"].take(),
+            })
+          }
+          Ok(v) => {
+            let code = v
+              .get("code")
+              .and_then(|s| s.as_str())
+              .unwrap_or("unavailable");
+            let msg = v
+              .get("message")
+              .and_then(|s| s.as_str())
+              .unwrap_or("页面执行被拒绝")
+              .to_string();
+            let ambiguous = v.get("ambiguous").and_then(|b| b.as_bool()).unwrap_or(false);
+            Err(PageExecErr {
+              code: map_driver_failure_code(code),
+              detail: msg,
+              ambiguous,
+            })
+          }
+          Err(err_msg) => Err(PageExecErr {
+            code: "unavailable",
+            detail: err_msg,
+            ambiguous: is_mutating_page_command(cmd_kind),
+          }),
+        }
       }
     }
   };
@@ -2563,6 +2870,16 @@ async fn handle_page_command(
         metadata["title"].as_str().unwrap_or_default(),
       );
       mgr.finish_muse_tab_action(&app, &target.tab_id, activity, receipt_phase(&metadata)).await;
+      let parity_tag = receipt
+        .get("inputParity")
+        .and_then(|p| p.get("inputMode"))
+        .and_then(Value::as_str)
+        .map(|m| format!(" ({m})"))
+        .unwrap_or_default();
+      SessionManager::record_muse_browser_step(
+        &account_uuid,
+        &format!("执行 {} 完成{}", activity_kind(cmd_kind), parity_tag),
+      );
       let effect_str = if is_mutating_page_command(cmd_kind) {
         "completed"
       } else {
@@ -2944,8 +3261,13 @@ pub(crate) fn spawn_native_muse_bridge_for_account(
 
       let mut conn = match MuseExtensionNoiseConn::connect(proxy_url.as_ref(), &cookie_header).await
       {
-        MuseExtensionConnectOutcome::Connected(c) => c,
+        MuseExtensionConnectOutcome::Connected(c) => {
+          SessionManager::record_muse_connect_diagnostic(&account_uuid, None, None);
+          c
+        }
         MuseExtensionConnectOutcome::NeedsAuth(msg) => {
+          let diag = classify_muse_connect_error(&msg);
+          SessionManager::record_muse_connect_diagnostic(&account_uuid, Some(diag), None);
           session_mgr
             .set_native_muse_connected(&app, &account_uuid, &cancel_rx, false, Some(msg))
             .await;
@@ -2956,6 +3278,8 @@ pub(crate) fn spawn_native_muse_bridge_for_account(
           continue;
         }
         MuseExtensionConnectOutcome::Failed(msg) => {
+          let diag = classify_muse_connect_error(&msg);
+          SessionManager::record_muse_connect_diagnostic(&account_uuid, Some(diag), None);
           session_mgr
             .set_native_muse_connected(&app, &account_uuid, &cancel_rx, false, Some(msg))
             .await;
@@ -3711,5 +4035,77 @@ mod tests {
     assert!(ambig.get("bind-1").is_some_and(|s| s.contains("op-mut")));
     ambig.remove("bind-1");
     assert!(!ambig.contains_key("bind-1"));
+  }
+
+  #[test]
+  fn parity_capabilities_cdp_plans_and_receipt_annotations_work() {
+    let inv = host_inventory_and_caps();
+    assert_eq!(inv["visual_capture"]["contract_version"], 1);
+    assert_eq!(inv["trusted_input"]["contract_version"], 1);
+    assert_eq!(inv["trusted_input"]["dom_fallback"], true);
+    assert_eq!(activity_kind("capture"), "read");
+    assert_eq!(activity_kind("captureScreenshot"), "read");
+
+    assert_eq!(
+      extract_native_cdp_input_plan(&json!({"kind": "clickAt", "point": {"x": 120.5, "y": 42.0}})),
+      Some(NativeCdpInputPlan::ClickAt { x: 120.5, y: 42.0 })
+    );
+    assert_eq!(
+      extract_native_cdp_input_plan(&json!({"kind": "hover", "point": {"x": 10, "y": 20}})),
+      Some(NativeCdpInputPlan::Hover { x: 10.0, y: 20.0 })
+    );
+    assert_eq!(
+      extract_native_cdp_input_plan(&json!({
+        "kind": "scrollAt",
+        "point": {"x": 300, "y": 400},
+        "deltaY": 240
+      })),
+      Some(NativeCdpInputPlan::ScrollAt {
+        x: 300.0,
+        y: 400.0,
+        delta_x: 0.0,
+        delta_y: 240.0
+      })
+    );
+    assert_eq!(
+      extract_native_cdp_input_plan(&json!({"kind": "press", "key": "Enter"})),
+      Some(NativeCdpInputPlan::Press {
+        key: "Enter".into()
+      })
+    );
+    // Element-targeted press must fall through to DOM driver for staleRef validation.
+    assert!(extract_native_cdp_input_plan(&json!({
+      "kind": "press",
+      "target": {"kind": "element", "element": {"ref": "el_1"}},
+      "key": "Enter"
+    }))
+    .is_none());
+    // Negative coordinates are rejected.
+    assert!(
+      extract_native_cdp_input_plan(&json!({"kind": "clickAt", "point": {"x": -5, "y": 10}}))
+        .is_none()
+    );
+
+    assert!(wants_observation_screenshot(
+      &json!({"kind": "observe", "includeScreenshot": true}),
+      &Value::Null
+    ));
+    assert!(wants_observation_screenshot(
+      &json!({"kind": "click"}),
+      &json!({"scope": "viewport", "screenshot": true})
+    ));
+    assert!(!wants_observation_screenshot(
+      &json!({"kind": "observe"}),
+      &Value::Null
+    ));
+
+    let mut rcpt = json!({"kind": "clicked"});
+    annotate_action_receipt(&mut rcpt, "clickAt", true, "cdp");
+    assert_eq!(rcpt["inputParity"]["isTrusted"], true);
+    assert_eq!(rcpt["inputParity"]["inputMode"], "cdp");
+
+    let mut obs_rcpt = json!({"kind": "observed"});
+    annotate_action_receipt(&mut obs_rcpt, "observe", false, "dom_fallback");
+    assert!(obs_rcpt.get("inputParity").is_none());
   }
 }

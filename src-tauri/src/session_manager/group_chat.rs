@@ -643,6 +643,8 @@ impl SessionManager {
     app: &AppHandle,
     name: String,
     members: Vec<AccountKey>,
+    mcp_server_ids: Option<Vec<String>>,
+    mcp_allowed_tools: Option<Vec<String>>,
   ) -> Result<ManagerSnapshot, String> {
     let clean_name = name.trim();
     if clean_name.is_empty() {
@@ -651,6 +653,20 @@ impl SessionManager {
     if clean_name.chars().count() > 32 {
       return Err("群聊名称不能超过 32 个字".to_string());
     }
+    let clean_mcp_servers: Vec<String> = mcp_server_ids
+      .unwrap_or_default()
+      .into_iter()
+      .map(|s| s.trim().to_string())
+      .filter(|s| !s.is_empty())
+      .take(32)
+      .collect();
+    let clean_mcp_tools: Vec<String> = mcp_allowed_tools
+      .unwrap_or_default()
+      .into_iter()
+      .map(|s| s.trim().to_string())
+      .filter(|s| !s.is_empty())
+      .take(128)
+      .collect();
 
     let next_seq = self.current_seq.fetch_add(1, Ordering::SeqCst) + 1;
     let (snap, final_name) = {
@@ -669,6 +685,8 @@ impl SessionManager {
         max_relay_hops: 2,
         commander: None,
         thread_bindings: Vec::new(),
+        mcp_server_ids: clean_mcp_servers,
+        mcp_allowed_tools: clean_mcp_tools,
       };
       let new_id = record.id.clone();
       let group_payload = Self::group_metadata_event_payload(&record);
@@ -709,6 +727,8 @@ impl SessionManager {
     group_id: String,
     name: String,
     members: Vec<AccountKey>,
+    mcp_server_ids: Option<Vec<String>>,
+    mcp_allowed_tools: Option<Vec<String>>,
   ) -> Result<ManagerSnapshot, String> {
     let clean_name = name.trim();
     if clean_name.is_empty() {
@@ -717,6 +737,22 @@ impl SessionManager {
     if clean_name.chars().count() > 32 {
       return Err("群聊名称不能超过 32 个字".to_string());
     }
+    let next_mcp_servers: Option<Vec<String>> = mcp_server_ids.map(|list| {
+      list
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .take(32)
+        .collect()
+    });
+    let next_mcp_tools: Option<Vec<String>> = mcp_allowed_tools.map(|list| {
+      list
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .take(128)
+        .collect()
+    });
 
     let (snap, active_name) = {
       let mut locked = self.inner.lock().await;
@@ -734,8 +770,16 @@ impl SessionManager {
       let prev_roles = locked.store.group_chats[idx].member_roles.clone();
       let prev_bindings = locked.store.group_chats[idx].thread_bindings.clone();
       let prev_commander = locked.store.group_chats[idx].commander.clone();
+      let prev_mcp_servers = locked.store.group_chats[idx].mcp_server_ids.clone();
+      let prev_mcp_tools = locked.store.group_chats[idx].mcp_allowed_tools.clone();
       locked.store.group_chats[idx].name = clean_name.to_string();
       locked.store.group_chats[idx].members = valid_members.clone();
+      if let Some(servers) = next_mcp_servers {
+        locked.store.group_chats[idx].mcp_server_ids = servers;
+      }
+      if let Some(tools) = next_mcp_tools {
+        locked.store.group_chats[idx].mcp_allowed_tools = tools;
+      }
       locked.store.group_chats[idx]
         .member_roles
         .retain(|mr| valid_members.contains(&mr.member));
@@ -759,6 +803,8 @@ impl SessionManager {
           g.member_roles = prev_roles;
           g.thread_bindings = prev_bindings;
           g.commander = prev_commander;
+          g.mcp_server_ids = prev_mcp_servers;
+          g.mcp_allowed_tools = prev_mcp_tools;
         }
         return Err(err);
       }
@@ -5607,16 +5653,94 @@ impl SessionManager {
           .iter()
           .map(|(att, _)| att.clone())
           .collect();
-        group_transport::execute_openai_api_turn_with_attachments(
-          agent,
-          &system_section,
-          &user_section,
-          &uploads_only,
-          |partial| {
-            let _ = prog_tx.send(partial);
-          },
-        )
-        .await
+        let (group_name_for_mcp, grp_mcp_servers, grp_mcp_tools) = {
+          let locked = self.inner.lock().await;
+          locked
+            .store
+            .group_chats
+            .iter()
+            .find(|g| g.id == group_id)
+            .map(|g| {
+              (
+                g.name.clone(),
+                g.mcp_server_ids.clone(),
+                g.mcp_allowed_tools.clone(),
+              )
+            })
+            .unwrap_or_default()
+        };
+        if uploads_only.is_empty() && !grp_mcp_servers.is_empty() {
+          let (tool_defs, tool_routes) = self
+            .collect_mcp_openai_tools_for_ids(&grp_mcp_servers, &grp_mcp_tools, false)
+            .await;
+          if !tool_defs.is_empty() {
+            let routes = Arc::new(tool_routes);
+            let mgr_tool = Arc::clone(self);
+            let app_tool = app.clone();
+            let requester = format!("群聊 · {group_name_for_mcp}");
+            group_transport::execute_openai_api_turn_with_tools(
+              agent,
+              &system_section,
+              &user_section,
+              &tool_defs,
+              |partial| {
+                let _ = prog_tx.send(partial);
+              },
+              move |fn_name, args| {
+                let routes = Arc::clone(&routes);
+                let mgr_tool = Arc::clone(&mgr_tool);
+                let app_tool = app_tool.clone();
+                let requester = requester.clone();
+                async move {
+                  let Some((server, tool)) = routes.get(&fn_name) else {
+                    return Err(format!("未找到工具 {fn_name}"));
+                  };
+                  if tool.is_write_like && server.require_approval_for_writes {
+                    let args_str = serde_json::to_string(&args).unwrap_or_else(|_| "{}".to_string());
+                    mgr_tool
+                      .request_mcp_tool_approval(
+                        &app_tool,
+                        server,
+                        &tool.name,
+                        &args_str,
+                        Some(&requester),
+                      )
+                      .await?;
+                  }
+                  let res = crate::mcp_client::call_tool_on_server(server, &tool.name, args).await?;
+                  if res.is_error {
+                    Err(res.content)
+                  } else {
+                    Ok(res.content)
+                  }
+                }
+              },
+            )
+            .await
+          } else {
+            group_transport::execute_openai_api_turn_with_attachments(
+              agent,
+              &system_section,
+              &user_section,
+              &uploads_only,
+              |partial| {
+                let _ = prog_tx.send(partial);
+              },
+            )
+            .await
+          }
+        } else {
+          group_transport::execute_openai_api_turn_with_attachments(
+            agent,
+            &system_section,
+            &user_section,
+            &uploads_only,
+            |partial| {
+              let _ = prog_tx.send(partial);
+            },
+          )
+          .await
+        }
       }
       ExternalAgentKind::LocalCli => {
         #[cfg(desktop)]
@@ -7716,6 +7840,8 @@ mod group_cancel_tests {
       max_relay_hops: 2,
       commander: None,
       thread_bindings: Vec::new(),
+      mcp_server_ids: Vec::new(),
+      mcp_allowed_tools: Vec::new(),
     }
   }
 

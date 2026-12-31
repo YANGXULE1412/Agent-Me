@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-build-muse-handoff-pack"
+description = "Enables the build_muse_handoff_pack command without any pre-configured scope."
+commands.allow = ["build_muse_handoff_pack"]
+
+[[permission]]
+identifier = "deny-build-muse-handoff-pack"
+description = "Denies the build_muse_handoff_pack command without any pre-configured scope."
+commands.deny = ["build_muse_handoff_pack"]

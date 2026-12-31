@@ -2629,6 +2629,8 @@ impl SessionManager {
           prev_excerpt: None,
           notify_im_channels: notify_im,
           created_at_ms: now_ms(),
+          mcp_server_ids: Vec::new(),
+          mcp_allowed_tools: Vec::new(),
         });
       let save_rev = self.bump_store_disk_revision();
       self.mark_store_dirty();

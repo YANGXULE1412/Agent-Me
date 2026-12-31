@@ -263,6 +263,9 @@ export interface PromptTemplate {
   shortcut: string;
   title: string;
   content: string;
+  tags?: string[];
+  personaPrompt?: string | null;
+  updatedAtMs?: number;
 }
 
 export interface CustomProviderRecord {
@@ -287,6 +290,23 @@ export interface RelayProxyConfig {
   nodeId?: string | null;
   manualUrl?: string | null;
   bypassTun?: boolean;
+}
+
+export type MuseApprovalMode = "manual" | "smartSafe" | "approveAll";
+
+export interface MuseApprovalLogEntry {
+  timestampMs: number;
+  accountUuid: string;
+  accountLabel: string;
+  actionSummary: string;
+  decision: string;
+  mode: MuseApprovalMode;
+  autoApproved: boolean;
+}
+
+export interface MuseApprovalStateResponse {
+  mode: MuseApprovalMode;
+  log: MuseApprovalLogEntry[];
 }
 
 export interface AppSettings {
@@ -318,6 +338,10 @@ export interface AppSettings {
   builtinBrowserBookmarks?: BuiltinBrowserBookmark[];
   museBrowserPlugin?: MuseBrowserPluginConfig;
   maskAccountEmail?: boolean;
+  autoQuotaRelayEnabled?: boolean;
+  quickAskShortcut?: string;
+  floatingBallEnabled?: boolean;
+  museApprovalMode?: MuseApprovalMode;
 }
 
 export interface AiReplyNotificationPayload {
@@ -638,6 +662,8 @@ export interface GroupChatRecord {
   maxRelayHops?: number;
   commander?: AccountKey | null;
   threadBindings?: GroupThreadBinding[];
+  mcpServerIds?: string[];
+  mcpAllowedTools?: string[];
 }
 
 export interface NoteRecord {
@@ -725,6 +751,7 @@ export interface ManagerSnapshot {
   selfHostedSyncStatus?: SelfHostedSyncStatus;
   keepReadyStatuses?: AccountKeepReadyStatus[];
   activeRoutes?: AccountActiveRoute[];
+  mcpClientServers?: McpClientServerRecord[];
 }
 
 export type ScheduledTaskSchedule =
@@ -750,6 +777,8 @@ export interface ScheduledTaskRecord {
   lastExcerpt?: string | null;
   prevExcerpt?: string | null;
   notifyImChannels?: boolean;
+  mcpServerIds?: string[];
+  mcpAllowedTools?: string[];
   createdAtMs: number;
 }
 
@@ -949,4 +978,55 @@ export interface DesktopMemorySummary {
   keepReadyCount: number;
   activeSidecarListeners: number;
   releasedCount: number;
+}
+
+export interface McpGrantScopes {
+  allowQuota: boolean;
+  allowNotesRead: boolean;
+  allowNotesWrite: boolean;
+  allowGroupAsk: boolean;
+}
+
+export type McpClientTransport = "stdio" | "http";
+
+export interface McpClientServerRecord {
+  id: string;
+  name: string;
+  enabled: boolean;
+  transport: McpClientTransport;
+  command: string;
+  args: string[];
+  env: Record<string, string>;
+  url: string;
+  headers: Record<string, string>;
+  allowedTools: string[];
+  requireApprovalForWrites: boolean;
+  createdAtMs: number;
+}
+
+export interface McpToolInfo {
+  serverId: string;
+  serverName: string;
+  name: string;
+  description: string;
+  inputSchema: unknown;
+  isWriteLike: boolean;
+}
+
+export interface McpToolApprovalItem {
+  id: string;
+  serverId: string;
+  serverName: string;
+  toolName: string;
+  argumentsJson: string;
+  requestedBy?: string | null;
+  createdAtMs: number;
+  status?: "pending" | "approved" | "denied";
+}
+
+export interface SharedIncomingPayload {
+  text: string;
+  url?: string | null;
+  title?: string | null;
+  receivedAtMs: number;
 }

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-extract-muse-artifacts"
+description = "Enables the extract_muse_artifacts command without any pre-configured scope."
+commands.allow = ["extract_muse_artifacts"]
+
+[[permission]]
+identifier = "deny-extract-muse-artifacts"
+description = "Denies the extract_muse_artifacts command without any pre-configured scope."
+commands.deny = ["extract_muse_artifacts"]

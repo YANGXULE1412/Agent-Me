@@ -1,6 +1,6 @@
 export type AppLanguage = "zh-CN" | "en";
 
-const LANGUAGE_STORAGE_KEY = "maam_language";
+export const LANGUAGE_STORAGE_KEY = "maam_language";
 
 type BackendPatternRule = readonly [RegExp, (...args: string[]) => string];
 
@@ -51,9 +51,6 @@ function loadLanguage(): AppLanguage {
       if (saved === "zh-CN" || saved === "en") return saved;
     }
   } catch {
-  }
-  if (typeof navigator !== "undefined" && typeof navigator.language === "string") {
-    return /^zh(?:-|$)/i.test(navigator.language) ? "zh-CN" : "en";
   }
   return "zh-CN";
 }

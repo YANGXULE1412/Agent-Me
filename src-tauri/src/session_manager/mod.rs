@@ -25,15 +25,13 @@ use crate::storage::{
   AuthState, ChatHistory, CloudSyncProvider, ConflictItem, CueDirectChatRecord, CustomProviderRecord,
   DirectApprovalRequest, DirectChatTopic, ExternalAgentKind, ExternalAgentRecord, GroupChatRecord,
   GroupMediaAttachment, GroupMemberRole, GroupReplyStatus, GroupSharedSkill, GroupWorkflowMode,
-  NoteRecord, PromptTemplate, ProxyPool, QuotaDetail, SubscriptionNode,
+  McpClientServerRecord, NoteRecord, PromptTemplate, ProxyPool, QuotaDetail, SubscriptionNode,
   CUSTOM_REPLY_SOUND_FILE_SENTINEL,
 };
 use serde::Serialize;
-#[cfg(desktop)]
-use std::collections::VecDeque;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 #[cfg(desktop)]
 use tauri::Manager;
@@ -157,6 +155,103 @@ pub struct AccountPageError {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct McpToolApprovalItem {
+  pub id: String,
+  pub server_id: String,
+  pub server_name: String,
+  pub tool_name: String,
+  pub arguments_json: String,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub requested_by: Option<String>,
+  pub created_at_ms: u64,
+  pub status: String,
+}
+
+struct PendingMcpToolApproval {
+  item: McpToolApprovalItem,
+  tx: tokio::sync::oneshot::Sender<bool>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NoteExportResponse {
+  pub filename: String,
+  pub content: String,
+  pub mime: String,
+  pub mime_type: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MuseApprovalStateResponse {
+  pub mode: crate::protocol_muse::MuseApprovalMode,
+  pub log: Vec<crate::protocol_muse::MuseApprovalLogEntry>,
+}
+
+const MUSE_APPROVAL_MODE_MANUAL: u8 = 0;
+const MUSE_APPROVAL_MODE_SMART_SAFE: u8 = 1;
+const MUSE_APPROVAL_MODE_APPROVE_ALL: u8 = 2;
+const MUSE_APPROVAL_LOG_CAPACITY: usize = 100;
+const MUSE_HOT_ACTIVITY_TTL_MS: u64 = 30 * 60 * 1000;
+
+pub(crate) fn parse_muse_approval_mode(
+  raw: &str,
+) -> Option<crate::protocol_muse::MuseApprovalMode> {
+  match raw.trim().to_ascii_lowercase().as_str() {
+    "manual" => Some(crate::protocol_muse::MuseApprovalMode::Manual),
+    "smartsafe" | "smart_safe" | "smart-safe" => {
+      Some(crate::protocol_muse::MuseApprovalMode::SmartSafe)
+    }
+    "approveall" | "approve_all" | "approve-all" | "all" => {
+      Some(crate::protocol_muse::MuseApprovalMode::ApproveAll)
+    }
+    _ => None,
+  }
+}
+
+pub(crate) fn muse_approval_mode_str(
+  mode: crate::protocol_muse::MuseApprovalMode,
+) -> &'static str {
+  match mode {
+    crate::protocol_muse::MuseApprovalMode::Manual => "manual",
+    crate::protocol_muse::MuseApprovalMode::SmartSafe => "smartSafe",
+    crate::protocol_muse::MuseApprovalMode::ApproveAll => "approveAll",
+  }
+}
+
+fn muse_approval_mode_to_u8(mode: crate::protocol_muse::MuseApprovalMode) -> u8 {
+  match mode {
+    crate::protocol_muse::MuseApprovalMode::Manual => MUSE_APPROVAL_MODE_MANUAL,
+    crate::protocol_muse::MuseApprovalMode::SmartSafe => MUSE_APPROVAL_MODE_SMART_SAFE,
+    crate::protocol_muse::MuseApprovalMode::ApproveAll => MUSE_APPROVAL_MODE_APPROVE_ALL,
+  }
+}
+
+fn muse_approval_mode_from_u8(val: u8) -> crate::protocol_muse::MuseApprovalMode {
+  match val {
+    MUSE_APPROVAL_MODE_SMART_SAFE => crate::protocol_muse::MuseApprovalMode::SmartSafe,
+    MUSE_APPROVAL_MODE_APPROVE_ALL => crate::protocol_muse::MuseApprovalMode::ApproveAll,
+    _ => crate::protocol_muse::MuseApprovalMode::Manual,
+  }
+}
+
+pub(crate) fn resolve_effective_muse_approval_mode(
+  settings: &AppSettings,
+) -> crate::protocol_muse::MuseApprovalMode {
+  if let Some(ref raw) = settings.muse_approval_mode {
+    if let Some(mode) = parse_muse_approval_mode(raw) {
+      return mode;
+    }
+  }
+  if settings.auto_approve {
+    crate::protocol_muse::MuseApprovalMode::SmartSafe
+  } else {
+    crate::protocol_muse::MuseApprovalMode::Manual
+  }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ManagerSnapshot {
   pub platform: &'static str,
   pub providers: Vec<ProviderInfo>,
@@ -202,6 +297,8 @@ pub struct ManagerSnapshot {
   pub notes: Vec<NoteRecord>,
   #[serde(default)]
   pub scheduled_tasks: Vec<crate::storage::ScheduledTaskRecord>,
+  #[serde(default)]
+  pub mcp_client_servers: Vec<McpClientServerRecord>,
   #[serde(default)]
   pub self_hosted_sync_status: crate::self_hosted_sync::SelfHostedSyncStatus,
   #[serde(default)]
@@ -1279,6 +1376,9 @@ pub struct SessionManager {
   last_sync_timestamp: AtomicU64,
   minimize_to_tray: AtomicBool,
   auto_approve: AtomicBool,
+  muse_approval_mode: AtomicU8,
+  muse_approval_log: std::sync::Mutex<VecDeque<crate::protocol_muse::MuseApprovalLogEntry>>,
+  chrome_cdp_pool: crate::chrome_cdp::ChromeCdpPool,
   persistent_keep_alive_enabled: AtomicBool,
   ui_zoom_percent: AtomicU16,
   protocol_capture: AtomicBool,
@@ -1355,6 +1455,7 @@ pub struct SessionManager {
   #[cfg(desktop)]
   im_channels: Arc<crate::im_channel::ImChannelRuntime>,
   self_hosted_rt: Arc<crate::self_hosted_sync::SelfHostedRealtimeRuntime>,
+  mcp_pending_approvals: std::sync::Mutex<HashMap<String, PendingMcpToolApproval>>,
   inner: Mutex<InnerState>,
 }
 
@@ -1413,7 +1514,9 @@ impl SessionManager {
     }
     crate::providers::sync_custom_providers(&loaded.store.custom_providers);
     let initial_minimize = loaded.store.settings.minimize_to_tray;
-    let initial_auto_approve = loaded.store.settings.auto_approve;
+    let initial_muse_mode = resolve_effective_muse_approval_mode(&loaded.store.settings);
+    let initial_auto_approve =
+      initial_muse_mode != crate::protocol_muse::MuseApprovalMode::Manual;
     let initial_persistent_keep_alive = loaded.store.settings.persistent_keep_alive_enabled;
     let initial_ui_zoom = normalize_ui_zoom_percent(loaded.store.settings.ui_zoom_percent);
     let initial_provider = loaded
@@ -1444,6 +1547,9 @@ impl SessionManager {
       last_sync_timestamp: AtomicU64::new(0),
       minimize_to_tray: AtomicBool::new(initial_minimize),
       auto_approve: AtomicBool::new(initial_auto_approve),
+      muse_approval_mode: AtomicU8::new(muse_approval_mode_to_u8(initial_muse_mode)),
+      muse_approval_log: std::sync::Mutex::new(VecDeque::with_capacity(MUSE_APPROVAL_LOG_CAPACITY)),
+      chrome_cdp_pool: crate::chrome_cdp::ChromeCdpPool::new(),
       persistent_keep_alive_enabled: AtomicBool::new(initial_persistent_keep_alive),
       ui_zoom_percent: AtomicU16::new(initial_ui_zoom),
       protocol_capture: AtomicBool::new(false),
@@ -1516,6 +1622,7 @@ impl SessionManager {
       #[cfg(desktop)]
       im_channels,
       self_hosted_rt,
+      mcp_pending_approvals: std::sync::Mutex::new(HashMap::new()),
       inner: Mutex::new(InnerState {
         store_path,
         app_data_dir,
@@ -1772,67 +1879,471 @@ impl SessionManager {
     res
   }
 
+  fn current_muse_approval_mode(&self) -> crate::protocol_muse::MuseApprovalMode {
+    muse_approval_mode_from_u8(self.muse_approval_mode.load(Ordering::SeqCst))
+  }
+
+  fn append_muse_approval_log_entries(
+    &self,
+    app: &AppHandle,
+    entries: Vec<crate::protocol_muse::MuseApprovalLogEntry>,
+  ) {
+    if entries.is_empty() {
+      return;
+    }
+    {
+      let mut guard = self
+        .muse_approval_log
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+      for entry in entries {
+        if guard.len() >= MUSE_APPROVAL_LOG_CAPACITY {
+          guard.pop_front();
+        }
+        guard.push_back(entry);
+      }
+    }
+    Self::emit_to_shell(app, "muse-approval-log-updated", self.get_muse_approval_state());
+  }
+
+  pub fn get_muse_approval_state(&self) -> MuseApprovalStateResponse {
+    let log = {
+      let guard = self
+        .muse_approval_log
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+      guard.iter().cloned().collect()
+    };
+    MuseApprovalStateResponse {
+      mode: self.current_muse_approval_mode(),
+      log,
+    }
+  }
+
+  pub async fn set_muse_approval_mode(
+    &self,
+    app: &AppHandle,
+    raw_mode: &str,
+  ) -> Result<MuseApprovalStateResponse, String> {
+    let mode = parse_muse_approval_mode(raw_mode)
+      .ok_or_else(|| "无效的 Muse 审批模式（可选 manual / smartSafe / approveAll）".to_string())?;
+    let mode_str = muse_approval_mode_str(mode).to_string();
+    let auto_flag = mode != crate::protocol_muse::MuseApprovalMode::Manual;
+    let (prev_mode, prev_auto, save_rev, snap, warm_labels) = {
+      let mut locked = self.inner.lock().await;
+      let prev_mode = locked.store.settings.muse_approval_mode.clone();
+      let prev_auto = locked.store.settings.auto_approve;
+      locked.store.settings.muse_approval_mode = Some(mode_str);
+      locked.store.settings.auto_approve = auto_flag;
+      self.mark_store_dirty();
+      let rev = self.bump_store_disk_revision();
+      #[cfg(desktop)]
+      let labels = locked
+        .warm_pool
+        .values()
+        .map(|e| e.webview_label.clone())
+        .collect::<Vec<_>>();
+      #[cfg(not(desktop))]
+      let labels: Vec<String> = Vec::new();
+      (
+        prev_mode,
+        prev_auto,
+        rev,
+        Self::snapshot_from_locked(&locked),
+        labels,
+      )
+    };
+    if let Err(err) = self.persist_store_serialized(save_rev).await {
+      let mut locked = self.inner.lock().await;
+      locked.store.settings.muse_approval_mode = prev_mode;
+      locked.store.settings.auto_approve = prev_auto;
+      return Err(err);
+    }
+    self
+      .muse_approval_mode
+      .store(muse_approval_mode_to_u8(mode), Ordering::SeqCst);
+    self.auto_approve.store(auto_flag, Ordering::SeqCst);
+    #[cfg(desktop)]
+    {
+      let sync_js = format!(
+        "(() => {{ try {{ window.__maamAutoApprove = {}; if (typeof window.__maamSyncAutoApproveWatcher === 'function') window.__maamSyncAutoApproveWatcher(); if (window.__maamAutoApprove && typeof window.__maamScanAutoApprove === 'function') window.__maamScanAutoApprove(); }} catch (_) {{}} }})()",
+        if auto_flag { "true" } else { "false" }
+      );
+      for label in &warm_labels {
+        if let Some(wv) = app.get_webview(label) {
+          let _ = wv.eval(&sync_js);
+        }
+      }
+    }
+    #[cfg(not(desktop))]
+    let _ = warm_labels;
+    self.emit_snapshot(app, &snap);
+    let state = self.get_muse_approval_state();
+    Self::emit_to_shell(app, "muse-approval-log-updated", state.clone());
+    Ok(state)
+  }
+
+  pub fn pause_muse_takeover(&self, account_uuid: &str) -> serde_json::Value {
+    let clean = account_uuid.trim();
+    #[cfg(desktop)]
+    {
+      Self::pause_muse_browser_for_takeover(clean);
+      Self::get_muse_takeover_state_json(clean)
+    }
+    #[cfg(not(desktop))]
+    {
+      let _ = clean;
+      serde_json::json!({
+        "takeoverPaused": false,
+        "needsFreshObserve": false,
+        "recentSteps": [],
+        "lastDiagnostic": null,
+        "activeProxyLabel": null,
+      })
+    }
+  }
+
+  pub fn resume_muse_takeover(&self, account_uuid: &str) -> serde_json::Value {
+    let clean = account_uuid.trim();
+    #[cfg(desktop)]
+    {
+      Self::resume_muse_browser_after_takeover(clean);
+      Self::get_muse_takeover_state_json(clean)
+    }
+    #[cfg(not(desktop))]
+    {
+      let _ = clean;
+      serde_json::json!({
+        "takeoverPaused": false,
+        "needsFreshObserve": false,
+        "recentSteps": [],
+        "lastDiagnostic": null,
+        "activeProxyLabel": null,
+      })
+    }
+  }
+
+  pub fn get_muse_takeover_state(&self, account_uuid: &str) -> serde_json::Value {
+    let clean = account_uuid.trim();
+    #[cfg(desktop)]
+    {
+      Self::get_muse_takeover_state_json(clean)
+    }
+    #[cfg(not(desktop))]
+    {
+      let _ = clean;
+      serde_json::json!({
+        "takeoverPaused": false,
+        "needsFreshObserve": false,
+        "recentSteps": [],
+        "lastDiagnostic": null,
+        "activeProxyLabel": null,
+      })
+    }
+  }
+
+  pub async fn list_account_chrome_profiles(
+    &self,
+  ) -> Vec<crate::chrome_cdp::AccountChromeProfileSummary> {
+    let base_dir = {
+      let locked = self.inner.lock().await;
+      locked.app_data_dir.clone()
+    };
+    self
+      .chrome_cdp_pool
+      .list_account_chrome_profiles(&base_dir)
+      .await
+  }
+
+  pub async fn open_account_chrome_profile(
+    &self,
+    raw_provider: &str,
+    raw_uuid: &str,
+    start_url: Option<&str>,
+  ) -> Result<serde_json::Value, String> {
+    let provider_id =
+      ProviderId::parse(raw_provider).ok_or_else(|| "无效的服务标识".to_string())?;
+    let uuid = normalize_uuid(raw_uuid).ok_or_else(|| "无效的账号 UUID".to_string())?;
+    let (base_dir, proxy_opt, default_url) = {
+      let locked = self.inner.lock().await;
+      let acc = locked
+        .store
+        .accounts
+        .iter()
+        .find(|a| a.provider_id == provider_id && a.uuid == uuid)
+        .ok_or_else(|| "未找到对应的账号".to_string())?;
+      let proxy_url = Self::resolve_account_effective_proxy(&locked.store, acc)?;
+      let entry_url = if provider_id.is_muse() {
+        crate::chrome_cdp::MUSE_OFFICIAL_EXTENSION_URL.to_string()
+      } else {
+        resolve_provider(&provider_id)
+          .map(|spec| spec.info.entry_url)
+          .unwrap_or_else(|| crate::chrome_cdp::MUSE_OFFICIAL_EXTENSION_URL.to_string())
+      };
+      (locked.app_data_dir.clone(), proxy_url, entry_url)
+    };
+
+    let chrome_proxy: Option<String> = match proxy_opt {
+      None => None,
+      Some(url) => {
+        let needs_local_bridge = !url.username().is_empty()
+          || url.password().is_some()
+          || url.scheme().eq_ignore_ascii_case("socks5h");
+        if needs_local_bridge {
+          let bridged = crate::proxy_bridge::resolve_local_http_proxy(&url)?;
+          Some(bridged.to_string().trim_end_matches('/').to_string())
+        } else {
+          Some(url.to_string().trim_end_matches('/').to_string())
+        }
+      }
+    };
+
+    let account_key = format!("{}_{}", provider_id.as_str(), uuid);
+    let target_url = start_url
+      .map(str::trim)
+      .filter(|s| !s.is_empty())
+      .unwrap_or(default_url.as_str());
+
+    let info = self
+      .chrome_cdp_pool
+      .open_account_chrome_profile(
+        &base_dir,
+        &account_key,
+        chrome_proxy.as_deref(),
+        None,
+        Some(target_url),
+      )
+      .await?;
+
+    serde_json::to_value(&info).map_err(|e| format!("序列化 Chrome 会话信息失败: {e}"))
+  }
+
+  pub async fn sync_muse_extension_to_profile(
+    &self,
+    source_uuid: &str,
+    target_uuid: &str,
+  ) -> Result<crate::chrome_cdp::InstalledExtensionInfo, String> {
+    let base_dir = {
+      let locked = self.inner.lock().await;
+      locked.app_data_dir.clone()
+    };
+    let resolve_key = |raw: &str| -> Result<String, String> {
+      let trimmed = raw.trim();
+      if trimmed.is_empty() {
+        return Err("账号标识不能为空".to_string());
+      }
+      if trimmed.contains('_') {
+        return Ok(trimmed.to_string());
+      }
+      let norm = normalize_uuid(trimmed).ok_or_else(|| "无效的账号 UUID".to_string())?;
+      Ok(format!("muse_{norm}"))
+    };
+    let src_key = resolve_key(source_uuid)?;
+    let dst_key = resolve_key(target_uuid)?;
+    let src_dir = crate::chrome_cdp::resolve_account_chrome_profile_dir(&base_dir, &src_key)?;
+    let dst_dir = crate::chrome_cdp::resolve_account_chrome_profile_dir(&base_dir, &dst_key)?;
+
+    tokio::task::spawn_blocking(move || {
+      crate::chrome_cdp::sync_muse_extension_from_template(&src_dir, &dst_dir)
+    })
+    .await
+    .map_err(|e| format!("同步官方 Muse 扩展任务异常: {e}"))?
+  }
+
+  pub fn get_chrome_cdp_traces(&self) -> Vec<crate::chrome_cdp::ChromeActionTraceEntry> {
+    self.chrome_cdp_pool.recent_traces(200)
+  }
+
+  pub async fn search_local_kb(
+    &self,
+    query: &str,
+    top_k: Option<usize>,
+    max_chars: Option<usize>,
+  ) -> String {
+    let clean_query = query.trim();
+    if clean_query.is_empty() {
+      return String::new();
+    }
+    let docs: Vec<crate::local_kb::KbDocumentInput> = {
+      let locked = self.inner.lock().await;
+      locked
+        .store
+        .notes
+        .iter()
+        .map(|n| crate::local_kb::KbDocumentInput {
+          id: n.id.clone(),
+          title: n.title.clone(),
+          source: n
+            .source_label
+            .clone()
+            .unwrap_or_else(|| "本地笔记".to_string()),
+          content: n.content.clone(),
+        })
+        .collect()
+    };
+    if docs.is_empty() {
+      return String::new();
+    }
+    let idx = crate::local_kb::LocalKbIndex::from_documents(
+      &docs,
+      crate::local_kb::ChunkConfig::default(),
+    );
+    idx.build_context_block(
+      clean_query,
+      top_k.unwrap_or(5).clamp(1, 20),
+      max_chars.unwrap_or(3000).clamp(200, 12_000),
+    )
+  }
+
+  pub async fn collect_muse_gallery(&self) -> Vec<crate::muse_superpowers::MuseGalleryItem> {
+    let inputs: Vec<crate::muse_superpowers::MuseGallerySourceInput> = {
+      let locked = self.inner.lock().await;
+      let account_labels: HashMap<(ProviderId, String), String> = locked
+        .store
+        .accounts
+        .iter()
+        .map(|a| {
+          let lbl = a
+            .agent_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(a.alias.as_str())
+            .to_string();
+          ((a.provider_id.clone(), a.uuid.clone()), lbl)
+        })
+        .collect();
+
+      let mut out = Vec::new();
+      for chat in &locked.store.cue_direct_chats {
+        let pid = chat.provider_id.clone().unwrap_or_else(ProviderId::cue);
+        if !pid.is_muse() {
+          continue;
+        }
+        let label = account_labels
+          .get(&(pid.clone(), chat.account_uuid.clone()))
+          .cloned()
+          .unwrap_or_else(|| "Muse".to_string());
+        let mut last_user_prompt = String::new();
+        for msg in &chat.messages {
+          if msg.role == "user" {
+            last_user_prompt = msg.content.clone();
+            continue;
+          }
+          if msg.role != "assistant" {
+            continue;
+          }
+          let media_urls: Vec<String> = msg
+            .media
+            .iter()
+            .map(|m| m.url.trim().to_string())
+            .filter(|u| !u.is_empty())
+            .collect();
+          out.push(crate::muse_superpowers::MuseGallerySourceInput {
+            id: msg.id.clone(),
+            account_uuid: chat.account_uuid.clone(),
+            account_label: label.clone(),
+            prompt_context: last_user_prompt.clone(),
+            content: msg.content.clone(),
+            media_urls,
+            created_at_ms: msg.created_at_ms,
+          });
+        }
+      }
+      for group in &locked.store.group_chats {
+        let mut last_user_prompt = String::new();
+        for msg in &group.messages {
+          if msg.role == "user" {
+            last_user_prompt = msg.content.clone();
+            continue;
+          }
+          let Some(ref sender) = msg.sender else {
+            continue;
+          };
+          if !sender.provider_id.is_muse() {
+            continue;
+          }
+          let label = account_labels
+            .get(&(sender.provider_id.clone(), sender.uuid.clone()))
+            .cloned()
+            .unwrap_or_else(|| msg.sender_name.clone());
+          let media_urls: Vec<String> = msg
+            .media
+            .iter()
+            .map(|m| m.url.trim().to_string())
+            .filter(|u| !u.is_empty())
+            .collect();
+          out.push(crate::muse_superpowers::MuseGallerySourceInput {
+            id: msg.id.clone(),
+            account_uuid: sender.uuid.clone(),
+            account_label: label,
+            prompt_context: last_user_prompt.clone(),
+            content: msg.content.clone(),
+            media_urls,
+            created_at_ms: msg.created_at_ms,
+          });
+        }
+      }
+      out
+    };
+    crate::muse_superpowers::collect_muse_gallery_items(&inputs)
+  }
+
   fn start_webview_auto_approve_watcher(self: &Arc<Self>, app: AppHandle) {
     let mgr = Arc::clone(self);
     tauri::async_runtime::spawn(async move {
+      use futures_util::stream::{self, StreamExt};
+
       let mut triggered_waiting: HashSet<(String, String)> = HashSet::new();
+      let mut last_cold_poll_ms: u64 = 0;
+
       loop {
-        if !mgr.auto_approve.load(Ordering::SeqCst) {
+        let mode = mgr.current_muse_approval_mode();
+        if mode == crate::protocol_muse::MuseApprovalMode::Manual {
           triggered_waiting.clear();
-          tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+          tokio::time::sleep(std::time::Duration::from_secs(3)).await;
           continue;
         }
         if triggered_waiting.len() > 256 {
           triggered_waiting.clear();
         }
         let now = now_ms();
-        let (targets, pending_group_approvals, pending_direct_approvals) = {
+        let run_cold_tier = now.saturating_sub(last_cold_poll_ms) >= 12_000;
+        if run_cold_tier {
+          last_cold_poll_ms = now;
+        }
+
+        let (hot_targets, cold_targets, pending_group_approvals, pending_direct_approvals) = {
           let locked = mgr.inner.lock().await;
-          let mut seen = HashSet::new();
-          let mut out: Vec<(AccountKey, Option<Url>)> = Vec::new();
+          let mut hot_keys: HashSet<AccountKey> = HashSet::new();
           let mut group_ap: Vec<(String, String, String)> = Vec::new();
           let mut direct_ap: Vec<(ProviderId, String, String, String)> = Vec::new();
 
-          let mut push_muse_target = |key: &AccountKey, require_webview: bool| {
-            let base = base_account_key(key);
-            if !base.provider_id.is_muse() || !seen.insert(base.clone()) {
-              return;
-            }
-            #[cfg(desktop)]
-            if require_webview && !locked.warm_pool.contains_key(&base) {
-              return;
-            }
-            if let Some(acc) = locked.store.accounts.iter().find(|a| {
-              a.provider_id == base.provider_id
-                && a.uuid == base.uuid
-                && a.auth_state == AuthState::Authenticated
-            }) {
-              if require_webview && acc.lightweight_chat {
-                return;
-              }
-              let Ok(proxy) = Self::resolve_account_effective_proxy_strict(&locked.store, acc) else {
-                return;
-              };
-              out.push((base, proxy));
-            }
-          };
-
-          #[cfg(mobile)]
           if let Some(ref slot) = locked.active_slot {
-            if slot.view_instance_id > 0 {
-              push_muse_target(&slot.account_key, true);
+            let base = base_account_key(&slot.account_key);
+            if base.provider_id.is_muse() {
+              hot_keys.insert(base);
             }
           }
           #[cfg(desktop)]
           for k in locked.in_flight_group_members.keys() {
-            push_muse_target(k, true);
+            let base = base_account_key(k);
+            if base.provider_id.is_muse() {
+              hot_keys.insert(base);
+            }
           }
           for k in locked.in_flight_protocol_muse.keys() {
-            push_muse_target(k, false);
+            let base = base_account_key(k);
+            if base.provider_id.is_muse() {
+              hot_keys.insert(base);
+            }
           }
           for (k, ts) in &locked.recent_muse_activity_ms {
-            if now.saturating_sub(*ts) <= 180_000 {
-              push_muse_target(k, false);
+            if now.saturating_sub(*ts) <= MUSE_HOT_ACTIVITY_TTL_MS {
+              let base = base_account_key(k);
+              if base.provider_id.is_muse() {
+                hot_keys.insert(base);
+              }
             }
           }
           for g in &locked.store.group_chats {
@@ -1840,17 +2351,23 @@ impl SessionManager {
               if m.status != GroupReplyStatus::WaitingApproval {
                 continue;
               }
-              let (Some(sender_key), Some(ap)) = (m.sender.as_ref(), m.pending_approval.as_ref()) else {
+              let (Some(sender_key), Some(ap)) = (m.sender.as_ref(), m.pending_approval.as_ref())
+              else {
                 continue;
               };
               if sender_key.provider_id.is_muse() {
-                push_muse_target(sender_key, false);
+                hot_keys.insert(base_account_key(sender_key));
               }
-              if sender_key.provider_id.is_muse() || sender_key.provider_id.is_hark() {
-                if let Some(decision) = pick_protocol_auto_approve_decision(&sender_key.provider_id, ap) {
-                  if triggered_waiting.insert((m.id.clone(), ap.approval_id.clone())) {
-                    group_ap.push((g.id.clone(), m.id.clone(), decision));
-                  }
+              let decision_opt = if sender_key.provider_id.is_muse() {
+                crate::protocol_muse::pick_muse_approval_decision_with_mode(mode, ap)
+              } else if sender_key.provider_id.is_hark() {
+                pick_protocol_auto_approve_decision(&sender_key.provider_id, ap)
+              } else {
+                None
+              };
+              if let Some(decision) = decision_opt {
+                if triggered_waiting.insert((m.id.clone(), ap.approval_id.clone())) {
+                  group_ap.push((g.id.clone(), m.id.clone(), decision));
                 }
               }
             }
@@ -1869,18 +2386,50 @@ impl SessionManager {
                 uuid: c.account_uuid.clone(),
               };
               if pid.is_muse() {
-                push_muse_target(&k, false);
+                hot_keys.insert(base_account_key(&k));
               }
-              if pid.is_muse() || pid.is_hark() {
-                if let Some(decision) = pick_protocol_auto_approve_decision(&pid, ap) {
-                  if triggered_waiting.insert((m.id.clone(), ap.approval_id.clone())) {
-                    direct_ap.push((pid.clone(), c.account_uuid.clone(), m.id.clone(), decision));
-                  }
+              let decision_opt = if pid.is_muse() {
+                crate::protocol_muse::pick_muse_approval_decision_with_mode(mode, ap)
+              } else if pid.is_hark() {
+                pick_protocol_auto_approve_decision(&pid, ap)
+              } else {
+                None
+              };
+              if let Some(decision) = decision_opt {
+                if triggered_waiting.insert((m.id.clone(), ap.approval_id.clone())) {
+                  direct_ap.push((pid.clone(), c.account_uuid.clone(), m.id.clone(), decision));
                 }
               }
             }
           }
-          (out, group_ap, direct_ap)
+
+          let mut hot: Vec<(AccountKey, String, Option<Url>)> = Vec::new();
+          let mut cold: Vec<(AccountKey, String, Option<Url>)> = Vec::new();
+          for acc in &locked.store.accounts {
+            if !acc.provider_id.is_muse() || acc.auth_state != AuthState::Authenticated {
+              continue;
+            }
+            let Ok(proxy) = Self::resolve_account_effective_proxy_strict(&locked.store, acc) else {
+              continue;
+            };
+            let key = AccountKey {
+              provider_id: acc.provider_id.clone(),
+              uuid: acc.uuid.clone(),
+            };
+            let label = acc
+              .agent_name
+              .as_deref()
+              .map(str::trim)
+              .filter(|s| !s.is_empty())
+              .unwrap_or(acc.alias.as_str())
+              .to_string();
+            if hot_keys.contains(&key) {
+              hot.push((key, label, proxy));
+            } else if run_cold_tier {
+              cold.push((key, label, proxy));
+            }
+          }
+          (hot, cold, group_ap, direct_ap)
         };
 
         for (gid, mid, decision) in pending_group_approvals {
@@ -1902,26 +2451,62 @@ impl SessionManager {
           });
         }
 
-        if targets.is_empty() {
-          tokio::time::sleep(std::time::Duration::from_secs(4)).await;
-          continue;
-        }
-        for (key, proxy_url) in targets {
-          let cookie_header = mgr
-            .read_protocol_cookie_header_for_key(&app, &key)
-            .await
-            .unwrap_or_default();
-          if cookie_header.trim().is_empty() {
-            continue;
+        let mut all_targets = hot_targets;
+        all_targets.extend(cold_targets);
+
+        if !all_targets.is_empty() {
+          let mgr_poll = Arc::clone(&mgr);
+          let app_poll = app.clone();
+          let results: Vec<(AccountKey, Vec<crate::protocol_muse::MuseApprovalLogEntry>)> =
+            stream::iter(all_targets)
+              .map(move |(key, label, proxy_url)| {
+                let mgr_inner = Arc::clone(&mgr_poll);
+                let app_inner = app_poll.clone();
+                async move {
+                  let cookie_header = mgr_inner
+                    .read_protocol_cookie_header_for_key(&app_inner, &key)
+                    .await
+                    .unwrap_or_default();
+                  if cookie_header.trim().is_empty() {
+                    return (key, Vec::new());
+                  }
+                  let entries = crate::protocol_muse::poll_and_decide_pending_approvals_with_log(
+                    proxy_url.as_ref(),
+                    &cookie_header,
+                    &key.uuid,
+                    &label,
+                    mode,
+                  )
+                  .await
+                  .unwrap_or_default();
+                  (key, entries)
+                }
+              })
+              .buffer_unordered(4)
+              .collect()
+              .await;
+
+          let mut approved_keys: Vec<AccountKey> = Vec::new();
+          let mut collected_entries: Vec<crate::protocol_muse::MuseApprovalLogEntry> = Vec::new();
+          for (key, entries) in results {
+            if !entries.is_empty() {
+              approved_keys.push(key);
+              collected_entries.extend(entries);
+            }
           }
-          let _ = crate::protocol_muse::poll_and_decide_pending_approvals(
-            proxy_url.as_ref(),
-            &cookie_header,
-            pick_muse_auto_approve_decision,
-          )
-          .await;
+          if !approved_keys.is_empty() {
+            let touch_ts = now_ms();
+            let mut locked = mgr.inner.lock().await;
+            for key in approved_keys {
+              locked.recent_muse_activity_ms.insert(key, touch_ts);
+            }
+          }
+          if !collected_entries.is_empty() {
+            mgr.append_muse_approval_log_entries(&app, collected_entries);
+          }
         }
-        tokio::time::sleep(std::time::Duration::from_millis(3500)).await;
+
+        tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
       }
     });
   }
@@ -2447,6 +3032,833 @@ impl SessionManager {
     .map_err(|e| format!("应用全局快捷键中断: {e}"))?
   }
 
+  #[cfg(desktop)]
+  async fn apply_quick_ask_shortcut_on(app: &AppHandle, shortcut: &str) -> Result<bool, String> {
+    let trimmed = shortcut.trim().to_string();
+    let mgr = app.try_state::<Arc<SessionManager>>();
+    let binding = match &mgr {
+      Some(mgr) => Some(mgr.local_controls.bindings.lock().await),
+      None => None,
+    };
+    if binding.as_deref().copied().unwrap_or(false) && local_controls::is_stop_shortcut(&trimmed) {
+      return Err("此组合键用于整机控制急停，请选择其他全局快问快捷键".into());
+    }
+    let app_handle = app.clone();
+    tokio::task::spawn_blocking(move || {
+      use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
+
+      let gs = app_handle.global_shortcut();
+      static QUICK_ASK_TOGGLE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+      let mut previous = QUICK_ASK_TOGGLE.lock().unwrap_or_else(|e| e.into_inner());
+      if let Some(old) = previous.as_deref() {
+        let _ = gs.unregister(old);
+        *previous = None;
+      }
+      if trimmed.is_empty() {
+        return Ok(false);
+      }
+      gs.on_shortcut(trimmed.as_str(), move |app_cb, _hotkey, event| {
+        if event.state == ShortcutState::Pressed {
+          if let Some(m) = app_cb.try_state::<Arc<SessionManager>>() {
+            let mgr_cb = Arc::clone(&*m);
+            let app_inner = app_cb.clone();
+            tauri::async_runtime::spawn(async move {
+              let _ = mgr_cb.open_quick_ask_window(&app_inner, None, false).await;
+            });
+          }
+        }
+      })
+      .map_err(|e| format!("全局快问快捷键格式无效或已被其他应用占用: {e}"))?;
+      *previous = Some(trimmed);
+      Ok(true)
+    })
+    .await
+    .map_err(|e| format!("应用全局快问快捷键中断: {e}"))?
+  }
+
+  #[cfg(desktop)]
+  fn sync_floating_ball_window(app: &AppHandle, enabled: bool) -> Result<(), String> {
+    if !enabled {
+      if let Some(win) = app.get_webview_window("floating-ball") {
+        let _ = win.close();
+      }
+      return Ok(());
+    }
+    if let Some(win) = app.get_webview_window("floating-ball") {
+      let _ = win.set_always_on_top(true);
+      let _ = win.show();
+      return Ok(());
+    }
+
+    let mut builder = tauri::WebviewWindowBuilder::new(
+      app,
+      "floating-ball",
+      tauri::WebviewUrl::App("index.html?mode=floating-ball".into()),
+    )
+    .title("AgentMe")
+    .inner_size(180.0, 220.0)
+    .resizable(false)
+    .decorations(false)
+    .shadow(false)
+    .always_on_top(true)
+    .skip_taskbar(true);
+
+    #[cfg(not(target_os = "macos"))]
+    {
+      builder = builder.transparent(true);
+    }
+
+    if let Ok(Some(mon)) = app.primary_monitor() {
+      let scale = mon.scale_factor().max(1.0);
+      let work = mon.work_area();
+      let right_x = ((work.position.x as f64 + work.size.width as f64) / scale - 200.0).max(16.0);
+      let bottom_y = ((work.position.y as f64 + work.size.height as f64) / scale - 240.0).max(40.0);
+      builder = builder.position(right_x, bottom_y);
+    }
+
+    builder
+      .build()
+      .map_err(|e| format!("创建悬浮球窗口失败: {e}"))?;
+    Ok(())
+  }
+
+  pub async fn read_local_clipboard_text(&self) -> String {
+    #[cfg(any(target_os = "macos", windows))]
+    {
+      tokio::task::spawn_blocking(|| {
+        arboard::Clipboard::new()
+          .and_then(|mut cb| cb.get_text())
+          .unwrap_or_default()
+          .chars()
+          .take(50_000)
+          .collect()
+      })
+      .await
+      .unwrap_or_default()
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+      String::new()
+    }
+  }
+
+  pub async fn set_main_window_always_on_top(
+    &self,
+    app: &AppHandle,
+    enabled: bool,
+  ) -> Result<bool, String> {
+    #[cfg(desktop)]
+    {
+      let win = app
+        .get_window("main")
+        .ok_or_else(|| "未找到主窗口".to_string())?;
+      win
+        .set_always_on_top(enabled)
+        .map_err(|e| format!("设置窗口置顶失败: {e}"))?;
+      Ok(enabled)
+    }
+    #[cfg(not(desktop))]
+    {
+      let _ = (app, enabled);
+      Ok(false)
+    }
+  }
+
+  pub async fn open_quick_ask_window(
+    &self,
+    app: &AppHandle,
+    initial_prompt: Option<String>,
+    auto_read_clipboard: bool,
+  ) -> Result<(), String> {
+    #[cfg(not(desktop))]
+    {
+      let _ = (app, initial_prompt, auto_read_clipboard);
+      Err("独立全局快问窗口仅支持桌面端".to_string())
+    }
+    #[cfg(desktop)]
+    {
+      let clean_prompt = initial_prompt
+        .map(|s| s.trim().chars().take(2000).collect::<String>())
+        .filter(|s| !s.is_empty());
+      if let Some(win) = app.get_webview_window("quick-ask") {
+        let _ = win.unminimize();
+        let _ = win.set_always_on_top(true);
+        let _ = win.show();
+        let _ = win.set_focus();
+        let payload = serde_json::json!({
+          "initialPrompt": clean_prompt,
+          "autoReadClipboard": auto_read_clipboard,
+        });
+        let _ = app.emit_to("quick-ask", "quick-ask-prefill", payload);
+        return Ok(());
+      }
+
+      let mut url = Url::parse("http://localhost/index.html")
+        .expect("static localhost url");
+      {
+        let mut qp = url.query_pairs_mut();
+        qp.append_pair("mode", "quick-ask");
+        if auto_read_clipboard {
+          qp.append_pair("clip", "1");
+        }
+        if let Some(ref p) = clean_prompt {
+          qp.append_pair("prompt", p);
+        }
+      }
+      let rel_url = url[url::Position::BeforePath..].trim_start_matches('/').to_string();
+
+      let mut builder = tauri::WebviewWindowBuilder::new(
+        app,
+        "quick-ask",
+        tauri::WebviewUrl::App(rel_url.into()),
+      )
+      .title("AgentMe · Quick Ask")
+      .inner_size(560.0, 480.0)
+      .min_inner_size(420.0, 340.0)
+      .always_on_top(true)
+      .decorations(true)
+      .center();
+
+      if let Ok(Some(mon)) = app.primary_monitor() {
+        let scale = mon.scale_factor().max(1.0);
+        let work = mon.work_area();
+        let w = (work.size.width as f64 / scale).clamp(440.0, 560.0);
+        let h = (work.size.height as f64 / scale).clamp(360.0, 480.0);
+        builder = builder.inner_size(w, h);
+      }
+
+      let win = builder
+        .build()
+        .map_err(|e| format!("创建全局快问窗口失败: {e}"))?;
+      let _ = win.show();
+      let _ = win.set_focus();
+      Ok(())
+    }
+  }
+
+  pub async fn set_floating_ball_enabled(
+    &self,
+    app: &AppHandle,
+    enabled: bool,
+  ) -> Result<ManagerSnapshot, String> {
+    #[cfg(not(desktop))]
+    {
+      let _ = (app, enabled);
+      return Err("桌面悬浮球仅支持桌面端".to_string());
+    }
+    #[cfg(desktop)]
+    {
+      let (previous, save_rev) = {
+        let mut locked = self.inner.lock().await;
+        let prev = locked.store.settings.floating_ball_enabled;
+        locked.store.settings.floating_ball_enabled = enabled;
+        self.mark_store_dirty();
+        (prev, self.bump_store_disk_revision())
+      };
+      if let Err(err) = self.persist_store_serialized(save_rev).await {
+        let mut locked = self.inner.lock().await;
+        locked.store.settings.floating_ball_enabled = previous;
+        return Err(err);
+      }
+      if let Err(err) = Self::sync_floating_ball_window(app, enabled) {
+        let mut locked = self.inner.lock().await;
+        locked.store.settings.floating_ball_enabled = previous;
+        let rev = self.bump_store_disk_revision();
+        drop(locked);
+        let _ = self.persist_store_serialized(rev).await;
+        return Err(err);
+      }
+      let snap = {
+        let locked = self.inner.lock().await;
+        Self::snapshot_from_locked(&locked)
+      };
+      self.emit_snapshot(app, &snap);
+      Ok(snap)
+    }
+  }
+
+  pub async fn route_account_by_tag(
+    &self,
+    raw_tag: &str,
+    raw_provider_id: Option<&str>,
+  ) -> Option<AccountKey> {
+    let tag = raw_tag.trim().trim_start_matches('#').to_ascii_lowercase();
+    let provider_filter = raw_provider_id
+      .map(str::trim)
+      .filter(|s| !s.is_empty())
+      .and_then(ProviderId::parse);
+    let now = now_ms();
+    let locked = self.inner.lock().await;
+    let enabled_providers: HashSet<ProviderId> = all_provider_infos()
+      .into_iter()
+      .filter(|p| p.enabled)
+      .map(|p| p.id)
+      .collect();
+
+    let mut candidates: Vec<(bool, u8, u8, String, AccountKey)> = locked
+      .store
+      .accounts
+      .iter()
+      .filter(|acc| {
+        if !enabled_providers.contains(&acc.provider_id) {
+          return false;
+        }
+        if acc.auth_state != AuthState::Authenticated || acc.provider_id.is_momo() {
+          return false;
+        }
+        if let Some(ref pf) = provider_filter {
+          if &acc.provider_id != pf {
+            return false;
+          }
+        }
+        let key = AccountKey {
+          provider_id: acc.provider_id.clone(),
+          uuid: acc.uuid.clone(),
+        };
+        if locked.account_page_errors.contains_key(&key) {
+          return false;
+        }
+        if locked
+          .account_cooldown_until_ms
+          .get(&key)
+          .is_some_and(|until| *until > now)
+        {
+          return false;
+        }
+        let eval = evaluate_account_quota(acc);
+        if eval.depleted {
+          return false;
+        }
+        if tag.is_empty() {
+          return true;
+        }
+        let remark_low = acc.remark.as_deref().unwrap_or("").trim().to_ascii_lowercase();
+        let alias_low = acc.alias.trim().to_ascii_lowercase();
+        remark_low.contains(&tag) || alias_low.contains(&tag)
+      })
+      .map(|acc| {
+        let remark_low = acc.remark.as_deref().unwrap_or("").trim().to_ascii_lowercase();
+        let exact_remark = !tag.is_empty()
+          && (remark_low == tag
+            || remark_low
+              .split(|c: char| c.is_whitespace() || matches!(c, ',' | '，' | ';' | '；' | '/' | '#'))
+              .any(|tok| tok == tag));
+        let eval = evaluate_account_quota(acc);
+        (
+          !exact_remark,
+          eval.tier,
+          eval.effective_used_pct,
+          acc.uuid.clone(),
+          AccountKey {
+            provider_id: acc.provider_id.clone(),
+            uuid: acc.uuid.clone(),
+          },
+        )
+      })
+      .collect();
+
+    candidates.sort_by(|a, b| {
+      a.0
+        .cmp(&b.0)
+        .then_with(|| a.1.cmp(&b.1))
+        .then_with(|| a.2.cmp(&b.2))
+        .then_with(|| a.3.cmp(&b.3))
+    });
+    candidates.into_iter().next().map(|(_, _, _, _, key)| key)
+  }
+
+  pub fn list_mcp_pending_approvals(&self) -> Vec<McpToolApprovalItem> {
+    let guard = self
+      .mcp_pending_approvals
+      .lock()
+      .unwrap_or_else(|e| e.into_inner());
+    let mut items: Vec<McpToolApprovalItem> = guard.values().map(|p| p.item.clone()).collect();
+    items.sort_by_key(|i| i.created_at_ms);
+    items
+  }
+
+  pub fn resolve_mcp_tool_approval(
+    &self,
+    app: &AppHandle,
+    approval_id: &str,
+    approve: bool,
+  ) -> Result<Vec<McpToolApprovalItem>, String> {
+    let clean_id = approval_id.trim();
+    if clean_id.is_empty() {
+      return Err("无效的审批请求 ID".to_string());
+    }
+    let removed = {
+      let mut guard = self
+        .mcp_pending_approvals
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+      guard.remove(clean_id)
+    };
+    let Some(pending) = removed else {
+      return Err("该 MCP 审批请求已处理或已超时".to_string());
+    };
+    let _ = pending.tx.send(approve);
+    let remaining = self.list_mcp_pending_approvals();
+    Self::emit_to_shell(app, "mcp-approvals-changed", remaining.clone());
+    Ok(remaining)
+  }
+
+  pub(super) async fn request_mcp_tool_approval(
+    &self,
+    app: &AppHandle,
+    server: &McpClientServerRecord,
+    tool_name: &str,
+    args_json: &str,
+    requested_by: Option<&str>,
+  ) -> Result<(), String> {
+    let approval_id = Uuid::new_v4().hyphenated().to_string();
+    let (tx, rx) = tokio::sync::oneshot::channel::<bool>();
+    let item = McpToolApprovalItem {
+      id: approval_id.clone(),
+      server_id: server.id.clone(),
+      server_name: server.name.clone(),
+      tool_name: tool_name.to_string(),
+      arguments_json: args_json.chars().take(2000).collect(),
+      requested_by: requested_by
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(80).collect()),
+      created_at_ms: now_ms(),
+      status: "pending".to_string(),
+    };
+    {
+      let mut guard = self
+        .mcp_pending_approvals
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+      guard.insert(approval_id.clone(), PendingMcpToolApproval { item, tx });
+    }
+    Self::emit_to_shell(app, "mcp-approvals-changed", self.list_mcp_pending_approvals());
+
+    match tokio::time::timeout(std::time::Duration::from_secs(90), rx).await {
+      Ok(Ok(true)) => Ok(()),
+      Ok(Ok(false)) | Ok(Err(_)) => Err("用户已拒绝该 MCP 写入类工具调用".to_string()),
+      Err(_) => {
+        {
+          let mut guard = self
+            .mcp_pending_approvals
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+          guard.remove(&approval_id);
+        }
+        Self::emit_to_shell(app, "mcp-approvals-changed", self.list_mcp_pending_approvals());
+        Err("MCP 写入类工具审批超时（90 秒未确认），已自动拒绝".to_string())
+      }
+    }
+  }
+
+  pub(super) async fn collect_mcp_openai_tools_for_ids(
+    &self,
+    server_ids: &[String],
+    allowed_tools: &[String],
+    read_only_only: bool,
+  ) -> (
+    Vec<serde_json::Value>,
+    HashMap<String, (McpClientServerRecord, crate::mcp_client::McpToolInfo)>,
+  ) {
+    if server_ids.is_empty() {
+      return (Vec::new(), HashMap::new());
+    }
+    let id_set: HashSet<&str> = server_ids.iter().map(|s| s.trim()).collect();
+    let servers: Vec<McpClientServerRecord> = {
+      let locked = self.inner.lock().await;
+      locked
+        .store
+        .mcp_client_servers
+        .iter()
+        .filter(|s| s.enabled && id_set.contains(s.id.as_str()))
+        .cloned()
+        .collect()
+    };
+    if servers.is_empty() {
+      return (Vec::new(), HashMap::new());
+    }
+
+    let mut defs = Vec::new();
+    let mut routes = HashMap::new();
+    let mut seq = 0usize;
+
+    for srv in servers {
+      let Ok(tools) = crate::mcp_client::list_tools_for_server(&srv).await else {
+        continue;
+      };
+      for tool in tools {
+        if defs.len() >= 48 {
+          break;
+        }
+        if read_only_only && tool.is_write_like {
+          continue;
+        }
+        if !srv.allowed_tools.is_empty() && !srv.allowed_tools.iter().any(|t| t == &tool.name) {
+          continue;
+        }
+        if !allowed_tools.is_empty() {
+          let scoped = format!("{}::{}", srv.id, tool.name);
+          if !allowed_tools
+            .iter()
+            .any(|t| t == &tool.name || t == &scoped)
+          {
+            continue;
+          }
+        }
+        seq += 1;
+        let sanitized: String = tool
+          .name
+          .chars()
+          .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+              c
+            } else {
+              '_'
+            }
+          })
+          .take(44)
+          .collect();
+        let fn_name = format!("mcp_{seq}_{sanitized}");
+        let desc = if tool.description.trim().is_empty() {
+          format!("[MCP: {}] {}", srv.name, tool.name)
+        } else {
+          format!("[MCP: {}] {}", srv.name, tool.description)
+        };
+        let params = if tool.input_schema.is_object() {
+          tool.input_schema.clone()
+        } else {
+          serde_json::json!({ "type": "object", "properties": {} })
+        };
+        defs.push(serde_json::json!({
+          "type": "function",
+          "function": {
+            "name": fn_name,
+            "description": desc,
+            "parameters": params,
+          }
+        }));
+        routes.insert(fn_name, (srv.clone(), tool));
+      }
+    }
+
+    (defs, routes)
+  }
+
+  pub async fn save_mcp_client_server(
+    &self,
+    app: &AppHandle,
+    mut server: McpClientServerRecord,
+  ) -> Result<ManagerSnapshot, String> {
+    server.name = server.name.trim().chars().take(60).collect();
+    server.command = server.command.trim().to_string();
+    server.url = server.url.trim().to_string();
+    server.args = server
+      .args
+      .into_iter()
+      .map(|s| s.trim().to_string())
+      .filter(|s| !s.is_empty())
+      .take(64)
+      .collect();
+    server.allowed_tools = server
+      .allowed_tools
+      .into_iter()
+      .map(|s| s.trim().to_string())
+      .filter(|s| !s.is_empty())
+      .take(128)
+      .collect();
+    server.id = normalize_uuid(&server.id)
+      .unwrap_or_else(|| Uuid::new_v4().hyphenated().to_string());
+    crate::mcp_client::validate_mcp_server(&server)?;
+
+    let (previous, save_rev, snap) = {
+      let mut locked = self.inner.lock().await;
+      let previous = locked.store.mcp_client_servers.clone();
+      if let Some(existing) = locked
+        .store
+        .mcp_client_servers
+        .iter_mut()
+        .find(|s| s.id == server.id)
+      {
+        server.created_at_ms = existing.created_at_ms;
+        *existing = server;
+      } else {
+        if locked.store.mcp_client_servers.len() >= 64 {
+          return Err("MCP 服务器数量已达上限（64 个）".to_string());
+        }
+        if server.created_at_ms == 0 {
+          server.created_at_ms = now_ms();
+        }
+        locked.store.mcp_client_servers.push(server);
+      }
+      self.mark_store_dirty();
+      locked.notice = Some("已保存 MCP 服务器配置".to_string());
+      (
+        previous,
+        self.bump_store_disk_revision(),
+        Self::snapshot_from_locked(&locked),
+      )
+    };
+    if let Err(err) = self.persist_store_serialized(save_rev).await {
+      let mut locked = self.inner.lock().await;
+      locked.store.mcp_client_servers = previous;
+      return Err(err);
+    }
+    self.emit_snapshot(app, &snap);
+    Ok(snap)
+  }
+
+  pub async fn delete_mcp_client_server(
+    &self,
+    app: &AppHandle,
+    server_id: &str,
+  ) -> Result<ManagerSnapshot, String> {
+    let clean_id = server_id.trim();
+    if clean_id.is_empty() {
+      return Err("无效的 MCP 服务器 ID".to_string());
+    }
+    let (previous, save_rev, snap) = {
+      let mut locked = self.inner.lock().await;
+      let previous = locked.store.mcp_client_servers.clone();
+      let before = locked.store.mcp_client_servers.len();
+      locked
+        .store
+        .mcp_client_servers
+        .retain(|s| s.id != clean_id);
+      if locked.store.mcp_client_servers.len() == before {
+        return Err("未找到对应的 MCP 服务器".to_string());
+      }
+      if locked
+        .store
+        .group_chats
+        .iter()
+        .any(|g| g.mcp_server_ids.iter().any(|id| id == clean_id))
+      {
+        for g in &mut locked.store.group_chats {
+          g.mcp_server_ids.retain(|id| id != clean_id);
+        }
+      }
+      for t in &mut locked.store.scheduled_tasks {
+        t.mcp_server_ids.retain(|id| id != clean_id);
+      }
+      self.mark_store_dirty();
+      locked.notice = Some("已删除 MCP 服务器".to_string());
+      (
+        previous,
+        self.bump_store_disk_revision(),
+        Self::snapshot_from_locked(&locked),
+      )
+    };
+    if let Err(err) = self.persist_store_serialized(save_rev).await {
+      let mut locked = self.inner.lock().await;
+      locked.store.mcp_client_servers = previous;
+      return Err(err);
+    }
+    self.emit_snapshot(app, &snap);
+    Ok(snap)
+  }
+
+  pub async fn import_mcp_client_servers(
+    &self,
+    app: &AppHandle,
+    raw_json: &str,
+  ) -> Result<ManagerSnapshot, String> {
+    let parsed = crate::mcp_client::parse_mcp_servers_import_json(raw_json)?;
+    let count = parsed.len();
+    let (previous, save_rev, snap) = {
+      let mut locked = self.inner.lock().await;
+      let previous = locked.store.mcp_client_servers.clone();
+      for mut srv in parsed {
+        if let Some(existing) = locked
+          .store
+          .mcp_client_servers
+          .iter_mut()
+          .find(|s| s.id == srv.id || s.name.eq_ignore_ascii_case(&srv.name))
+        {
+          srv.id = existing.id.clone();
+          srv.created_at_ms = existing.created_at_ms;
+          *existing = srv;
+        } else if locked.store.mcp_client_servers.len() < 64 {
+          locked.store.mcp_client_servers.push(srv);
+        }
+      }
+      self.mark_store_dirty();
+      locked.notice = Some(format!("已导入 {count} 个 MCP 服务器配置"));
+      (
+        previous,
+        self.bump_store_disk_revision(),
+        Self::snapshot_from_locked(&locked),
+      )
+    };
+    if let Err(err) = self.persist_store_serialized(save_rev).await {
+      let mut locked = self.inner.lock().await;
+      locked.store.mcp_client_servers = previous;
+      return Err(err);
+    }
+    self.emit_snapshot(app, &snap);
+    Ok(snap)
+  }
+
+  pub async fn test_mcp_client_server(
+    &self,
+    server_id: &str,
+  ) -> Result<Vec<crate::mcp_client::McpToolInfo>, String> {
+    let clean_id = server_id.trim();
+    let server = {
+      let locked = self.inner.lock().await;
+      locked
+        .store
+        .mcp_client_servers
+        .iter()
+        .find(|s| s.id == clean_id)
+        .cloned()
+        .ok_or_else(|| "未找到对应的 MCP 服务器".to_string())?
+    };
+    crate::mcp_client::list_tools_for_server(&server).await
+  }
+
+  pub async fn clip_active_webview_to_note(
+    &self,
+    app: &AppHandle,
+    raw_provider: Option<&str>,
+    raw_uuid: Option<&str>,
+    custom_title: Option<&str>,
+  ) -> Result<ManagerSnapshot, String> {
+    #[cfg(not(desktop))]
+    {
+      let _ = (app, raw_provider, raw_uuid, custom_title);
+      Err("网页一键剪藏仅支持桌面端".to_string())
+    }
+    #[cfg(desktop)]
+    {
+      let (wv_label, tag_hint) = {
+        let locked = self.inner.lock().await;
+        let explicit_key = match (raw_provider, raw_uuid) {
+          (Some(p), Some(u)) => ProviderId::parse(p).and_then(|pid| {
+            normalize_uuid(u).map(|uuid| AccountKey {
+              provider_id: pid,
+              uuid,
+            })
+          }),
+          _ => None,
+        };
+        let target_key = explicit_key.or_else(|| locked.active_slot.as_ref().map(|s| s.account_key.clone()));
+        if let Some(ref k) = target_key {
+          if let Some(entry) = locked.warm_pool.get(k) {
+            (entry.webview_label.clone(), k.provider_id.as_str().to_string())
+          } else if let Some(tab_id) = locked.builtin_browser_active_tab_id.as_deref() {
+            if let Some(tab) = locked.builtin_browser_tabs.iter().find(|t| t.id == tab_id) {
+              (tab.label.clone(), "浏览器".to_string())
+            } else {
+              return Err("当前账号网页尚未加载，请先打开对应网页后再剪藏".to_string());
+            }
+          } else {
+            return Err("当前账号网页尚未加载，请先打开对应网页后再剪藏".to_string());
+          }
+        } else if let Some(tab_id) = locked.builtin_browser_active_tab_id.as_deref() {
+          if let Some(tab) = locked.builtin_browser_tabs.iter().find(|t| t.id == tab_id) {
+            (tab.label.clone(), "浏览器".to_string())
+          } else {
+            return Err("当前没有正在浏览的网页可供剪藏".to_string());
+          }
+        } else {
+          return Err("当前没有正在浏览的网页可供剪藏".to_string());
+        }
+      };
+
+      let Some(wv) = app.get_webview(&wv_label) else {
+        return Err("未找到活动网页视图，请先切换或刷新页面后再剪藏".to_string());
+      };
+
+      let (tx, rx) = tokio::sync::oneshot::channel::<String>();
+      let tx_cell = Arc::new(std::sync::Mutex::new(Some(tx)));
+      let tx_inner = Arc::clone(&tx_cell);
+      let clip_js = r#"(() => {
+        try {
+          const sel = (window.getSelection && String(window.getSelection() || '').trim()) || '';
+          const primary = document.querySelector('article, main, [role="main"]') || document.body;
+          const full = ((primary && primary.innerText) || '').trim();
+          const text = (sel.length >= 12 ? sel : full).slice(0, 24000);
+          return JSON.stringify({
+            title: String(document.title || '').trim().slice(0, 120),
+            url: String(location.href || '').trim(),
+            isSelection: sel.length >= 12,
+            text
+          });
+        } catch (e) {
+          return JSON.stringify({ error: String(e), title: '', url: '', isSelection: false, text: '' });
+        }
+      })()"#;
+
+      wv.eval_with_callback(clip_js, move |raw| {
+        if let Some(sender) = tx_inner.lock().unwrap_or_else(|e| e.into_inner()).take() {
+          let _ = sender.send(raw);
+        }
+      })
+      .map_err(|e| format!("读取当前网页正文失败: {e}"))?;
+
+      let raw = tokio::time::timeout(std::time::Duration::from_millis(3200), rx)
+        .await
+        .map_err(|_| "读取当前网页超时，请确认网页已加载完成".to_string())?
+        .map_err(|_| "读取当前网页通道中断".to_string())?;
+
+      let parsed: serde_json::Value = serde_json::from_str::<String>(&raw)
+        .ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .or_else(|| serde_json::from_str::<serde_json::Value>(&raw).ok())
+        .ok_or_else(|| "解析剪藏内容失败".to_string())?;
+
+      if let Some(err) = parsed.get("error").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+        return Err(format!("读取网页剪藏失败: {err}"));
+      }
+
+      let page_title = parsed
+        .get("title")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("网页剪藏");
+      let final_title = custom_title
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(page_title);
+      let url_opt = parsed
+        .get("url")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+      let body = parsed
+        .get("text")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+      if body.is_empty() && url_opt.is_none() {
+        return Err("当前网页正文为空，无法剪藏".to_string());
+      }
+      let mut tags = vec!["剪藏".to_string()];
+      if !tag_hint.is_empty() {
+        tags.push(tag_hint);
+      }
+      self
+        .save_clipped_webview_note(app, final_title, body, url_opt, tags)
+        .await
+    }
+  }
+
+  pub async fn export_note_bundle(
+    &self,
+    note_id: &str,
+    format: &str,
+  ) -> Result<NoteExportResponse, String> {
+    let bundle = self.build_note_export_bundle(note_id, format).await?;
+    Ok(NoteExportResponse {
+      filename: bundle.filename,
+      content: bundle.content,
+      mime: bundle.mime_type.clone(),
+      mime_type: bundle.mime_type,
+    })
+  }
+
   fn snapshot_from_locked(locked: &InnerState) -> ManagerSnapshot {
     let (active_account, switching_account) = match &locked.active_slot {
       Some(slot) if slot.committed => (Some(slot.account_key.clone()), None),
@@ -2746,6 +4158,7 @@ impl SessionManager {
       prompt_templates: locked.store.prompt_templates.clone(),
       notes: locked.store.notes.clone(),
       scheduled_tasks: locked.store.scheduled_tasks.clone(),
+      mcp_client_servers: locked.store.mcp_client_servers.clone(),
       self_hosted_sync_status: locked.self_hosted_sync_status.clone(),
       keep_ready_statuses,
       active_routes,
@@ -3334,7 +4747,10 @@ impl SessionManager {
   fn emit_to_shell<S: Serialize + Clone>(app: &AppHandle, event: &str, payload: S) {
     #[cfg(desktop)]
     {
-      let _ = app.emit_to("manager", event, payload);
+      let _ = app.emit_to("manager", event, payload.clone());
+      if app.get_webview_window("quick-ask").is_some() {
+        let _ = app.emit_to("quick-ask", event, payload);
+      }
     }
     #[cfg(not(desktop))]
     {
@@ -3465,6 +4881,10 @@ impl SessionManager {
     s.auto_failover_enabled.hash(&mut h);
     s.persistent_keep_alive_enabled.hash(&mut h);
     s.mask_account_email.hash(&mut h);
+    s.auto_quota_relay_enabled.hash(&mut h);
+    s.quick_ask_shortcut.hash(&mut h);
+    s.floating_ball_enabled.hash(&mut h);
+    s.muse_approval_mode.hash(&mut h);
     if let Some(ref b) = s.main_window_bounds {
       1u8.hash(&mut h);
       (b.x, b.y, b.width, b.height, b.maximized).hash(&mut h);
@@ -3603,7 +5023,16 @@ impl SessionManager {
 
     snap.prompt_templates.len().hash(&mut h);
     for tpl in &snap.prompt_templates {
-      (&tpl.id, &tpl.shortcut, &tpl.title, &tpl.content).hash(&mut h);
+      (
+        &tpl.id,
+        &tpl.shortcut,
+        &tpl.title,
+        &tpl.content,
+        &tpl.tags,
+        &tpl.persona_prompt,
+        tpl.updated_at_ms,
+      )
+        .hash(&mut h);
     }
 
     hash_notes_into(&snap.notes, &mut h);
@@ -3633,7 +5062,28 @@ impl SessionManager {
         &t.monitor_condition,
         &t.last_content_hash,
         t.notify_im_channels,
+        &t.mcp_server_ids,
+        &t.mcp_allowed_tools,
         t.created_at_ms,
+      )
+        .hash(&mut h);
+    }
+
+    snap.mcp_client_servers.len().hash(&mut h);
+    for srv in &snap.mcp_client_servers {
+      std::mem::discriminant(&srv.transport).hash(&mut h);
+      (
+        &srv.id,
+        &srv.name,
+        srv.enabled,
+        &srv.command,
+        &srv.args,
+        srv.env.len(),
+        &srv.url,
+        srv.headers.len(),
+        &srv.allowed_tools,
+        srv.require_approval_for_writes,
+        srv.created_at_ms,
       )
         .hash(&mut h);
     }
@@ -4112,10 +5562,12 @@ impl SessionManager {
 
     #[cfg(desktop)]
     {
-      let (initial_shortcut, subset_opt) = {
+      let (initial_shortcut, initial_quick_ask_shortcut, initial_floating_ball, subset_opt) = {
         let locked = self.inner.lock().await;
         (
           locked.store.settings.global_shortcut.clone(),
+          locked.store.settings.quick_ask_shortcut.clone(),
+          locked.store.settings.floating_ball_enabled,
           Self::collect_startup_singbox_subset(&locked.store, candidate.as_ref()),
         )
       };
@@ -4132,6 +5584,13 @@ impl SessionManager {
         }
       }
       drop(locked);
+
+      if !initial_quick_ask_shortcut.trim().is_empty() {
+        let _ = Self::apply_quick_ask_shortcut_on(app, &initial_quick_ask_shortcut).await;
+      }
+      if initial_floating_ball {
+        let _ = Self::sync_floating_ball_window(app, true);
+      }
 
       if let Some((sub_pools, sub_relay, sub_accounts)) = subset_opt {
         if let Err(err) =
@@ -11434,11 +12893,27 @@ impl SessionManager {
     notify_only_when_background: Option<bool>,
     persistent_keep_alive_enabled: Option<bool>,
     mask_account_email: Option<bool>,
+    auto_quota_relay_enabled: Option<bool>,
+    quick_ask_shortcut: Option<String>,
+    floating_ball_enabled: Option<bool>,
+    muse_approval_mode: Option<String>,
   ) -> Result<ManagerSnapshot, String> {
     let shortcut = raw_shortcut.trim().to_string();
     if shortcut.chars().count() > 80 {
       return Err("全局快捷键长度过长".to_string());
     }
+    let validated_quick_ask_shortcut = if let Some(raw_qa) = quick_ask_shortcut {
+      let qa = raw_qa.trim().to_string();
+      if qa.chars().count() > 80 {
+        return Err("全局快问快捷键长度过长".to_string());
+      }
+      if !qa.is_empty() && !shortcut.is_empty() && qa.eq_ignore_ascii_case(&shortcut) {
+        return Err("全局快问快捷键不能与主窗口呼出快捷键相同".to_string());
+      }
+      Some(qa)
+    } else {
+      None
+    };
 
     let validated_custom_data = if let Some(raw_data) = reply_sound_custom_data_url {
       let trimmed = raw_data.trim().to_string();
@@ -11485,7 +12960,28 @@ impl SessionManager {
       (false, None)
     };
 
-    let next_auto_approve = auto_approve.unwrap_or_else(|| self.auto_approve.load(Ordering::SeqCst));
+    let requested_muse_mode = match muse_approval_mode {
+      Some(ref raw) if !raw.trim().is_empty() => Some(
+        parse_muse_approval_mode(raw)
+          .ok_or_else(|| "无效的 Muse 审批模式（可选 manual / smartSafe / approveAll）".to_string())?,
+      ),
+      _ => None,
+    };
+    let current_muse_mode = self.current_muse_approval_mode();
+    let next_muse_mode = match (requested_muse_mode, auto_approve) {
+      (Some(m), _) => m,
+      (None, Some(true)) => {
+        if current_muse_mode == crate::protocol_muse::MuseApprovalMode::ApproveAll {
+          crate::protocol_muse::MuseApprovalMode::ApproveAll
+        } else {
+          crate::protocol_muse::MuseApprovalMode::SmartSafe
+        }
+      }
+      (None, Some(false)) => crate::protocol_muse::MuseApprovalMode::Manual,
+      (None, None) => current_muse_mode,
+    };
+    let next_auto_approve =
+      next_muse_mode != crate::protocol_muse::MuseApprovalMode::Manual;
 
     let (
       my_settings_seq,
@@ -11543,9 +13039,17 @@ impl SessionManager {
         persistent_keep_alive_enabled.unwrap_or(previous.persistent_keep_alive_enabled);
       let next_mask_account_email =
         mask_account_email.unwrap_or(previous.mask_account_email);
+      let next_auto_quota_relay =
+        auto_quota_relay_enabled.unwrap_or(previous.auto_quota_relay_enabled);
+      let next_quick_ask_shortcut = validated_quick_ask_shortcut
+        .clone()
+        .unwrap_or_else(|| previous.quick_ask_shortcut.clone());
+      let next_floating_ball = floating_ball_enabled.unwrap_or(previous.floating_ball_enabled);
       locked.store.settings.minimize_to_tray = minimize_to_tray;
       locked.store.settings.global_shortcut = shortcut;
       locked.store.settings.auto_approve = next_auto_approve;
+      locked.store.settings.muse_approval_mode =
+        Some(muse_approval_mode_str(next_muse_mode).to_string());
       locked.store.settings.isolate_same_proxy_keep_alive = next_isolate;
       locked.store.settings.max_warm_desktop_views = next_max_warm;
       locked.store.settings.idle_reclaim_mins = next_idle_reclaim;
@@ -11561,6 +13065,9 @@ impl SessionManager {
       locked.store.settings.notify_only_when_background = next_notify_bg_only;
       locked.store.settings.persistent_keep_alive_enabled = next_persistent_keep_alive;
       locked.store.settings.mask_account_email = next_mask_account_email;
+      locked.store.settings.auto_quota_relay_enabled = next_auto_quota_relay;
+      locked.store.settings.quick_ask_shortcut = next_quick_ask_shortcut;
+      locked.store.settings.floating_ball_enabled = next_floating_ball;
       let my_seq = self.settings_update_seq.fetch_add(1, Ordering::SeqCst) + 1;
       let save_rev = self.bump_store_disk_revision();
       (
@@ -11581,6 +13088,7 @@ impl SessionManager {
         s.minimize_to_tray = previous.minimize_to_tray;
         s.global_shortcut = previous.global_shortcut;
         s.auto_approve = previous.auto_approve;
+        s.muse_approval_mode = previous.muse_approval_mode.clone();
         s.isolate_same_proxy_keep_alive = previous.isolate_same_proxy_keep_alive;
         s.max_warm_desktop_views = previous.max_warm_desktop_views;
         s.idle_reclaim_mins = previous.idle_reclaim_mins;
@@ -11596,8 +13104,31 @@ impl SessionManager {
         s.notify_only_when_background = previous.notify_only_when_background;
         s.persistent_keep_alive_enabled = previous.persistent_keep_alive_enabled;
         s.mask_account_email = previous.mask_account_email;
+        s.auto_quota_relay_enabled = previous.auto_quota_relay_enabled;
+        s.quick_ask_shortcut = previous.quick_ask_shortcut;
+        s.floating_ball_enabled = previous.floating_ball_enabled;
       }
       return Err(err);
+    }
+
+    #[cfg(desktop)]
+    {
+      if let Some(ref qa_shortcut) = validated_quick_ask_shortcut {
+        if let Err(err) = Self::apply_quick_ask_shortcut_on(app, qa_shortcut).await {
+          let _ = Self::apply_quick_ask_shortcut_on(app, &previous.quick_ask_shortcut).await;
+          let mut locked = self.inner.lock().await;
+          locked.store.settings.quick_ask_shortcut = previous.quick_ask_shortcut.clone();
+          let rev = self.bump_store_disk_revision();
+          drop(locked);
+          let _ = self.persist_store_serialized(rev).await;
+          return Err(err);
+        }
+      }
+      if let Some(fb_enabled) = floating_ball_enabled {
+        if fb_enabled != previous.floating_ball_enabled {
+          let _ = Self::sync_floating_ball_window(app, fb_enabled);
+        }
+      }
     }
 
     let (snap, warm_labels, should_trigger_prewarm) = {
@@ -11635,6 +13166,9 @@ impl SessionManager {
       }
       self.minimize_to_tray.store(minimize_to_tray, Ordering::SeqCst);
       self.auto_approve.store(next_auto_approve, Ordering::SeqCst);
+      self
+        .muse_approval_mode
+        .store(muse_approval_mode_to_u8(next_muse_mode), Ordering::SeqCst);
       self
         .persistent_keep_alive_enabled
         .store(next_persistent_keep_alive, Ordering::SeqCst);
@@ -12048,6 +13582,8 @@ mod sharded_store_tests {
       max_relay_hops: 1,
       commander: None,
       messages: Vec::new(),
+      mcp_server_ids: Vec::new(),
+      mcp_allowed_tools: Vec::new(),
       created_at_ms: 100,
     });
     legacy.cue_direct_chats.push(CueDirectChatRecord {

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-get-muse-takeover-state"
+description = "Enables the get_muse_takeover_state command without any pre-configured scope."
+commands.allow = ["get_muse_takeover_state"]
+
+[[permission]]
+identifier = "deny-get-muse-takeover-state"
+description = "Denies the get_muse_takeover_state command without any pre-configured scope."
+commands.deny = ["get_muse_takeover_state"]

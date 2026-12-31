@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-collect-muse-gallery"
+description = "Enables the collect_muse_gallery command without any pre-configured scope."
+commands.allow = ["collect_muse_gallery"]
+
+[[permission]]
+identifier = "deny-collect-muse-gallery"
+description = "Denies the collect_muse_gallery command without any pre-configured scope."
+commands.deny = ["collect_muse_gallery"]

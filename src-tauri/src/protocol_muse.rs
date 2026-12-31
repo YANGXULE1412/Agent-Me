@@ -8,6 +8,7 @@ use crate::storage::{
 };
 use base64::Engine as _;
 use futures_util::{SinkExt, StreamExt};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -5507,6 +5508,477 @@ pub async fn resolve_approval_and_resume(
   .await
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum MuseApprovalMode {
+  Manual,
+  #[default]
+  SmartSafe,
+  ApproveAll,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MuseApprovalLogEntry {
+  pub timestamp_ms: u64,
+  pub account_uuid: String,
+  pub account_label: String,
+  pub action_summary: String,
+  pub decision: String,
+  pub mode: MuseApprovalMode,
+  pub auto_approved: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum MuseConnectErrorKind {
+  ProxyHandshakeEof,
+  CookieExpired,
+  RateLimited,
+  NetworkTimeout,
+  Other,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MuseConnectDiagnostic {
+  pub kind: MuseConnectErrorKind,
+  pub user_message: String,
+  pub suggestion: String,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub proxy_switched_to: Option<String>,
+}
+
+pub fn classify_muse_connect_error(err: &str) -> MuseConnectDiagnostic {
+  let lower = err.trim().to_ascii_lowercase();
+  if lower.contains("401")
+    || lower.contains("403")
+    || lower.contains("unauthorized")
+    || lower.contains("登录已过期")
+    || lower.contains("缺少 muse 登录")
+    || lower.contains("需要重新登录")
+    || lower.contains("cookie")
+    || lower.contains("session expired")
+  {
+    return MuseConnectDiagnostic {
+      kind: MuseConnectErrorKind::CookieExpired,
+      user_message: "Muse 登录状态已失效".to_string(),
+      suggestion: "请在账号列表中重新登录该 Muse 账号，或从 Chrome 重新同步 Cookie。".to_string(),
+      proxy_switched_to: None,
+    };
+  }
+  if lower.contains("429")
+    || lower.contains("rate limit")
+    || lower.contains("too many requests")
+    || lower.contains("限流")
+    || lower.contains("频率过高")
+    || lower.contains("quota")
+  {
+    return MuseConnectDiagnostic {
+      kind: MuseConnectErrorKind::RateLimited,
+      user_message: "Muse 请求触发限流或额度上限".to_string(),
+      suggestion: "请稍候重试，或切换到其他健康的备用 Muse 账号继续执行。".to_string(),
+      proxy_switched_to: None,
+    };
+  }
+  if lower.contains("unexpected eof")
+    || lower.contains("eof")
+    || lower.contains("tls")
+    || lower.contains("handshake")
+    || lower.contains("握手")
+    || lower.contains("proxy")
+    || lower.contains("tunnel")
+    || lower.contains("407")
+    || lower.contains("connection reset")
+    || lower.contains("broken pipe")
+    || lower.contains("connection refused")
+    || lower.contains("代理")
+    || lower.contains("节点")
+  {
+    return MuseConnectDiagnostic {
+      kind: MuseConnectErrorKind::ProxyHandshakeEof,
+      user_message: "代理节点握手断连（TLS EOF / 隧道异常）".to_string(),
+      suggestion: "建议切换至代理池中的其他可用节点，或在设置中开启自动节点容灾。".to_string(),
+      proxy_switched_to: None,
+    };
+  }
+  if lower.contains("timeout")
+    || lower.contains("timed out")
+    || lower.contains("deadline")
+    || lower.contains("超时")
+  {
+    return MuseConnectDiagnostic {
+      kind: MuseConnectErrorKind::NetworkTimeout,
+      user_message: "连接 Muse 网关超时".to_string(),
+      suggestion: "当前网络或代理节点延迟过高，建议切换更低延迟节点后重试。".to_string(),
+      proxy_switched_to: None,
+    };
+  }
+  MuseConnectDiagnostic {
+    kind: MuseConnectErrorKind::Other,
+    user_message: "Muse 网关连接异常".to_string(),
+    suggestion: "请检查当前网络连接与代理配置，稍后重试。".to_string(),
+    proxy_switched_to: None,
+  }
+}
+
+#[allow(dead_code)]
+pub fn dedup_proxy_candidates(
+  candidates: &[(Option<url::Url>, String)],
+  max_count: usize,
+) -> Vec<(Option<url::Url>, String)> {
+  let mut seen: HashSet<String> = HashSet::new();
+  let mut out: Vec<(Option<url::Url>, String)> = Vec::new();
+  for (proxy_opt, label) in candidates {
+    if out.len() >= max_count {
+      break;
+    }
+    let key = proxy_opt
+      .as_ref()
+      .map(|u| u.as_str().to_string())
+      .unwrap_or_else(|| "__direct__".to_string());
+    if seen.insert(key) {
+      out.push((proxy_opt.clone(), label.clone()));
+    }
+  }
+  out
+}
+
+#[allow(dead_code)]
+pub async fn lease_vm_with_proxy_candidates(
+  candidates: &[(Option<url::Url>, String)],
+  cookie_header: &str,
+) -> (ProtocolOutcome<MuseGatewayCreds>, Option<MuseConnectDiagnostic>) {
+  let deduped = dedup_proxy_candidates(candidates, 3);
+  if deduped.is_empty() {
+    let diag = classify_muse_connect_error("未提供可用代理候选节点");
+    return (
+      ProtocolOutcome::FallbackWebView(diag.user_message.clone()),
+      Some(diag),
+    );
+  }
+  let mut first_failover_diag: Option<MuseConnectDiagnostic> = None;
+  let mut last_err_msg = String::new();
+
+  for (idx, (proxy_opt, label)) in deduped.iter().enumerate() {
+    let client = match build_protocol_http_client(proxy_opt.as_ref(), 18) {
+      Ok(c) => c,
+      Err(err) => {
+        let diag = classify_muse_connect_error(&err);
+        if first_failover_diag.is_none() {
+          first_failover_diag = Some(diag.clone());
+        }
+        last_err_msg = err;
+        continue;
+      }
+    };
+    match fetch_gateway_creds(&client, proxy_opt.as_ref(), cookie_header).await {
+      ProtocolOutcome::Ok(creds) => {
+        let switched_diag = if idx > 0 {
+          let mut d = first_failover_diag.unwrap_or_else(|| {
+            classify_muse_connect_error("代理节点握手断连")
+          });
+          d.proxy_switched_to = Some(label.clone());
+          Some(d)
+        } else {
+          None
+        };
+        return (ProtocolOutcome::Ok(creds), switched_diag);
+      }
+      ProtocolOutcome::NeedsAuth(msg) => {
+        let diag = classify_muse_connect_error(&msg);
+        return (ProtocolOutcome::NeedsAuth(msg), Some(diag));
+      }
+      ProtocolOutcome::NeedsApproval {
+        partial_text,
+        thread_url,
+        approval,
+      } => {
+        return (
+          ProtocolOutcome::NeedsApproval {
+            partial_text,
+            thread_url,
+            approval,
+          },
+          None,
+        );
+      }
+      ProtocolOutcome::FallbackWebView(err) => {
+        let diag = classify_muse_connect_error(&err);
+        let retryable = matches!(
+          diag.kind,
+          MuseConnectErrorKind::ProxyHandshakeEof | MuseConnectErrorKind::NetworkTimeout
+        );
+        if first_failover_diag.is_none() {
+          first_failover_diag = Some(diag.clone());
+        }
+        last_err_msg = err.clone();
+        if !retryable {
+          return (ProtocolOutcome::FallbackWebView(err), Some(diag));
+        }
+      }
+    }
+  }
+
+  let final_diag = first_failover_diag.unwrap_or_else(|| classify_muse_connect_error(&last_err_msg));
+  (
+    ProtocolOutcome::FallbackWebView(if last_err_msg.is_empty() {
+      final_diag.user_message.clone()
+    } else {
+      last_err_msg
+    }),
+    Some(final_diag),
+  )
+}
+
+fn is_approval_action_dangerous(approval: &DirectApprovalRequest) -> bool {
+  if approval.options.iter().any(|o| o.destructive) {
+    return true;
+  }
+  let mut combined = approval.summary.to_ascii_lowercase();
+  if let Some(hint) = approval.display_hint.as_deref() {
+    combined.push(' ');
+    combined.push_str(&hint.to_ascii_lowercase());
+  }
+  if let Some(scope) = approval.allow_always_scope.as_deref() {
+    combined.push(' ');
+    combined.push_str(&scope.to_ascii_lowercase());
+  }
+  const DANGER_KEYWORDS: &[&str] = &[
+    "pay",
+    "payment",
+    "checkout",
+    "purchase",
+    "billing",
+    "credit card",
+    "transfer",
+    "withdraw",
+    "delete",
+    "remove",
+    "destroy",
+    "wipe",
+    "drop table",
+    "send_email",
+    "send email",
+    "send_message",
+    "send message",
+    "publish",
+    "post_tweet",
+    "logout",
+    "sign out",
+    "revoke",
+    "password",
+    "支付",
+    "付款",
+    "下单",
+    "购买",
+    "转账",
+    "提现",
+    "删除",
+    "销毁",
+    "清空",
+    "注销",
+    "发送邮件",
+    "发送消息",
+    "发布",
+    "提交订单",
+    "密码",
+  ];
+  DANGER_KEYWORDS.iter().any(|kw| combined.contains(kw))
+}
+
+fn is_deny_like_option(opt: &DirectApprovalOption) -> bool {
+  let d = opt.decision.trim().to_ascii_lowercase();
+  let l = opt.label.trim().to_ascii_lowercase();
+  d.contains("deny")
+    || d.contains("reject")
+    || d.contains("cancel")
+    || d.contains("decline")
+    || d == "no"
+    || l.contains("拒绝")
+    || l.contains("取消")
+    || l.contains("不同意")
+    || l.contains("deny")
+    || l.contains("reject")
+}
+
+fn is_allow_like_option(opt: &DirectApprovalOption) -> bool {
+  if is_deny_like_option(opt) {
+    return false;
+  }
+  let d = opt.decision.trim().to_ascii_lowercase();
+  let l = opt.label.trim().to_ascii_lowercase();
+  d.contains("allow")
+    || d.contains("approve")
+    || d.contains("confirm")
+    || d.contains("accept")
+    || d == "yes"
+    || d == "ok"
+    || l.contains("允许")
+    || l.contains("同意")
+    || l.contains("确认")
+    || l.contains("继续")
+    || l.contains("allow")
+    || l.contains("approve")
+}
+
+fn pick_preferred_allow_option(
+  options: &[DirectApprovalOption],
+  allow_destructive: bool,
+) -> Option<String> {
+  const PREFERRED: &[&str] = &[
+    "allow_once",
+    "allow",
+    "allow_session",
+    "allow_always",
+    "approve",
+    "confirm",
+  ];
+  for target in PREFERRED {
+    if let Some(opt) = options.iter().find(|o| {
+      (allow_destructive || !o.destructive)
+        && o.decision.trim().eq_ignore_ascii_case(target)
+    }) {
+      return Some(opt.decision.trim().to_string());
+    }
+  }
+  if let Some(opt) = options
+    .iter()
+    .find(|o| (allow_destructive || !o.destructive) && is_allow_like_option(o))
+  {
+    let d = opt.decision.trim();
+    if !d.is_empty() {
+      return Some(d.to_string());
+    }
+  }
+  if allow_destructive || options.is_empty() {
+    Some("allow_once".to_string())
+  } else {
+    None
+  }
+}
+
+pub fn pick_muse_approval_decision_with_mode(
+  mode: MuseApprovalMode,
+  approval: &DirectApprovalRequest,
+) -> Option<String> {
+  match mode {
+    MuseApprovalMode::Manual => None,
+    MuseApprovalMode::SmartSafe => {
+      if is_approval_action_dangerous(approval) {
+        return None;
+      }
+      pick_preferred_allow_option(&approval.options, false)
+    }
+    MuseApprovalMode::ApproveAll => pick_preferred_allow_option(&approval.options, true),
+  }
+}
+
+fn sanitize_approval_summary(raw: &str) -> String {
+  let single_line = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+  let mut cleaned = single_line;
+  for secret_prefix in ["Bearer ", "cookie=", "Cookie:", "token="] {
+    if let Some(idx) = cleaned.find(secret_prefix) {
+      cleaned.truncate(idx);
+      cleaned.push_str("[REDACTED]");
+    }
+  }
+  let out: String = cleaned.trim().chars().take(160).collect();
+  if out.is_empty() {
+    "Muse 待审批操作".to_string()
+  } else {
+    out
+  }
+}
+
+pub async fn poll_and_decide_pending_approvals_with_log(
+  proxy_url: Option<&url::Url>,
+  cookie_header: &str,
+  account_uuid: &str,
+  account_label: &str,
+  mode: MuseApprovalMode,
+) -> Result<Vec<MuseApprovalLogEntry>, String> {
+  if mode == MuseApprovalMode::Manual || cookie_header.trim().is_empty() {
+    return Ok(Vec::new());
+  }
+  let client = build_protocol_http_client(proxy_url, 15)?;
+  let pool_key = muse_creds_cache_key(cookie_header, proxy_url);
+
+  for pool_try in 0..2usize {
+    let mut from_pool = false;
+    let mut conn = if pool_try == 0 {
+      if let Some(pooled) = take_pooled_muse_approval_conn(&pool_key) {
+        from_pool = true;
+        pooled
+      } else {
+        match connect_muse_noise(&client, proxy_url, cookie_header).await {
+          ProtocolOutcome::Ok(c) => c,
+          ProtocolOutcome::NeedsAuth(m) | ProtocolOutcome::FallbackWebView(m) => return Err(m),
+          ProtocolOutcome::NeedsApproval { .. } => return Ok(Vec::new()),
+        }
+      }
+    } else {
+      match connect_muse_noise(&client, proxy_url, cookie_header).await {
+        ProtocolOutcome::Ok(c) => c,
+        ProtocolOutcome::NeedsAuth(m) | ProtocolOutcome::FallbackWebView(m) => return Err(m),
+        ProtocolOutcome::NeedsApproval { .. } => return Ok(Vec::new()),
+      }
+    };
+
+    let pending = match conn.fetch_all_pending_approvals_result().await {
+      Ok(list) => list,
+      Err(_) if from_pool => continue,
+      Err(err) => return Err(err),
+    };
+
+    let mut entries = Vec::new();
+    let mut transport_ok = true;
+    for req in pending {
+      let Some(raw_decision) = pick_muse_approval_decision_with_mode(mode, &req) else {
+        continue;
+      };
+      match conn
+        .decide_approval(
+          &req.approval_id,
+          &raw_decision,
+          req.message_revision,
+          req.allow_always_scope.as_deref(),
+          Duration::from_secs(10),
+        )
+        .await
+      {
+        Ok((status, _)) => {
+          if (200..300).contains(&status) {
+            let ts = SystemTime::now()
+              .duration_since(UNIX_EPOCH)
+              .map(|d| d.as_millis() as u64)
+              .unwrap_or(0);
+            entries.push(MuseApprovalLogEntry {
+              timestamp_ms: ts,
+              account_uuid: account_uuid.to_string(),
+              account_label: account_label.to_string(),
+              action_summary: sanitize_approval_summary(&req.summary),
+              decision: raw_decision,
+              mode,
+              auto_approved: true,
+            });
+          }
+        }
+        Err(_) => {
+          transport_ok = false;
+          break;
+        }
+      }
+    }
+    if transport_ok {
+      put_pooled_muse_approval_conn(pool_key, conn);
+    }
+    return Ok(entries);
+  }
+  Ok(Vec::new())
+}
+
+#[allow(dead_code)]
 pub async fn poll_and_decide_pending_approvals<F>(
   proxy_url: Option<&url::Url>,
   cookie_header: &str,
@@ -6221,5 +6693,123 @@ mod tests {
     assert!(!should_retry_pooled_muse_stream(true, false, true, false, true));
     assert!(!should_retry_pooled_muse_stream(true, false, false, true, true));
     assert!(!should_retry_pooled_muse_stream(true, false, false, false, false));
+  }
+
+  #[test]
+  fn muse_approval_mode_three_tiers_handle_safe_and_destructive_requests() {
+    let mk_req = |summary: &str, destructive: bool| DirectApprovalRequest {
+      provider: "muse".into(),
+      approval_id: "apr-1".into(),
+      conversation_id: None,
+      dispatch_id: None,
+      display_hint: None,
+      message_revision: Some(1),
+      allow_always_scope: None,
+      input_mode: None,
+      input_placeholder: None,
+      summary: summary.into(),
+      options: vec![
+        DirectApprovalOption {
+          label: "拒绝".into(),
+          decision: "deny".into(),
+          destructive: false,
+        },
+        DirectApprovalOption {
+          label: "本次允许".into(),
+          decision: "allow_once".into(),
+          destructive,
+        },
+      ],
+    };
+
+    let safe_read = mk_req("允许 Muse 读取当前网页内容并总结", false);
+    let payment = mk_req("确认支付订单 ¥199.00", false);
+    let destructive_opt = mk_req("执行文件操作", true);
+    let empty_opts = DirectApprovalRequest {
+      options: Vec::new(),
+      ..mk_req("删除历史记录", false)
+    };
+
+    // Manual never auto-approves.
+    assert_eq!(
+      pick_muse_approval_decision_with_mode(MuseApprovalMode::Manual, &safe_read),
+      None
+    );
+    assert_eq!(
+      pick_muse_approval_decision_with_mode(MuseApprovalMode::Manual, &payment),
+      None
+    );
+
+    // SmartSafe approves safe read/browse, skips payment & destructive.
+    assert_eq!(
+      pick_muse_approval_decision_with_mode(MuseApprovalMode::SmartSafe, &safe_read).as_deref(),
+      Some("allow_once")
+    );
+    assert_eq!(
+      pick_muse_approval_decision_with_mode(MuseApprovalMode::SmartSafe, &payment),
+      None
+    );
+    assert_eq!(
+      pick_muse_approval_decision_with_mode(MuseApprovalMode::SmartSafe, &destructive_opt),
+      None
+    );
+
+    // ApproveAll approves all pending requests including destructive & empty-option fallback.
+    assert_eq!(
+      pick_muse_approval_decision_with_mode(MuseApprovalMode::ApproveAll, &safe_read).as_deref(),
+      Some("allow_once")
+    );
+    assert_eq!(
+      pick_muse_approval_decision_with_mode(MuseApprovalMode::ApproveAll, &payment).as_deref(),
+      Some("allow_once")
+    );
+    assert_eq!(
+      pick_muse_approval_decision_with_mode(MuseApprovalMode::ApproveAll, &destructive_opt)
+        .as_deref(),
+      Some("allow_once")
+    );
+    assert_eq!(
+      pick_muse_approval_decision_with_mode(MuseApprovalMode::ApproveAll, &empty_opts).as_deref(),
+      Some("allow_once")
+    );
+  }
+
+  #[test]
+  fn classify_muse_connect_error_and_dedup_proxy_candidates() {
+    let eof = classify_muse_connect_error("Muse lease-vm 失败: unexpected EOF during TLS handshake");
+    assert_eq!(eof.kind, MuseConnectErrorKind::ProxyHandshakeEof);
+    assert!(eof.user_message.contains("握手断连"));
+
+    let auth = classify_muse_connect_error("HTTP 401 Muse 登录已过期");
+    assert_eq!(auth.kind, MuseConnectErrorKind::CookieExpired);
+    assert!(auth.user_message.contains("失效"));
+
+    let rate = classify_muse_connect_error("HTTP 429 Too Many Requests");
+    assert_eq!(rate.kind, MuseConnectErrorKind::RateLimited);
+
+    let timeout = classify_muse_connect_error("request timed out after 18s");
+    assert_eq!(timeout.kind, MuseConnectErrorKind::NetworkTimeout);
+
+    let other = classify_muse_connect_error("something unexpected");
+    assert_eq!(other.kind, MuseConnectErrorKind::Other);
+
+    let p1 = url::Url::parse("http://127.0.0.1:7890").unwrap();
+    let p2 = url::Url::parse("http://127.0.0.1:7891").unwrap();
+    let p3 = url::Url::parse("http://127.0.0.1:7892").unwrap();
+    let p4 = url::Url::parse("http://127.0.0.1:7893").unwrap();
+    let deduped = dedup_proxy_candidates(
+      &[
+        (Some(p1.clone()), "N1".into()),
+        (Some(p1), "N1-dup".into()),
+        (Some(p2), "N2".into()),
+        (Some(p3), "N3".into()),
+        (Some(p4), "N4".into()),
+      ],
+      3,
+    );
+    assert_eq!(deduped.len(), 3);
+    assert_eq!(deduped[0].1, "N1");
+    assert_eq!(deduped[1].1, "N2");
+    assert_eq!(deduped[2].1, "N3");
   }
 }

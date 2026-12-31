@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-parse-batch-tasks"
+description = "Enables the parse_batch_tasks command without any pre-configured scope."
+commands.allow = ["parse_batch_tasks"]
+
+[[permission]]
+identifier = "deny-parse-batch-tasks"
+description = "Denies the parse_batch_tasks command without any pre-configured scope."
+commands.deny = ["parse_batch_tasks"]

@@ -38,6 +38,7 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.lang.ref.WeakReference
 import java.net.HttpURLConnection
 import java.net.URL
 import java.security.MessageDigest
@@ -201,8 +202,54 @@ class DownloadApkArgs {
 
 @TauriPlugin
 class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
+    companion object {
+        private const val MAX_SHARED_QUEUE = 10
+        private const val MAX_SHARED_TEXT_LEN = 12_000
+        private const val MAX_SHARED_URL_LEN = 2_000
+        private const val MAX_SHARED_TITLE_LEN = 200
+
+        private val sharedLock = Any()
+        private val pendingSharedPayloads = ArrayDeque<JSObject>()
+        private var activePluginRef: WeakReference<AccountSessionPlugin>? = null
+
+        fun enqueueSharedPayload(text: String, url: String, title: String) {
+            val cleanText = text.trim().take(MAX_SHARED_TEXT_LEN)
+            val cleanUrl = url.trim().take(MAX_SHARED_URL_LEN)
+            val cleanTitle = title.trim().take(MAX_SHARED_TITLE_LEN)
+            if (cleanText.isEmpty() && cleanUrl.isEmpty() && cleanTitle.isEmpty()) return
+
+            val payload = JSObject().apply {
+                put("text", cleanText)
+                put("url", cleanUrl)
+                put("title", cleanTitle)
+                put("receivedAtMs", System.currentTimeMillis())
+            }
+            val active = synchronized(sharedLock) {
+                while (pendingSharedPayloads.size >= MAX_SHARED_QUEUE) {
+                    pendingSharedPayloads.removeFirst()
+                }
+                pendingSharedPayloads.addLast(payload)
+                activePluginRef?.get()
+            }
+            active?.notifySharedPayload(payload)
+        }
+
+        private fun takeNextSharedPayload(): JSObject? = synchronized(sharedLock) {
+            if (pendingSharedPayloads.isEmpty()) null else pendingSharedPayloads.removeFirst()
+        }
+    }
+
     init {
         AccountSessionLanguage.init(activity)
+        synchronized(sharedLock) {
+            activePluginRef = WeakReference(this)
+        }
+    }
+
+    internal fun notifySharedPayload(payload: JSObject) {
+        runCatching {
+            trigger("sharedPayload", payload)
+        }
     }
 
     @Volatile
@@ -218,6 +265,9 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
     private var backCallbackInstalled: Boolean = false
 
     override fun load(webView: WebView) {
+        synchronized(sharedLock) {
+            activePluginRef = WeakReference(this)
+        }
         if (backCallbackInstalled) return
         val compActivity = activity as? ComponentActivity ?: return
         backCallbackInstalled = true
@@ -1075,6 +1125,31 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
             return conn
         }
         throw IllegalStateException(AccountSessionLanguage.text("网络重定向次数过多", "Too many network redirects"))
+    }
+
+    @Command
+    fun takeSharedPayload(invoke: Invoke) {
+        val next = takeNextSharedPayload()
+        if (next == null) {
+            invoke.resolve(
+                JSObject().apply {
+                    put("hasPayload", false)
+                    put("text", "")
+                    put("url", "")
+                    put("title", "")
+                    put("receivedAtMs", 0L)
+                },
+            )
+            return
+        }
+        val ret = JSObject().apply {
+            put("hasPayload", true)
+            put("text", next.optString("text", ""))
+            put("url", next.optString("url", ""))
+            put("title", next.optString("title", ""))
+            put("receivedAtMs", next.optLong("receivedAtMs", 0L))
+        }
+        invoke.resolve(ret)
     }
 
     @Command

@@ -167,17 +167,115 @@ private struct ScanQrCodeResult: Encodable {
   let cancelled: Bool
 }
 
+private struct SharedPayloadResult: Encodable {
+  let hasPayload: Bool
+  let text: String
+  let url: String
+  let title: String
+  let receivedAtMs: UInt64
+}
+
 @_cdecl("init_plugin_account_session")
 func initPlugin() -> Plugin {
   return AccountSessionPlugin()
 }
 
 public class AccountSessionPlugin: Plugin {
+  private static let sharedLock = NSLock()
+  private static var pendingSharedPayloads: [SharedPayloadResult] = []
+  private static weak var activePlugin: AccountSessionPlugin?
+  private static let maxSharedQueue = 10
+  private static let maxSharedTextLen = 12_000
+  private static let maxSharedUrlLen = 2_000
+  private static let maxSharedTitleLen = 200
+
   private weak var hostWebView: WKWebView?
   private weak var hostWebViewSuperview: UIView?
   private var hostWebViewConstraints: [NSLayoutConstraint] = []
   private var orientationObserver: NSObjectProtocol?
   private var activeObserver: NSObjectProtocol?
+
+  public static func enqueueSharedPayload(text: String, url: String = "", title: String = "") {
+    let cleanText = String(text.trimmingCharacters(in: .whitespacesAndNewlines).prefix(maxSharedTextLen))
+    let cleanUrl = String(url.trimmingCharacters(in: .whitespacesAndNewlines).prefix(maxSharedUrlLen))
+    let cleanTitle = String(title.trimmingCharacters(in: .whitespacesAndNewlines).prefix(maxSharedTitleLen))
+    guard !cleanText.isEmpty || !cleanUrl.isEmpty || !cleanTitle.isEmpty else { return }
+
+    let nowMs = UInt64(Date().timeIntervalSince1970 * 1000.0)
+    let item = SharedPayloadResult(
+      hasPayload: true,
+      text: cleanText,
+      url: cleanUrl,
+      title: cleanTitle,
+      receivedAtMs: nowMs
+    )
+    sharedLock.lock()
+    if pendingSharedPayloads.count >= maxSharedQueue {
+      pendingSharedPayloads.removeFirst()
+    }
+    pendingSharedPayloads.append(item)
+    let plugin = activePlugin
+    sharedLock.unlock()
+
+    try? plugin?.trigger("sharedPayload", data: item)
+  }
+
+  @discardableResult
+  public static func handleIncomingShareUrl(_ incomingUrl: URL) -> Bool {
+    guard let scheme = incomingUrl.scheme?.lowercased(), scheme == "agentme" else {
+      return false
+    }
+    let host = incomingUrl.host?.lowercased() ?? ""
+    guard host == "share" else {
+      return false
+    }
+    guard let components = URLComponents(url: incomingUrl, resolvingAgainstBaseURL: false) else {
+      return false
+    }
+    var text = ""
+    var urlStr = ""
+    var title = ""
+    for item in components.queryItems ?? [] {
+      switch item.name.lowercased() {
+      case "text": text = item.value ?? ""
+      case "url": urlStr = item.value ?? ""
+      case "title": title = item.value ?? ""
+      default: break
+      }
+    }
+    if !urlStr.isEmpty {
+      let trimmedUrl = urlStr.trimmingCharacters(in: .whitespacesAndNewlines)
+      if let parsed = URL(string: trimmedUrl),
+         let s = parsed.scheme?.lowercased(),
+         s == "http" || s == "https" {
+        urlStr = trimmedUrl
+      } else {
+        urlStr = ""
+      }
+    }
+    guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+      || !urlStr.isEmpty
+      || !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+      return false
+    }
+    enqueueSharedPayload(text: text, url: urlStr, title: title)
+    return true
+  }
+
+  private static func takeNextSharedPayload() -> SharedPayloadResult {
+    sharedLock.lock()
+    defer { sharedLock.unlock() }
+    if !pendingSharedPayloads.isEmpty {
+      return pendingSharedPayloads.removeFirst()
+    }
+    return SharedPayloadResult(
+      hasPayload: false,
+      text: "",
+      url: "",
+      title: "",
+      receivedAtMs: 0
+    )
+  }
 
   deinit {
     if let observer = orientationObserver {
@@ -275,6 +373,9 @@ public class AccountSessionPlugin: Plugin {
   }
 
   @objc public override func load(webview: WKWebView) {
+    Self.sharedLock.lock()
+    Self.activePlugin = self
+    Self.sharedLock.unlock()
     let setup = { [weak self, weak webview] in
       guard let self = self, let webview = webview else { return }
       self.hostWebView = webview
@@ -334,6 +435,10 @@ public class AccountSessionPlugin: Plugin {
     } catch {
       invoke.reject(error.localizedDescription)
     }
+  }
+
+  @objc public func takeSharedPayload(_ invoke: Invoke) {
+    invoke.resolve(Self.takeNextSharedPayload())
   }
 
   @objc public func subscribeEvents(_ invoke: Invoke) {

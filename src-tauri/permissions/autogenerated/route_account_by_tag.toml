@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-route-account-by-tag"
+description = "Enables the route_account_by_tag command without any pre-configured scope."
+commands.allow = ["route_account_by_tag"]
+
+[[permission]]
+identifier = "deny-route-account-by-tag"
+description = "Denies the route_account_by_tag command without any pre-configured scope."
+commands.deny = ["route_account_by_tag"]

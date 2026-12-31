@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-scan-muse-workspace"
+description = "Enables the scan_muse_workspace command without any pre-configured scope."
+commands.allow = ["scan_muse_workspace"]
+
+[[permission]]
+identifier = "deny-scan-muse-workspace"
+description = "Denies the scan_muse_workspace command without any pre-configured scope."
+commands.deny = ["scan_muse_workspace"]

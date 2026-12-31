@@ -1,16 +1,22 @@
 mod runtime_log;
+mod batch_queue;
 #[cfg(desktop)]
 mod browser_bridge;
 mod builtin_browser;
+mod chrome_cdp;
 mod cookie_vault;
+mod desktop_capture;
 mod group_orchestrator;
 mod group_transport;
 #[cfg(desktop)]
 mod im_channel;
+mod local_kb;
+mod mcp_client;
 #[cfg(desktop)]
 mod memory_pressure;
 #[cfg(desktop)]
 mod muse_native_bridge;
+mod muse_superpowers;
 mod note_agent;
 mod platform;
 mod protocol_client;
@@ -29,17 +35,19 @@ mod storage;
 mod sync_bundle;
 mod updater;
 
+use mcp_client::McpToolInfo;
 use platform::ProxyTestResult;
 use session_manager::{
   AccountHealthCheckReport, CachedMediaPayload, DesktopMemorySummary, ImportSyncBundleResponse,
-  ManagerSnapshot, ScanQrResult, SessionManager, APP_TITLE,
+  ManagerSnapshot, McpToolApprovalItem, MuseApprovalStateResponse, NoteExportResponse,
+  ScanQrResult, SessionManager, APP_TITLE,
 };
 use singbox_sidecar::{LocalClashControllerInfo, LocalClashDiscoveryResult};
 use site_adapters::SiteAdaptersSnapshot;
 use storage::{
   AccountKey, BrowserBridgeStatus, ExternalAgentKind, GroupMemberRole, GroupSharedSkill,
   GroupWorkflowMode, ImChannelConfig, ImChannelRuntimeStatus, ImWechatQrPollResult,
-  ImWechatQrStartResult, SubscriptionNode,
+  ImWechatQrStartResult, McpClientServerRecord, SubscriptionNode,
 };
 use sync_bundle::{
   CloudSyncConfigQrResult, CloudSyncPushResult, CloudSyncRequestConfig, CloudSyncTestResult,
@@ -1178,8 +1186,8 @@ async fn send_direct_message(
   content: String,
   attachments: Option<Vec<crate::protocol_client::DirectUploadAttachment>>,
 ) -> Result<ManagerSnapshot, String> {
-  if webview.label() != "manager" {
-    return Err("仅账号管理页可以发送单聊消息".to_string());
+  if !matches!(webview.label(), "manager" | "quick-ask") {
+    return Err("仅账号管理页或全局快问可以发送单聊消息".to_string());
   }
   mgr
     .send_direct_message(&app, &provider_id, &uuid, &content, attachments)
@@ -1225,13 +1233,17 @@ async fn cancel_direct_message(
   webview: tauri::Webview,
   provider_id: String,
   uuid: String,
-  msg_id: String,
+  msg_id: Option<String>,
+  message_id: Option<String>,
 ) -> Result<ManagerSnapshot, String> {
-  if webview.label() != "manager" {
-    return Err("仅账号管理页可以停止单聊回复".to_string());
+  if !matches!(webview.label(), "manager" | "quick-ask") {
+    return Err("仅账号管理页或全局快问可以停止单聊回复".to_string());
   }
+  let target_msg_id = msg_id
+    .or(message_id)
+    .ok_or_else(|| "缺少待取消的消息 ID".to_string())?;
   mgr
-    .cancel_direct_message(&app, &provider_id, &uuid, &msg_id)
+    .cancel_direct_message(&app, &provider_id, &uuid, &target_msg_id)
     .await
 }
 
@@ -1823,6 +1835,7 @@ async fn get_custom_reply_sound_data_url(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 async fn update_app_settings(
   app: AppHandle,
   mgr: State<'_, Arc<SessionManager>>,
@@ -1846,6 +1859,10 @@ async fn update_app_settings(
   notify_only_when_background: Option<bool>,
   persistent_keep_alive_enabled: Option<bool>,
   mask_account_email: Option<bool>,
+  auto_quota_relay_enabled: Option<bool>,
+  quick_ask_shortcut: Option<String>,
+  floating_ball_enabled: Option<bool>,
+  muse_approval_mode: Option<String>,
 ) -> Result<ManagerSnapshot, String> {
   if webview.label() != "manager" {
     return Err("仅账号管理页可以修改应用设置".to_string());
@@ -1872,6 +1889,10 @@ async fn update_app_settings(
       notify_only_when_background,
       persistent_keep_alive_enabled,
       mask_account_email,
+      auto_quota_relay_enabled,
+      quick_ask_shortcut,
+      floating_ball_enabled,
+      muse_approval_mode,
     )
     .await
 }
@@ -1925,6 +1946,7 @@ async fn delete_direct_chat_topic(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 async fn save_prompt_template(
   app: AppHandle,
   mgr: State<'_, Arc<SessionManager>>,
@@ -1933,12 +1955,51 @@ async fn save_prompt_template(
   shortcut: String,
   title: String,
   content: String,
+  tags: Option<Vec<String>>,
+  persona_prompt: Option<String>,
 ) -> Result<ManagerSnapshot, String> {
   if webview.label() != "manager" {
     return Err("仅账号管理页可以保存提示词模板".to_string());
   }
   mgr
-    .save_prompt_template(&app, id.as_deref(), &shortcut, &title, &content)
+    .save_prompt_template(
+      &app,
+      id.as_deref(),
+      &shortcut,
+      &title,
+      &content,
+      tags,
+      persona_prompt,
+    )
+    .await
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn upsert_prompt_template(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  id: Option<String>,
+  shortcut: String,
+  title: String,
+  content: String,
+  tags: Option<Vec<String>>,
+  persona_prompt: Option<String>,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以保存提示词模板".to_string());
+  }
+  mgr
+    .save_prompt_template(
+      &app,
+      id.as_deref(),
+      &shortcut,
+      &title,
+      &content,
+      tags,
+      persona_prompt,
+    )
     .await
 }
 
@@ -1968,8 +2029,8 @@ async fn upsert_note(
   pinned: bool,
   source_label: Option<String>,
 ) -> Result<ManagerSnapshot, String> {
-  if webview.label() != "manager" {
-    return Err("仅账号管理页可以保存笔记".to_string());
+  if !matches!(webview.label(), "manager" | "quick-ask") {
+    return Err("仅账号管理页或全局快问可以保存笔记".to_string());
   }
   mgr
     .upsert_note(
@@ -3267,11 +3328,15 @@ async fn create_group_chat(
   webview: tauri::Webview,
   name: String,
   members: Vec<AccountKey>,
+  mcp_server_ids: Option<Vec<String>>,
+  mcp_allowed_tools: Option<Vec<String>>,
 ) -> Result<ManagerSnapshot, String> {
   if webview.label() != "manager" {
     return Err("仅账号管理页可以创建群聊".to_string());
   }
-  mgr.create_group_chat(&app, name, members).await
+  mgr
+    .create_group_chat(&app, name, members, mcp_server_ids, mcp_allowed_tools)
+    .await
 }
 
 #[tauri::command]
@@ -3282,11 +3347,22 @@ async fn update_group_chat(
   group_id: String,
   name: String,
   members: Vec<AccountKey>,
+  mcp_server_ids: Option<Vec<String>>,
+  mcp_allowed_tools: Option<Vec<String>>,
 ) -> Result<ManagerSnapshot, String> {
   if webview.label() != "manager" {
     return Err("仅账号管理页可以编辑群聊".to_string());
   }
-  mgr.update_group_chat(&app, group_id, name, members).await
+  mgr
+    .update_group_chat(
+      &app,
+      group_id,
+      name,
+      members,
+      mcp_server_ids,
+      mcp_allowed_tools,
+    )
+    .await
 }
 
 #[tauri::command]
@@ -3606,11 +3682,39 @@ async fn window_control(
   webview: tauri::Webview,
   action: String,
 ) -> Result<(), String> {
-  if webview.label() != "manager" {
-    return Err("仅账号管理页可以控制主窗口".to_string());
+  let label = webview.label();
+  if !matches!(label, "manager" | "quick-ask" | "floating-ball") {
+    return Err("仅受信任的应用窗口可以执行窗口控制".to_string());
   }
   #[cfg(desktop)]
   {
+    if action == "show" {
+      platform::restore_and_focus_main_window(&app);
+      return Ok(());
+    }
+    if label != "manager" {
+      if let Some(sub_win) = app.get_webview_window(label) {
+        match action.as_str() {
+          "start_dragging" => {
+            sub_win
+              .start_dragging()
+              .map_err(|e| format!("窗口拖拽失败: {e}"))?;
+          }
+          "close" => {
+            sub_win
+              .close()
+              .map_err(|e| format!("关闭窗口失败: {e}"))?;
+          }
+          "hide" => {
+            sub_win
+              .hide()
+              .map_err(|e| format!("隐藏窗口失败: {e}"))?;
+          }
+          _ => {}
+        }
+      }
+      return Ok(());
+    }
     let Some(win) = app.get_window("main") else {
       return Ok(());
     };
@@ -3638,6 +3742,459 @@ async fn window_control(
   #[cfg(not(desktop))]
   let _ = (app, action);
   Ok(())
+}
+
+#[tauri::command]
+async fn save_mcp_client_server(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  server: McpClientServerRecord,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以管理 MCP 服务器".to_string());
+  }
+  mgr.save_mcp_client_server(&app, server).await
+}
+
+#[tauri::command]
+async fn delete_mcp_client_server(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  server_id: String,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以删除 MCP 服务器".to_string());
+  }
+  mgr.delete_mcp_client_server(&app, &server_id).await
+}
+
+#[tauri::command]
+async fn import_mcp_client_servers(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  raw_json: String,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以导入 MCP 服务器配置".to_string());
+  }
+  mgr.import_mcp_client_servers(&app, &raw_json).await
+}
+
+#[tauri::command]
+async fn test_mcp_client_server(
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  server_id: String,
+) -> Result<Vec<McpToolInfo>, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以测试 MCP 服务器".to_string());
+  }
+  mgr.test_mcp_client_server(&server_id).await
+}
+
+#[tauri::command]
+async fn list_mcp_pending_approvals(
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+) -> Result<Vec<McpToolApprovalItem>, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以查看 MCP 审批列表".to_string());
+  }
+  Ok(mgr.list_mcp_pending_approvals())
+}
+
+#[tauri::command]
+async fn resolve_mcp_tool_approval(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  approval_id: String,
+  approve: bool,
+) -> Result<Vec<McpToolApprovalItem>, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以审批 MCP 工具调用".to_string());
+  }
+  mgr.resolve_mcp_tool_approval(&app, &approval_id, approve)
+}
+
+#[tauri::command]
+async fn route_account_by_tag(
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  tag: String,
+  provider_id: Option<String>,
+) -> Result<Option<AccountKey>, String> {
+  if !matches!(webview.label(), "manager" | "quick-ask") {
+    return Err("仅账号管理页或全局快问可以按标签路由账号".to_string());
+  }
+  Ok(mgr.route_account_by_tag(&tag, provider_id.as_deref()).await)
+}
+
+#[tauri::command]
+async fn clip_active_webview_to_note(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  provider_id: Option<String>,
+  uuid: Option<String>,
+  title: Option<String>,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以执行网页一键剪藏".to_string());
+  }
+  mgr
+    .clip_active_webview_to_note(
+      &app,
+      provider_id.as_deref(),
+      uuid.as_deref(),
+      title.as_deref(),
+    )
+    .await
+}
+
+#[tauri::command]
+async fn export_note_bundle(
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  note_id: String,
+  format: String,
+) -> Result<NoteExportResponse, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以导出笔记".to_string());
+  }
+  mgr.export_note_bundle(&note_id, &format).await
+}
+
+#[tauri::command]
+async fn set_main_window_always_on_top(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  enabled: bool,
+) -> Result<bool, String> {
+  if !matches!(webview.label(), "manager" | "quick-ask") {
+    return Err("仅账号管理页或全局快问可以切换窗口置顶".to_string());
+  }
+  mgr.set_main_window_always_on_top(&app, enabled).await
+}
+
+#[tauri::command]
+async fn open_quick_ask_window(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  initial_prompt: Option<String>,
+  auto_read_clipboard: Option<bool>,
+) -> Result<(), String> {
+  if !matches!(webview.label(), "manager" | "quick-ask" | "floating-ball") {
+    return Err("仅受信任的应用窗口可以呼出全局快问".to_string());
+  }
+  mgr
+    .open_quick_ask_window(&app, initial_prompt, auto_read_clipboard.unwrap_or(false))
+    .await
+}
+
+#[tauri::command]
+async fn set_floating_ball_enabled(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  enabled: bool,
+) -> Result<ManagerSnapshot, String> {
+  if !matches!(webview.label(), "manager" | "quick-ask" | "floating-ball") {
+    return Err("仅受信任的应用窗口可以切换悬浮球状态".to_string());
+  }
+  mgr.set_floating_ball_enabled(&app, enabled).await
+}
+
+#[tauri::command]
+async fn read_local_clipboard_text(
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+) -> Result<String, String> {
+  if !matches!(webview.label(), "manager" | "quick-ask") {
+    return Err("仅账号管理页或全局快问可以读取本机剪贴板".to_string());
+  }
+  Ok(mgr.read_local_clipboard_text().await)
+}
+
+#[tauri::command]
+async fn get_muse_approval_state(
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+) -> Result<MuseApprovalStateResponse, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以查看 Muse 审批状态".to_string());
+  }
+  Ok(mgr.get_muse_approval_state())
+}
+
+#[tauri::command]
+async fn set_muse_approval_mode(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  mode: String,
+) -> Result<MuseApprovalStateResponse, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以切换 Muse 审批模式".to_string());
+  }
+  mgr.set_muse_approval_mode(&app, &mode).await
+}
+
+#[tauri::command]
+async fn pause_muse_takeover(
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  account_uuid: String,
+) -> Result<serde_json::Value, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以暂停接管 Muse 浏览器".to_string());
+  }
+  Ok(mgr.pause_muse_takeover(&account_uuid))
+}
+
+#[tauri::command]
+async fn resume_muse_takeover(
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  account_uuid: String,
+) -> Result<serde_json::Value, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以交还 Muse 浏览器控制权".to_string());
+  }
+  Ok(mgr.resume_muse_takeover(&account_uuid))
+}
+
+#[tauri::command]
+async fn get_muse_takeover_state(
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  account_uuid: String,
+) -> Result<serde_json::Value, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以查看 Muse 接管状态".to_string());
+  }
+  Ok(mgr.get_muse_takeover_state(&account_uuid))
+}
+
+#[tauri::command]
+async fn discover_chrome_binaries(
+  webview: tauri::Webview,
+) -> Result<Vec<chrome_cdp::ChromeBinaryInfo>, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以扫描本机浏览器".to_string());
+  }
+  tokio::task::spawn_blocking(chrome_cdp::discover_chrome_binaries)
+    .await
+    .map_err(|e| format!("扫描本机 Chrome 失败: {e}"))
+}
+
+#[tauri::command]
+async fn list_account_chrome_profiles(
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+) -> Result<Vec<chrome_cdp::AccountChromeProfileSummary>, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以查看独立 Chrome 配置".to_string());
+  }
+  Ok(mgr.list_account_chrome_profiles().await)
+}
+
+#[tauri::command]
+async fn open_account_chrome_profile(
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  provider_id: String,
+  uuid: String,
+  start_url: Option<String>,
+) -> Result<serde_json::Value, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以启动独立真 Chrome".to_string());
+  }
+  mgr
+    .open_account_chrome_profile(&provider_id, &uuid, start_url.as_deref())
+    .await
+}
+
+#[tauri::command]
+async fn sync_muse_extension_to_profile(
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  source_uuid: String,
+  target_uuid: String,
+) -> Result<chrome_cdp::InstalledExtensionInfo, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以同步官方 Muse 扩展".to_string());
+  }
+  mgr
+    .sync_muse_extension_to_profile(&source_uuid, &target_uuid)
+    .await
+}
+
+#[tauri::command]
+async fn get_chrome_cdp_traces(
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+) -> Result<Vec<chrome_cdp::ChromeActionTraceEntry>, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以查看 Chrome 动作轨迹".to_string());
+  }
+  Ok(mgr.get_chrome_cdp_traces())
+}
+
+#[tauri::command]
+async fn search_local_kb(
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  query: String,
+  top_k: Option<usize>,
+  max_chars: Option<usize>,
+) -> Result<String, String> {
+  if !matches!(webview.label(), "manager" | "quick-ask") {
+    return Err("仅账号管理页或全局快问可以检索本地知识库".to_string());
+  }
+  Ok(mgr.search_local_kb(&query, top_k, max_chars).await)
+}
+
+#[tauri::command]
+async fn scan_muse_workspace(
+  webview: tauri::Webview,
+  root_dir: String,
+) -> Result<Vec<muse_superpowers::WorkspaceFileSummary>, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以扫描本地工作区".to_string());
+  }
+  let root = std::path::PathBuf::from(root_dir.trim());
+  tokio::task::spawn_blocking(move || {
+    muse_superpowers::scan_workspace_dir_summary(
+      &root,
+      muse_superpowers::DEFAULT_WORKSPACE_MAX_FILES,
+      muse_superpowers::DEFAULT_WORKSPACE_MAX_CHARS,
+    )
+    .map(|summary| summary.files)
+  })
+  .await
+  .map_err(|e| format!("扫描工作区任务异常: {e}"))?
+}
+
+#[tauri::command]
+async fn extract_muse_artifacts(
+  webview: tauri::Webview,
+  markdown: String,
+) -> Result<Vec<muse_superpowers::ExtractedArtifactFile>, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以提取对话产物".to_string());
+  }
+  Ok(muse_superpowers::extract_artifacts_from_markdown(&markdown))
+}
+
+#[tauri::command]
+async fn preview_muse_artifact_write(
+  webview: tauri::Webview,
+  root_dir: String,
+  rel_path: String,
+  content: String,
+) -> Result<muse_superpowers::FileWriteDiffPreview, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以预览工作区写入差异".to_string());
+  }
+  let root = std::path::PathBuf::from(root_dir.trim());
+  tokio::task::spawn_blocking(move || {
+    muse_superpowers::preview_artifact_write(&root, &rel_path, &content)
+  })
+  .await
+  .map_err(|e| format!("生成写入预览任务异常: {e}"))?
+}
+
+#[tauri::command]
+async fn apply_muse_artifact_write(
+  webview: tauri::Webview,
+  root_dir: String,
+  rel_path: String,
+  content: String,
+) -> Result<(), String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以写入工作区文件".to_string());
+  }
+  let root = std::path::PathBuf::from(root_dir.trim());
+  tokio::task::spawn_blocking(move || {
+    muse_superpowers::apply_artifact_write(&root, &rel_path, &content).map(|_| ())
+  })
+  .await
+  .map_err(|e| format!("写入工作区文件任务异常: {e}"))?
+}
+
+#[tauri::command]
+async fn build_muse_handoff_pack(
+  webview: tauri::Webview,
+  goal: String,
+  recent_messages: Vec<String>,
+  active_url: Option<String>,
+  artifacts: Vec<String>,
+) -> Result<muse_superpowers::MuseHandoffPack, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以生成任务交接包".to_string());
+  }
+  Ok(muse_superpowers::build_muse_handoff_pack(
+    &goal,
+    &recent_messages,
+    active_url.as_deref(),
+    &artifacts,
+  ))
+}
+
+#[tauri::command]
+async fn capture_region_screenshot(
+  webview: tauri::Webview,
+) -> Result<Option<String>, String> {
+  if !matches!(webview.label(), "manager" | "quick-ask") {
+    return Err("仅账号管理页或全局快问可以触发框选截图".to_string());
+  }
+  tokio::task::spawn_blocking(desktop_capture::capture_region_screenshot_base64)
+    .await
+    .map_err(|e| format!("框选截图任务异常: {e}"))?
+}
+
+#[tauri::command]
+async fn collect_muse_gallery(
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+) -> Result<Vec<muse_superpowers::MuseGalleryItem>, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以加载 Muse 灵感画廊".to_string());
+  }
+  Ok(mgr.collect_muse_gallery().await)
+}
+
+#[tauri::command]
+async fn parse_batch_tasks(
+  webview: tauri::Webview,
+  raw: String,
+) -> Result<Vec<batch_queue::BatchTaskItem>, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以解析批量任务".to_string());
+  }
+  batch_queue::parse_batch_input(&raw, batch_queue::BatchInputFormat::Auto, 2)
+}
+
+#[tauri::command]
+async fn export_batch_results(
+  webview: tauri::Webview,
+  items: Vec<batch_queue::BatchTaskItem>,
+  format: String,
+) -> Result<String, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以导出批量任务结果".to_string());
+  }
+  match format.trim().to_ascii_lowercase().as_str() {
+    "md" | "markdown" => Ok(batch_queue::export_results_markdown(&items)),
+    "csv" | "" => Ok(batch_queue::export_results_csv(&items, true)),
+    other => Err(format!("不支持的导出格式：{other}（支持 csv / md）")),
+  }
 }
 
 #[cfg(desktop)]
@@ -4253,6 +4810,40 @@ pub fn run() {
       delete_im_channel,
       start_wechat_ilink_qr_login,
       poll_wechat_ilink_qr_login,
+      save_mcp_client_server,
+      delete_mcp_client_server,
+      import_mcp_client_servers,
+      test_mcp_client_server,
+      list_mcp_pending_approvals,
+      resolve_mcp_tool_approval,
+      upsert_prompt_template,
+      route_account_by_tag,
+      clip_active_webview_to_note,
+      export_note_bundle,
+      set_main_window_always_on_top,
+      open_quick_ask_window,
+      set_floating_ball_enabled,
+      read_local_clipboard_text,
+      get_muse_approval_state,
+      set_muse_approval_mode,
+      pause_muse_takeover,
+      resume_muse_takeover,
+      get_muse_takeover_state,
+      discover_chrome_binaries,
+      list_account_chrome_profiles,
+      open_account_chrome_profile,
+      sync_muse_extension_to_profile,
+      get_chrome_cdp_traces,
+      search_local_kb,
+      scan_muse_workspace,
+      extract_muse_artifacts,
+      preview_muse_artifact_write,
+      apply_muse_artifact_write,
+      build_muse_handoff_pack,
+      capture_region_screenshot,
+      collect_muse_gallery,
+      parse_batch_tasks,
+      export_batch_results,
     ])
     .build(tauri::generate_context!())
     .expect("error while building tauri application")

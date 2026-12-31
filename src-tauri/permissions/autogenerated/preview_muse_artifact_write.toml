@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-preview-muse-artifact-write"
+description = "Enables the preview_muse_artifact_write command without any pre-configured scope."
+commands.allow = ["preview_muse_artifact_write"]
+
+[[permission]]
+identifier = "deny-preview-muse-artifact-write"
+description = "Denies the preview_muse_artifact_write command without any pre-configured scope."
+commands.deny = ["preview_muse_artifact_write"]

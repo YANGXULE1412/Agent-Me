@@ -2756,6 +2756,7 @@ impl SessionManager {
     Ok(snap)
   }
 
+  #[allow(clippy::too_many_arguments)]
   pub async fn save_prompt_template(
     &self,
     app: &AppHandle,
@@ -2763,6 +2764,8 @@ impl SessionManager {
     raw_shortcut: &str,
     raw_title: &str,
     raw_content: &str,
+    raw_tags: Option<Vec<String>>,
+    raw_persona_prompt: Option<String>,
   ) -> Result<ManagerSnapshot, String> {
     let shortcut = raw_shortcut
       .trim()
@@ -2783,7 +2786,25 @@ impl SessionManager {
     if content.is_empty() {
       return Err("模板内容不能为空".to_string());
     }
+    let clean_tags: Option<Vec<String>> = raw_tags.map(|list| {
+      let mut out = Vec::new();
+      for raw_tag in list {
+        let t: String = raw_tag.trim().trim_start_matches('#').chars().take(24).collect();
+        if !t.is_empty() && !out.iter().any(|x: &String| x.eq_ignore_ascii_case(&t)) {
+          out.push(t);
+          if out.len() >= 10 {
+            break;
+          }
+        }
+      }
+      out
+    });
+    let clean_persona_opt: Option<Option<String>> = raw_persona_prompt.map(|raw| {
+      let s: String = raw.trim().chars().take(4000).collect();
+      if s.is_empty() { None } else { Some(s) }
+    });
     let clean_id = id.map(str::trim).filter(|s| !s.is_empty());
+    let now = now_ms();
     let snap = {
       let mut locked = self.inner.lock().await;
       if locked.store.prompt_templates.iter().any(|t| {
@@ -2801,12 +2822,22 @@ impl SessionManager {
           existing.shortcut = shortcut;
           existing.title = title;
           existing.content = content;
+          if let Some(tags) = clean_tags {
+            existing.tags = tags;
+          }
+          if let Some(persona) = clean_persona_opt {
+            existing.persona_prompt = persona;
+          }
+          existing.updated_at_ms = now;
         } else {
           locked.store.prompt_templates.push(PromptTemplate {
             id: target_id.to_string(),
             shortcut,
             title,
             content,
+            tags: clean_tags.unwrap_or_default(),
+            persona_prompt: clean_persona_opt.flatten(),
+            updated_at_ms: now,
           });
         }
       } else {
@@ -2815,6 +2846,9 @@ impl SessionManager {
           shortcut,
           title,
           content,
+          tags: clean_tags.unwrap_or_default(),
+          persona_prompt: clean_persona_opt.flatten(),
+          updated_at_ms: now,
         });
       }
       self.mark_store_dirty();

@@ -1,7 +1,7 @@
 import { escapeHtml, getLanguage, t, tBackend, tHtml } from "../i18n";
 import { REPLY_SOUND_PRESETS } from "../constants/ui";
 import type { ModalMode, SettingsTab } from "../state/uiTypes";
-import type { ManagerSnapshot } from "../types";
+import type { ManagerSnapshot, MuseApprovalMode } from "../types";
 import { isMobilePlatform, supportsAccountProxy } from "../utils/accountHelpers";
 import { resolveReplySoundPreset } from "../utils/sound";
 
@@ -13,6 +13,11 @@ export interface SettingsModalRenderDeps {
   keepAliveNowBusy: boolean;
   keepAliveNowFeedback: string;
   renderImCard: () => string;
+  autoQuotaRelayEnabled?: boolean;
+  quickAskShortcut?: string;
+  floatingBallEnabled?: boolean;
+  mcpPendingApprovalsCount?: number;
+  museApprovalMode?: MuseApprovalMode;
 }
 
 export function renderSettingsModalHtml(
@@ -132,6 +137,28 @@ export function renderSettingsModalHtml(
           </div>
           ${state.globalShortcutError && !modal.error ? `<div class="modal-hint error-hint">${escapeHtml(tBackend(state.globalShortcutError))}</div>` : ""}
         </div>
+        <div class="setting-field">
+          <div class="setting-field-head">
+            <label class="modal-desc" for="modal-quick-ask-shortcut-input">${tHtml("全局快问浮窗快捷键")}</label>
+          </div>
+          <input id="modal-quick-ask-shortcut-input" class="modal-input" maxlength="80" placeholder="${tHtml("Alt+Q（留空禁用）")}" value="${escapeHtml(deps.quickAskShortcut ?? state.settings.quickAskShortcut ?? "")}" autocomplete="off" spellcheck="false" ${saving ? "disabled" : ""} />
+          <div class="preset-chips">
+            ${[
+              { label: "Alt+Q", val: "Alt+Q" },
+              { label: "Cmd/Ctrl+Shift+Space", val: "CommandOrControl+Shift+Space" },
+              { label: t("禁用"), val: "" },
+            ]
+              .map(
+                (p) =>
+                  `<button class="preset-chip" data-quick-ask-shortcut-preset="${escapeHtml(p.val)}" type="button" ${saving ? "disabled" : ""}>${escapeHtml(p.label)}</button>`
+              )
+              .join("")}
+          </div>
+        </div>
+        <label class="setting-row" for="modal-floating-ball-checkbox">
+          <span class="setting-label">${tHtml("启用桌面悬浮窗 / 贴边悬浮球（默认关闭）")}</span>
+          <input id="modal-floating-ball-checkbox" class="setting-checkbox" type="checkbox" ${deps.floatingBallEnabled ? "checked" : ""} ${saving ? "disabled" : ""} />
+        </label>
       </div>
       `
           : ""
@@ -145,6 +172,24 @@ export function renderSettingsModalHtml(
           <span class="setting-label">${t("自动审批非高危权限请求")}</span>
           <input id="modal-auto-approve-checkbox" class="setting-checkbox" type="checkbox" ${modal.autoApprove ? "checked" : ""} ${saving ? "disabled" : ""} />
         </label>
+        ${(() => {
+          const curMode: MuseApprovalMode =
+            deps.museApprovalMode ??
+            state.settings.museApprovalMode ??
+            (modal.autoApprove ? "smartSafe" : "manual");
+          return `
+        <div class="setting-field">
+          <div class="setting-field-head">
+            <label class="modal-desc" for="modal-muse-approval-mode-select">${tHtml("Muse 审批策略")}</label>
+            <button id="settings-open-muse-approval-log-btn" class="mini-btn" type="button" ${saving ? "disabled" : ""}>${tHtml("查看审批日志与 Muse 工作台")}</button>
+          </div>
+          <select id="modal-muse-approval-mode-select" class="modal-input" ${saving ? "disabled" : ""}>
+            <option value="manual" ${curMode === "manual" ? "selected" : ""}>${tHtml("手动审批")}</option>
+            <option value="smartSafe" ${curMode === "smartSafe" ? "selected" : ""}>${tHtml("安全分级自动审批（默认）")}</option>
+            <option value="approveAll" ${curMode === "approveAll" ? "selected" : ""}>${tHtml("全部自动审批（切走账号后台照样通过）")}</option>
+          </select>
+        </div>`;
+        })()}
         <label class="setting-row" for="modal-protocol-transport-checkbox">
           <span class="setting-label">${tHtml("协议直连加速（失败自动回退网页）")}</span>
           <input id="modal-protocol-transport-checkbox" class="setting-checkbox" type="checkbox" ${modal.enableProtocolTransport ? "checked" : ""} ${saving ? "disabled" : ""} />
@@ -249,6 +294,10 @@ export function renderSettingsModalHtml(
           <span class="setting-label">${tHtml("主号限额/失效时自动切换备用号（单聊 / 群聊 / 定时任务）")}</span>
           <input id="modal-auto-failover-checkbox" class="setting-checkbox" type="checkbox" ${modal.autoFailoverEnabled ? "checked" : ""} ${saving ? "disabled" : ""} />
         </label>
+        <label class="setting-row" for="modal-auto-quota-relay-checkbox">
+          <span class="setting-label">${tHtml("单聊额度耗尽时自动携上下文接力至同平台备用号")}</span>
+          <input id="modal-auto-quota-relay-checkbox" class="setting-checkbox" type="checkbox" ${deps.autoQuotaRelayEnabled ?? Boolean(state.settings.autoQuotaRelayEnabled) ? "checked" : ""} ${saving ? "disabled" : ""} />
+        </label>
       </div>
       ${
         mhAccounts.length > 0
@@ -341,8 +390,34 @@ export function renderSettingsModalHtml(
       </div>
     `;
 
+  const mcpServerCount = (state.mcpClientServers ?? []).length;
+  const mcpPendingCount = deps.mcpPendingApprovalsCount ?? 0;
   const integrationsTabHtml = `
       ${state.platform === "macos" || state.platform === "windows" ? '<div id="local-controls"></div>' : ""}
+      ${
+        !isMobile
+          ? `
+      <div class="settings-group-card">
+        <div class="setting-field-head">
+          <div class="settings-card-heading">
+            <div class="settings-group-title">${tHtml("独立真 Chrome · 官方 Muse 插件（默认）")}</div>
+            <div class="modal-hint">${tHtml("为每个账号启动独立隔离的真 Chrome 并挂载本号代理，官方 Muse 插件安装一次即可一键同步至全部账号。")}</div>
+          </div>
+          <button id="settings-open-chrome-profile-btn" class="btn mini-test-btn primary" type="button" ${saving ? "disabled" : ""}>${tHtml("真 Chrome")}</button>
+        </div>
+      </div>
+      `
+          : ""
+      }
+      <div class="settings-group-card">
+        <div class="setting-field-head">
+          <div class="settings-card-heading">
+            <div class="settings-group-title">${tHtml("MCP 外部工具服务（MCP Client）")}${mcpPendingCount > 0 ? ` <span class="me-update-badge">${tHtml("{0} 项待审批", mcpPendingCount)}</span>` : ""}</div>
+            <div class="modal-hint">${tHtml("接入 stdio 或 HTTP/SSE MCP Server，供群聊与定时任务安全调用外部工具。")}</div>
+          </div>
+          <button id="settings-open-mcp-client-btn" class="btn mini-test-btn" type="button" ${saving ? "disabled" : ""}>${tHtml("管理 ({0})", mcpServerCount)}</button>
+        </div>
+      </div>
       ${
         supportsProxy
           ? `

@@ -33,6 +33,15 @@ const BB_READ_PAGE_RE =
 const BB_SHORT_FOLLOWUP_RE =
   /^(?:点第?[一二三四五六七八九十\d]+个?|打开第[一二三四五六七八九十\d]+个?|看第[一二三四五六七八九十\d]+个?|下一页|上一页|往下翻|往上翻|往下滑|往上滑|再往下|继续往下|继续翻|返回|后退|刷新|搜.+|打开.+|点击.+)$/;
 
+const ICON_BACK = `<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 3.5 5.5 8 10 12.5"/></svg>`;
+const ICON_FORWARD = `<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 3.5 10.5 8 6 12.5"/></svg>`;
+const ICON_LOCK = `<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3.5" y="7" width="9" height="6.5" rx="1.5"/><path d="M5.5 7V5.2a2.5 2.5 0 0 1 5 0V7"/></svg>`;
+const ICON_GLOBE = `<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="5.5"/><path d="M2.8 8h10.4M8 2.5a8 8 0 0 1 0 11M8 2.5a8 8 0 0 0 0 11"/></svg>`;
+const ICON_MORE = `<svg viewBox="0 0 16 16" width="14" height="14" fill="currentColor" aria-hidden="true"><circle cx="3.5" cy="8" r="1.2"/><circle cx="8" cy="8" r="1.2"/><circle cx="12.5" cy="8" r="1.2"/></svg>`;
+const ICON_CHROME = `<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="5.8"/><circle cx="8" cy="8" r="2.2"/><path d="M8 5.8h5.3M6.1 9.1 3.5 4.5M9.9 9.1 7.2 13.7"/></svg>`;
+const ICON_TRANSLATE = `<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12 7.2 2.5 11.4 12M4.5 9h5.4M12 10h10m-5-3v3m3 0c-.6 4.9-4.1 8.9-9 11m2-8c1.6 3.7 4.6 6.5 9 8"/></svg>`;
+const ICON_CLOSE = `<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><path d="M4.2 4.2 11.8 11.8M11.8 4.2 4.2 11.8"/></svg>`;
+
 export function shouldTriggerBuiltinBrowserControl(
   raw: string,
   autoControlEnabled = true
@@ -73,7 +82,9 @@ export interface BuiltinBrowserPaneRenderOpts {
   activeTabId: string;
   museSharing: boolean;
   pluginStatus?: MuseBrowserPluginStatus | null;
+  /** Kept for backward compatibility with main.ts; legacy vertical plugin card is retired. */
   pluginPanelOpen: boolean;
+  /** Kept for backward compatibility with main.ts; legacy vertical plugin card is retired. */
   pluginBusy: boolean;
   running: boolean;
   paused?: boolean;
@@ -99,7 +110,9 @@ const activityLabels = {
 };
 
 export function renderMuseTabActivities(
-  state: ManagerSnapshot, tabs: BuiltinBrowserTabInfo[], status?: MuseBrowserPluginStatus | null,
+  state: ManagerSnapshot,
+  tabs: BuiltinBrowserTabInfo[],
+  status?: MuseBrowserPluginStatus | null,
   now = Date.now()
 ): string {
   if (!status?.enabled || !status.tabActivities?.length) return "";
@@ -110,18 +123,104 @@ export function renderMuseTabActivities(
     const phase: MuseTabActivity["phase"] =
       item.phase === "running" && now - item.updatedAtMs >= 30_000 ? "unconfirmed" : item.phase;
     const action = activityLabels[item.action] ?? activityLabels.interact;
-    const label = phase === "running" ? action[0] : phase === "created" ? activityLabels.create[1]
-      : phase === "blank" ? "页面仍为空白" : phase === "failed" ? "操作失败"
-      : phase === "unconfirmed" ? "结果未确认" : action[1];
+    const label =
+      phase === "running"
+        ? action[0]
+        : phase === "created"
+          ? activityLabels.create[1]
+          : phase === "blank"
+            ? "页面仍为空白"
+            : phase === "failed"
+              ? "操作失败"
+              : phase === "unconfirmed"
+                ? "结果未确认"
+                : action[1];
     const name = sidebarAccountName(owner) || "Muse";
     const actionLabel = t("标签 {0} · {1}", index + 1, t(label));
     const text = `${name} · ${actionLabel}`;
     const stamp = new Date(item.updatedAtMs).toLocaleTimeString([], { hour12: false });
-    return [{ item, phase, html: `<button type="button" class="bb-task ${phase}" data-task-tab="${escapeHtml(item.tabId)}"
-      title="${escapeHtml(t("查看标签页 · {0}", text))}"><span class="bb-task-owner">${escapeHtml(name)}</span><span> · ${escapeHtml(actionLabel)}</span><time>${escapeHtml(stamp)}</time></button>` }];
+    return [
+      {
+        item,
+        phase,
+        html: `<button type="button" class="bb-task ${phase}" data-task-tab="${escapeHtml(item.tabId)}"
+          title="${escapeHtml(t("查看标签页 · {0}", text))}"><span class="bb-task-owner">${escapeHtml(name)}</span><span> · ${escapeHtml(actionLabel)}</span><time>${escapeHtml(stamp)}</time></button>`,
+      },
+    ];
   });
-  return rows.sort((a, b) => Number(b.phase === "running") - Number(a.phase === "running")
-    || b.item.sequence - a.item.sequence).map((row) => row.html).join("");
+  return rows
+    .sort(
+      (a, b) =>
+        Number(b.phase === "running") - Number(a.phase === "running") ||
+        b.item.sequence - a.item.sequence
+    )
+    .map((row) => row.html)
+    .join("");
+}
+
+function tabFaviconInitial(tab: BuiltinBrowserTabInfo): string {
+  const url = (tab.url || "").trim();
+  if (url && url !== "about:blank") {
+    try {
+      const host = new URL(/^https?:\/\//i.test(url) ? url : `https://${url}`).hostname;
+      const bare = host.replace(/^www\./i, "");
+      if (bare) return Array.from(bare)[0].toUpperCase();
+    } catch {
+      // Fall back to title initial.
+    }
+  }
+  const title = (tab.title || "").trim();
+  return title ? Array.from(title)[0].toUpperCase() : "";
+}
+
+function renderTabStripItemsHtml(
+  tabs: BuiltinBrowserTabInfo[],
+  activeTabId: string
+): string {
+  return `
+    ${tabs
+      .map((tab) => {
+        const isActive = tab.id === activeTabId;
+        const rawTitle = (tab.title || tab.url || t("新标签页")).trim();
+        const label = rawTitle.replace(/^https?:\/\//i, "").replace(/\/$/, "") || t("新标签页");
+        const initial = tabFaviconInitial(tab);
+        return `
+          <button
+            class="bb-tab ${isActive ? "active" : ""}"
+            data-bb-tab-switch="${escapeHtml(tab.id)}"
+            type="button"
+            role="tab"
+            aria-selected="${isActive ? "true" : "false"}"
+            title="${escapeHtml(rawTitle)}"
+          >
+            <span class="bb-tab-favicon" aria-hidden="true">${
+              initial
+                ? escapeHtml(initial)
+                : `<span class="bb-tab-favicon-dot"></span>`
+            }</span>
+            <span class="bb-tab-title">${escapeHtml(label)}</span>
+            ${
+              tabs.length > 1
+                ? `<span class="bb-tab-close" data-bb-tab-close="${escapeHtml(tab.id)}" role="button" aria-label="${tHtml("关闭标签页")}">×</span>`
+                : ""
+            }
+          </button>
+        `;
+      })
+      .join("")}
+    <button
+      id="bb-tab-new-btn"
+      class="bb-tab-add"
+      type="button"
+      title="${tHtml("新建标签页")}"
+      aria-label="${tHtml("新建标签页")}"
+      ${tabs.length >= 16 ? "disabled" : ""}
+    >+</button>
+  `;
+}
+
+function isSecureUrl(raw: string): boolean {
+  return /^https:\/\//i.test(raw.trim());
 }
 
 export function renderBuiltinBrowserSidePane(opts: BuiltinBrowserPaneRenderOpts): string {
@@ -133,8 +232,6 @@ export function renderBuiltinBrowserSidePane(opts: BuiltinBrowserPaneRenderOpts)
     tabs: rawTabs,
     activeTabId: rawActiveTabId,
     pluginStatus = null,
-    pluginPanelOpen,
-    pluginBusy,
     running,
     paused = false,
     step = 0,
@@ -146,6 +243,7 @@ export function renderBuiltinBrowserSidePane(opts: BuiltinBrowserPaneRenderOpts)
     autoControlEnabled = true,
     showAutoControlToggle = false,
   } = opts;
+
   const progressPct =
     running && maxSteps > 0 ? Math.max(4, Math.min(100, Math.round((step / maxSteps) * 100))) : 0;
   const showStatus = running || statusText.trim().length > 0;
@@ -155,6 +253,13 @@ export function renderBuiltinBrowserSidePane(opts: BuiltinBrowserPaneRenderOpts)
   const isBookmarked = bookmarks.some((b) => normalizeBbUrlForCompare(b.url) === curNorm);
   const proxyMode = (state.settings.builtinBrowserProxyMode || "system").trim();
   const proxyCustomActive = proxyMode !== "" && proxyMode !== "system";
+  const proxyLabel =
+    proxyMode === "active_account"
+      ? t("跟随当前账号")
+      : proxyMode === "system"
+        ? t("跟随系统")
+        : proxyMode;
+
   const tabs: BuiltinBrowserTabInfo[] =
     rawTabs.length > 0
       ? rawTabs
@@ -166,179 +271,116 @@ export function renderBuiltinBrowserSidePane(opts: BuiltinBrowserPaneRenderOpts)
           },
         ];
   const activeTabId = rawActiveTabId || tabs[0]?.id || "tab_1";
-  const hasAnyMuse = state.accounts.some((a) => a.providerId === "muse");
-  const pluginCfg = state.settings.museBrowserPlugin ?? {
-    enabled: true,
-    readOnly: false,
-    allowAllMuseBackground: true,
-    relayMode: "native_muse",
-    customRelayUrl: "",
-    deviceKey: "",
-    museKey: "",
-    localPort: 17892,
-    publicMcpUrl: "",
-    autoStartTunnel: false,
-    userConfigured: false,
-    boundMuseUuids: [],
-  };
-  const authedMuseAccounts = state.accounts.filter(
-    (a) => a.providerId === "muse" && a.authState === "authenticated"
-  );
-  const nativeConnectedSet = new Set<string>(pluginStatus?.nativeConnectedUuids ?? []);
-  const pluginRunning = Boolean(pluginStatus?.running || opts.museSharing);
-  const pluginConnected = Boolean(pluginStatus?.connected || opts.museSharing);
-  const activeMuse = pluginCfg.enabled && state.activeAccount?.providerId === "muse"
-    ? authedMuseAccounts.find((a) => a.uuid === state.activeAccount?.uuid)
-    : undefined;
-  const errorFor = (uuid: string) => pluginCfg.enabled && !nativeConnectedSet.has(uuid)
-    ? pluginStatus?.nativeErrors?.[uuid] : undefined;
-  const currentError = activeMuse && errorFor(activeMuse.uuid);
-  const pluginHasError = Boolean(pluginCfg.enabled && pluginStatus?.lastError && !pluginConnected);
-  const toolbarOnline = activeMuse ? nativeConnectedSet.has(activeMuse.uuid) : pluginConnected;
-  const toolbarError = activeMuse ? currentError : pluginHasError && pluginStatus?.lastError;
-  const toolbarLabel = toolbarError ? t("Muse 插件 · 连接失败")
-    : activeMuse && !toolbarOnline && pluginRunning ? t("当前账号 · 连接中")
-    : toolbarOnline ? t("Muse 插件 · {0} 在线", nativeConnectedSet.size || 1)
-    : pluginRunning ? t("Muse 插件 · 连接中") : pluginCfg.enabled ? t("Muse 插件 · 待机") : t("Muse 插件 · 已关闭");
-  const panelError = currentError === "代理隧道不可用" || currentError === "代理连接异常"
-    ? t("当前账号无法通过代理连接 Muse。请检查账号节点或系统代理，恢复后会自动重试。")
-    : currentError ? t("当前账号连接失败，原因是{0}。", t(currentError))
-    : pluginCfg.enabled && pluginStatus?.lastError
-      ? t("部分账号连接失败，可在对应账号旁单独重连。") : "";
-  const nativeReadyCount = nativeConnectedSet.size;
-  const activeMuseTabs = pluginStatus?.activeMuseTabs ?? 0;
+  const secure = isSecureUrl(urlInput);
+  const isEmptyPage = !urlInput.trim() || urlInput.trim() === "about:blank";
+  const loadingBarStyle = running
+    ? progressPct > 0
+      ? `width:${progressPct}%;`
+      : ""
+    : "width:0%;";
 
+  // Retire the bulky legacy vertical "Muse 原生浏览器插件 / lease-vm" card entirely.
+  // Surface native real Chrome + official Muse extension via the sleek capsule CTA pill.
   return `
     <div id="bb-split-resizer" class="bb-split-resizer" role="separator" aria-orientation="vertical" title="${tHtml("左右拖拽调整分屏宽度 · 双击恢复 50/50")}"></div>
     <section class="bb-browser-pane" style="flex:0 0 ${widthPct}%;width:${widthPct}%" aria-label="${tHtml("内置浏览器")}">
-      <div class="bb-tab-bar" role="tablist" aria-label="${tHtml("浏览器标签页")}">
-        <div class="bb-tab-bar-tabs">
-          ${tabs
-            .map((tab) => {
-              const isActive = tab.id === activeTabId;
-              const rawTitle = (tab.title || tab.url || t("新标签页")).trim();
-              const label = rawTitle.replace(/^https?:\/\//i, "");
-              return `
-                <button class="bb-tab ${isActive ? "active" : ""}" data-bb-tab-switch="${escapeHtml(tab.id)}" type="button" title="${escapeHtml(rawTitle)}">
-                  <span class="bb-tab-title">${escapeHtml(label)}</span>
-                  ${tabs.length > 1 ? `<span class="bb-tab-close" data-bb-tab-close="${escapeHtml(tab.id)}" role="button" aria-label="${tHtml("关闭标签页")}">×</span>` : ""}
-                </button>
-              `;
-            })
-            .join("")}
-          <button id="bb-tab-new-btn" class="bb-tab-add" type="button" title="${tHtml("新建标签页")}" ${tabs.length >= 16 ? "disabled" : ""}>+</button>
+      <div class="bb-chrome-header">
+        <div class="bb-tab-bar" role="tablist" aria-label="${tHtml("浏览器标签页")}">
+          <div class="bb-tab-bar-tabs">
+            ${renderTabStripItemsHtml(tabs, activeTabId)}
+          </div>
+          <div class="bb-tab-bar-actions">
+            ${running ? `<button id="bb-pause-btn" class="bb-run-pill bb-pause-btn ${paused ? "is-paused" : ""}" type="button">${paused ? tHtml("继续") : tHtml("暂停")}</button>` : ""}
+            ${running ? `<button id="bb-stop-btn" class="bb-run-pill is-stop" type="button">${tHtml("停止")}</button>` : ""}
+            <button id="bb-close-btn" class="bb-ghost-btn bb-close-btn" type="button" title="${tHtml("收起内置浏览器")}" aria-label="${tHtml("收起内置浏览器")}">${ICON_CLOSE}</button>
+          </div>
         </div>
-        <div class="bb-tab-bar-actions">
-          ${
-            showAutoControlToggle
-              ? `<button id="bb-auto-control-btn" class="wx-hdr-btn bb-direct-toggle ${autoControlEnabled ? "active" : ""}" type="button" title="${autoControlEnabled ? tHtml("关闭后仅响应 /web 或 /browser 指令，普通聊天不再自动控页") : tHtml("已关闭自动控页（仍可使用 /web 或 /browser 指令）")}">${autoControlEnabled ? tHtml("自动控页 · 开") : tHtml("自动控页 · 关")}</button>`
-              : ""
-          }
-          ${hasAnyMuse || pluginCfg.enabled || opts.museSharing ? `<button id="bb-muse-share" class="wx-hdr-btn bb-direct-toggle ${toolbarOnline ? "is-online active" : toolbarError ? "has-error" : pluginRunning ? "active" : ""}" type="button"
-            aria-expanded="${pluginPanelOpen}" title="${escapeHtml(toolbarError ? panelError : toolbarLabel)}"><span class="bb-plugin-dot ${toolbarOnline ? "ok" : toolbarError ? "err" : pluginRunning ? "warn" : ""}"></span>${escapeHtml(toolbarLabel)}</button>` : ""}
-          ${running ? `<button id="bb-pause-btn" class="mini-btn bb-pause-btn ${paused ? "is-paused" : ""}" type="button">${paused ? tHtml("继续") : tHtml("暂停")}</button>` : ""}
-          ${running ? `<button id="bb-stop-btn" class="btn danger mini-test-btn" type="button">${tHtml("停止")}</button>` : ""}
-          <button id="bb-close-btn" class="wx-hdr-btn icon-only" type="button" title="${tHtml("收起内置浏览器")}">×</button>
+
+        <header class="bb-toolbar" data-wx-drag="1">
+          <div class="bb-nav-group">
+            <button id="bb-back-btn" class="bb-ghost-btn" type="button" title="${tHtml("后退")}" aria-label="${tHtml("后退")}">${ICON_BACK}</button>
+            <button id="bb-forward-btn" class="bb-ghost-btn" type="button" title="${tHtml("前进")}" aria-label="${tHtml("前进")}">${ICON_FORWARD}</button>
+            <button id="bb-reload-btn" class="bb-ghost-btn" type="button" title="${tHtml("刷新")}" aria-label="${tHtml("刷新")}">${ICON_REFRESH}</button>
+          </div>
+
+          <div class="bb-url-capsule">
+            <span class="bb-url-scheme-icon ${secure ? "is-secure" : ""}" title="${secure ? tHtml("HTTPS 安全连接") : tHtml("网页地址")}" aria-hidden="true">${secure ? ICON_LOCK : ICON_GLOBE}</span>
+            <input
+              id="bb-url-input"
+              class="bb-url-input"
+              type="text"
+              placeholder="${tHtml("输入网址或搜索词…")}"
+              value="${escapeHtml(urlInput)}"
+              autocomplete="off"
+              spellcheck="false"
+            />
+            <button
+              id="bb-bookmark-btn"
+              class="bb-capsule-star ${isBookmarked ? "active" : ""}"
+              type="button"
+              title="${isBookmarked ? tHtml("取消书签收藏") : tHtml("收藏当前网页到书签栏")}"
+              aria-label="${isBookmarked ? tHtml("取消书签收藏") : tHtml("收藏当前网页到书签栏")}"
+            >${isBookmarked ? "★" : "☆"}</button>
+          </div>
+
+          <div class="bb-page-actions">
+            <button
+              id="bb-open-chrome-profile-btn"
+              class="bb-chrome-cta-pill"
+              data-open-chrome-profile="1"
+              type="button"
+              title="${tHtml("以独立托管真 Chrome 打开（自动挂载账号代理与官方 Muse 插件）")}"
+            >
+              ${ICON_CHROME}
+              <span class="bb-chrome-cta-full">${tHtml("真 Chrome · Muse 插件")}</span>
+              <span class="bb-chrome-cta-short">${tHtml("真 Chrome")}</span>
+            </button>
+            <button id="bb-summarize-btn" class="bb-ghost-btn bb-icon-btn" type="button" title="${tHtml("让当前 AI 总结右侧网页核心内容")}" aria-label="${tHtml("总结网页")}">${ICON_BOLT}</button>
+            <button id="bb-save-note-btn" class="bb-ghost-btn bb-icon-btn" type="button" title="${tHtml("剪藏当前网页正文到笔记本")}" aria-label="${tHtml("剪藏到笔记")}">${ICON_NOTEBOOK_SM}</button>
+
+            <details class="bb-more-menu">
+              <summary class="bb-ghost-btn bb-icon-btn" title="${tHtml("更多网页工具")}" aria-label="${tHtml("更多网页工具")}">${ICON_MORE}</summary>
+              <div class="bb-more-popover" role="menu">
+                <button id="bb-translate-btn" class="bb-menu-item" type="button" aria-pressed="false" aria-label="${tHtml("翻译为简体中文")}" title="${tHtml("翻译为简体中文（将本页正文及新增文字发送至 Google）")}">
+                  ${ICON_TRANSLATE}
+                  <span>${tHtml("翻译为简体中文")}</span>
+                </button>
+                <button id="bb-handoff-mobile-btn" class="bb-menu-item" type="button" title="${tHtml("发送到手机继续阅读（置顶跨端接力笔记）")}">
+                  ${ICON_EXPORT}
+                  <span>${tHtml("发送到手机继续读")}</span>
+                </button>
+                <button id="bb-share-group-btn" class="bb-menu-item" type="button" title="${tHtml("一键分享当前网页到群聊")}">
+                  ${ICON_GROUP}
+                  <span>${tHtml("分享网页到群聊")}</span>
+                </button>
+                <button id="bb-monitor-btn" class="bb-menu-item" type="button" title="${tHtml("定时巡检网页内容变化并提醒")}">
+                  ${ICON_HISTORY}
+                  <span>${tHtml("定时巡检变化")}</span>
+                </button>
+                <button id="bb-proxy-btn" class="bb-menu-item bb-proxy-btn ${proxyCustomActive ? "active" : ""}" type="button" title="${tHtml("切换内置浏览器代理（当前：{0}）", escapeHtml(proxyLabel))}">
+                  ${ICON_PROXY_STATUS}
+                  <span>${tHtml("代理：{0}", escapeHtml(proxyLabel))}</span>
+                </button>
+                ${
+                  showAutoControlToggle
+                    ? `<button id="bb-auto-control-btn" class="bb-menu-item bb-direct-toggle ${autoControlEnabled ? "active" : ""}" type="button" title="${autoControlEnabled ? tHtml("关闭后仅响应 /web 或 /browser 指令，普通聊天不再自动控页") : tHtml("已关闭自动控页（仍可使用 /web 或 /browser 指令）")}">
+                        <span class="bb-menu-dot ${autoControlEnabled ? "ok" : ""}" aria-hidden="true"></span>
+                        <span>${autoControlEnabled ? tHtml("自动控页 · 开") : tHtml("自动控页 · 关")}</span>
+                      </button>`
+                    : ""
+                }
+              </div>
+            </details>
+          </div>
+        </header>
+
+        <div class="bb-top-loading-track" aria-hidden="true">
+          <div class="bb-top-loading-bar ${running ? (progressPct > 0 ? "is-determinate" : "is-indeterminate") : ""}" style="${loadingBarStyle}"></div>
         </div>
       </div>
-      <header class="bb-toolbar" data-wx-drag="1">
-        <button id="bb-back-btn" class="wx-hdr-btn icon-only" type="button" title="${tHtml("后退")}">←</button>
-        <button id="bb-forward-btn" class="wx-hdr-btn icon-only" type="button" title="${tHtml("前进")}">→</button>
-        <button id="bb-translate-btn" class="wx-hdr-btn icon-only" type="button" aria-pressed="false" aria-label="${tHtml("翻译为简体中文")}" title="${tHtml("翻译为简体中文（将本页正文及新增文字发送至 Google）")}">
-          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="M3 12 7.2 2.5 11.4 12M4.5 9h5.4M12 10h10m-5-3v3m3 0c-.6 4.9-4.1 8.9-9 11m2-8c1.6 3.7 4.6 6.5 9 8"/>
-          </svg>
-        </button>
-        <button id="bb-reload-btn" class="wx-hdr-btn icon-only" type="button" title="${tHtml("刷新")}">${ICON_REFRESH}</button>
-        <input id="bb-url-input" class="bb-url-input" type="text" placeholder="${tHtml("输入网址或搜索词，Enter 打开…")}" value="${escapeHtml(urlInput)}" autocomplete="off" spellcheck="false" />
-        <div class="bb-page-actions">
-          <button id="bb-bookmark-btn" class="wx-hdr-btn bb-icon-btn bb-star-btn ${isBookmarked ? "active" : ""}" type="button" title="${isBookmarked ? tHtml("取消书签收藏") : tHtml("收藏当前网页到书签栏")}">${isBookmarked ? "★" : "☆"}</button>
-          <button id="bb-summarize-btn" class="wx-hdr-btn bb-icon-btn" type="button" title="${tHtml("让当前 AI 总结右侧网页核心内容")}">${ICON_BOLT}</button>
-          <button id="bb-save-note-btn" class="wx-hdr-btn bb-icon-btn" type="button" title="${tHtml("保存当前网页正文到笔记本")}">${ICON_NOTEBOOK_SM}</button>
-          <button id="bb-handoff-mobile-btn" class="wx-hdr-btn bb-icon-btn" type="button" title="${tHtml("发送到手机继续阅读（置顶跨端接力笔记）")}">${ICON_EXPORT}</button>
-          <button id="bb-share-group-btn" class="wx-hdr-btn bb-icon-btn" type="button" title="${tHtml("一键分享当前网页到群聊")}">${ICON_GROUP}</button>
-          <button id="bb-monitor-btn" class="wx-hdr-btn bb-icon-btn" type="button" title="${tHtml("定时巡检网页内容变化并提醒")}">${ICON_HISTORY}</button>
-          <button id="bb-proxy-btn" class="wx-hdr-btn bb-icon-btn bb-proxy-btn ${proxyCustomActive ? "active" : ""}" type="button" title="${tHtml("切换内置浏览器代理（当前：{0}）", escapeHtml(proxyMode === "active_account" ? t("跟随当前账号") : proxyMode === "system" ? t("跟随系统") : proxyMode))}">${ICON_PROXY_STATUS}</button>
-        </div>
-      </header>
+
       <div class="bb-task-strip" role="status" aria-live="polite">${renderMuseTabActivities(state, rawTabs, pluginStatus)}</div>
-      ${
-        pluginPanelOpen
-          ? `<div id="bb-muse-plugin-panel" class="bb-muse-plugin-panel">
-               <div class="bb-plugin-head">
-                 <div class="bb-plugin-title-wrap">
-                   <span class="bb-plugin-dot ${pluginConnected ? "ok" : pluginHasError ? "err" : pluginRunning ? "warn" : ""}"></span>
-                   <strong class="bb-plugin-title">${tHtml("Muse 原生浏览器插件")}</strong>
-                   <span class="bb-plugin-badge ${pluginConnected ? "ok" : pluginHasError ? "err" : pluginRunning ? "warn" : ""}">
-                     ${pluginConnected ? tHtml("已直连 · {0}/{1}", nativeReadyCount, Math.max(authedMuseAccounts.length, nativeReadyCount)) : pluginHasError ? tHtml("连接失败") : pluginRunning ? tHtml("正在连接") : pluginCfg.enabled ? tHtml("待机中") : tHtml("已关闭")}
-                   </span>
-                 </div>
-                 <div class="bb-plugin-head-actions">
-                   <button id="bb-plugin-reconnect-all" class="bb-plugin-reconn-btn" type="button" ${pluginBusy || !pluginCfg.enabled ? "disabled" : ""}>${pluginBusy ? tHtml("重连中…") : tHtml("全部重连")}</button>
-                   <button id="bb-plugin-close" class="bb-status-dismiss" type="button" title="${tHtml("收起")}">×</button>
-                 </div>
-               </div>
 
-               <div class="bb-plugin-switch-group">
-                 <label class="bb-plugin-switch-row" for="bb-plugin-enabled">
-                   <div class="bb-plugin-switch-meta">
-                     <span class="bb-plugin-switch-title">${tHtml("开启官方原生直连")}</span>
-                     <span class="bb-plugin-switch-desc">${tHtml("软件启动后自动连接所有已登录 Muse，支持网页浏览、点击与填表等完整交互")}</span>
-                   </div>
-                   <span class="bb-switch">
-                     <input id="bb-plugin-enabled" type="checkbox" ${pluginCfg.enabled ? "checked" : ""} ${pluginBusy ? "disabled" : ""} />
-                     <span class="bb-switch-slider"></span>
-                   </span>
-                 </label>
-               </div>
-
-               <div class="bb-plugin-accounts">
-                 <div class="bb-plugin-accounts-head">
-                   <span class="bb-plugin-accounts-title">${tHtml("已登录 Muse 通道状态")}</span>
-                   <div class="bb-plugin-accounts-chips">
-                     <span class="bb-plugin-chip">${tHtml("{0}/{1} 在线", nativeReadyCount, authedMuseAccounts.length)}</span>
-                     ${activeMuseTabs > 0 ? `<span class="bb-plugin-chip accent">${tHtml("{0} 独立标签页", activeMuseTabs)}</span>` : ""}
-                   </div>
-                 </div>
-                 ${
-                   authedMuseAccounts.length > 0
-                     ? `<div class="bb-plugin-account-list">
-                          ${authedMuseAccounts
-                            .map((acc) => {
-                              const online = nativeConnectedSet.has(acc.uuid);
-                              const displayName = sidebarAccountName(acc);
-                              const issue = errorFor(acc.uuid);
-                              const pending = pluginRunning && pluginCfg.enabled;
-                              const stateCls = online ? "bound" : issue ? "failed" : pending ? "connecting" : "unbound";
-                              const stateLabel = online ? tHtml("原生直连在线") : issue ? escapeHtml(t(issue)) : pending ? tHtml("正在连接…") : tHtml("未连接");
-                              return `
-                                <div class="bb-plugin-account-row">
-                                  <span class="bb-plugin-acc-avatar">${escapeHtml(Array.from(displayName)[0]?.toUpperCase() || "M")}</span>
-                                  <span class="bb-plugin-acc-name" title="${escapeHtml(displayName)}">${escapeHtml(displayName)}</span>
-                                  <span class="bb-plugin-acc-status ${stateCls}">
-                                    <span class="bb-plugin-dot ${online ? "ok" : issue ? "err" : pending ? "warn" : ""}"></span>
-                                    ${stateLabel}
-                                  </span>
-                                  ${issue ? `<button type="button" class="bb-plugin-reconn-btn" data-bb-reconnect-account="${escapeHtml(acc.uuid)}" aria-label="${escapeHtml(t("重连 {0}", displayName))}" ${pluginBusy ? "disabled" : ""}>${tHtml("重连")}</button>` : ""}
-                                </div>
-                              `;
-                            })
-                            .join("")}
-                        </div>`
-                     : `<div class="bb-plugin-accounts-empty">${tHtml("请先在左侧登录至少一个 Muse 账号，登录后将自动直连")}</div>`
-                 }
-               </div>
-
-               ${
-                 panelError
-                   ? `<div class="bb-plugin-status-line err" role="status">${escapeHtml(panelError)}</div>`
-                   : !pluginStatus?.tabActivities?.length && pluginStatus?.lastActivity
-                     ? `<div class="bb-plugin-status-line ok">${escapeHtml(pluginStatus.lastActivity)}</div>`
-                     : ""
-               }
-             </div>`
-          : ""
-      }
       ${
         bookmarks.length > 0
           ? `<div class="bb-bookmarks-bar">
@@ -355,6 +397,7 @@ export function renderBuiltinBrowserSidePane(opts: BuiltinBrowserPaneRenderOpts)
             </div>`
           : ""
       }
+
       ${
         proxyBlockedError
           ? `<div class="bb-proxy-blocked-banner" role="alert">
@@ -363,6 +406,7 @@ export function renderBuiltinBrowserSidePane(opts: BuiltinBrowserPaneRenderOpts)
              </div>`
           : ""
       }
+
       ${
         recoverableTabs.length > 0
           ? `<div class="bb-recoverable-bar">
@@ -383,7 +427,15 @@ export function renderBuiltinBrowserSidePane(opts: BuiltinBrowserPaneRenderOpts)
              </div>`
           : ""
       }
-      <div id="builtin-browser-mount-hole" class="bb-mount-hole"></div>
+
+      <div id="builtin-browser-mount-hole" class="bb-mount-hole ${isEmptyPage ? "is-empty" : ""}">
+        <div class="bb-empty-state" aria-hidden="true">
+          <div class="bb-empty-icon">${ICON_GLOBE}</div>
+          <div class="bb-empty-title">${tHtml("分屏浏览，边看边问")}</div>
+          <div class="bb-empty-sub">${tHtml("输入网址或搜索词立即打开，或点击右上角「真 Chrome」配合官方 Muse 插件使用。")}</div>
+        </div>
+      </div>
+
       ${
         showStatus
           ? `<div class="bb-status-bar${statusError ? " is-error" : ""}">
@@ -420,6 +472,27 @@ export function patchBuiltinBrowserStatusDom(
   if (!pane) return false;
   const hadBar = Boolean(pane.querySelector(".bb-status-bar"));
   const showStatus = running || statusText.trim().length > 0;
+
+  // Keep ultra-thin top loading progress indicator synced even before bar toggle returns.
+  const topBar = pane.querySelector<HTMLElement>(".bb-top-loading-bar");
+  if (topBar) {
+    if (running) {
+      if (progressPct > 0) {
+        const clamped = Math.max(4, Math.min(100, Math.round(progressPct)));
+        topBar.classList.remove("is-indeterminate");
+        topBar.classList.add("is-determinate");
+        topBar.style.width = `${clamped}%`;
+      } else {
+        topBar.classList.remove("is-determinate");
+        topBar.classList.add("is-indeterminate");
+        topBar.style.width = "";
+      }
+    } else {
+      topBar.classList.remove("is-indeterminate", "is-determinate");
+      topBar.style.width = "0%";
+    }
+  }
+
   if (hadBar !== showStatus) {
     return false;
   }
@@ -431,11 +504,12 @@ export function patchBuiltinBrowserStatusDom(
       if (!existingPause) {
         const pauseBtn = document.createElement("button");
         pauseBtn.id = "bb-pause-btn";
-        pauseBtn.className = `mini-btn bb-pause-btn${paused ? " is-paused" : ""}`;
+        pauseBtn.className = `bb-run-pill bb-pause-btn${paused ? " is-paused" : ""}`;
         pauseBtn.type = "button";
         pauseBtn.textContent = paused ? t("继续") : t("暂停");
         pauseBtn.addEventListener("click", onTogglePause);
-        const stopAnchor = actions.querySelector("#bb-stop-btn") ?? actions.querySelector("#bb-close-btn");
+        const stopAnchor =
+          actions.querySelector("#bb-stop-btn") ?? actions.querySelector("#bb-close-btn");
         actions.insertBefore(pauseBtn, stopAnchor);
       } else {
         existingPause.classList.toggle("is-paused", paused);
@@ -449,7 +523,7 @@ export function patchBuiltinBrowserStatusDom(
     if (running && !existingStop) {
       const stopBtn = document.createElement("button");
       stopBtn.id = "bb-stop-btn";
-      stopBtn.className = "btn danger mini-test-btn";
+      stopBtn.className = "bb-run-pill is-stop";
       stopBtn.type = "button";
       stopBtn.textContent = t("停止");
       stopBtn.addEventListener("click", onStop);
@@ -531,22 +605,7 @@ export function patchBuiltinBrowserTabsDom(
         ];
   const activeTabId = rawActiveTabId || tabs[0]?.id || "tab_1";
 
-  container.innerHTML = `
-    ${tabs
-      .map((tab) => {
-        const isActive = tab.id === activeTabId;
-        const rawTitle = (tab.title || tab.url || t("新标签页")).trim();
-        const label = rawTitle.replace(/^https?:\/\//i, "");
-        return `
-          <button class="bb-tab ${isActive ? "active" : ""}" data-bb-tab-switch="${escapeHtml(tab.id)}" type="button" title="${escapeHtml(rawTitle)}">
-            <span class="bb-tab-title">${escapeHtml(label)}</span>
-            ${tabs.length > 1 ? `<span class="bb-tab-close" data-bb-tab-close="${escapeHtml(tab.id)}" role="button" aria-label="${tHtml("关闭标签页")}">×</span>` : ""}
-          </button>
-        `;
-      })
-      .join("")}
-    <button id="bb-tab-new-btn" class="bb-tab-add" type="button" title="${tHtml("新建标签页")}" ${tabs.length >= 16 ? "disabled" : ""}>+</button>
-  `;
+  container.innerHTML = renderTabStripItemsHtml(tabs, activeTabId);
 
   container.querySelectorAll<HTMLElement>("[data-bb-tab-close]").forEach((closeBtn) => {
     closeBtn.addEventListener("click", (ev) => {

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-get-chrome-cdp-traces"
+description = "Enables the get_chrome_cdp_traces command without any pre-configured scope."
+commands.allow = ["get_chrome_cdp_traces"]
+
+[[permission]]
+identifier = "deny-get-chrome-cdp-traces"
+description = "Denies the get_chrome_cdp_traces command without any pre-configured scope."
+commands.deny = ["get_chrome_cdp_traces"]
